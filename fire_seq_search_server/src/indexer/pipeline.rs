@@ -349,8 +349,30 @@ pub(crate) fn walk_notebook_at(
     }
 }
 
+/// Namespace (Logseq) / top-level folder (Obsidian) holding pages that an LLM
+/// generated *from* the user's notes. Never indexed: those pages would
+/// otherwise come back as retrieval hits and `/ask` sources, so the model would
+/// end up citing its own output as if the user had written it.
+pub const KB_NAMESPACE: &str = "fireSeqSearchKnowledgeBase";
+
+/// Is this file or directory name `KB_NAMESPACE` itself, or a page below it?
+/// Covers both of Logseq's on-disk namespace separators (`___` and the older
+/// `%2F`). A name that merely starts with the same letters doesn't count.
+fn in_kb_namespace(name: &str) -> bool {
+    match name.strip_prefix(KB_NAMESPACE) {
+        Some(rest) => {
+            rest.is_empty()
+                || rest == ".md"
+                || rest.starts_with("___")
+                || rest.starts_with("%2F")
+        }
+        None => false,
+    }
+}
+
 /// Logseq's `pages/` and `journals/` subdirectories. `logseq/` and
-/// `assets/` are skipped by construction (never entered).
+/// `assets/` are skipped by construction (never entered). Generated pages
+/// (`KB_NAMESPACE`) are skipped by name.
 fn walk_logseq(notebook: &Path) -> Result<Vec<(String, i64, PathBuf)>, IndexerError> {
     let mut entries = Vec::new();
     for sub in ["pages", "journals"] {
@@ -358,7 +380,11 @@ fn walk_logseq(notebook: &Path) -> Result<Vec<(String, i64, PathBuf)>, IndexerEr
         if !root.exists() {
             continue;
         }
-        for entry in WalkDir::new(&root).follow_links(false) {
+        let walker = WalkDir::new(&root)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|e| !in_kb_namespace(&e.file_name().to_string_lossy()));
+        for entry in walker {
             let entry = entry?;
             if let Some(e) = collect_md_entry(notebook, &entry) {
                 entries.push(e);
@@ -370,7 +396,8 @@ fn walk_logseq(notebook: &Path) -> Result<Vec<(String, i64, PathBuf)>, IndexerEr
 
 /// Obsidian vaults are arbitrarily nested under the vault root. Walk
 /// recursively, skipping `.obsidian/` (config + plugins), `.trash/`, and
-/// any dot-prefixed directory (covers `.git/`, `.stversions/`, etc.).
+/// any dot-prefixed directory (covers `.git/`, `.stversions/`, etc.), plus the
+/// generated `KB_NAMESPACE` folder at the vault root.
 /// Non-`.md` files (PDFs, images, attachments) are filtered downstream by
 /// `collect_md_entry`.
 fn walk_obsidian(notebook: &Path) -> Result<Vec<(String, i64, PathBuf)>, IndexerError> {
@@ -382,10 +409,13 @@ fn walk_obsidian(notebook: &Path) -> Result<Vec<(String, i64, PathBuf)>, Indexer
             if e.depth() == 0 {
                 return true;
             }
+            let name = e.file_name().to_string_lossy();
+            if e.depth() == 1 && in_kb_namespace(&name) {
+                return false;
+            }
             if !e.file_type().is_dir() {
                 return true;
             }
-            let name = e.file_name().to_string_lossy();
             !name.starts_with('.') && name != "trash"
         });
     for entry in walker {
@@ -490,6 +520,43 @@ mod tests {
                 .collect();
         got.sort();
         assert_eq!(got, vec!["journals/2024_01_01.md", "pages/Foo.md"]);
+    }
+
+    #[test]
+    fn walkers_skip_generated_kb_pages() {
+        let walk = |root: &Path, sw: NotebookSoftware| {
+            let mut got: Vec<String> = walk_notebook_at(root, &sw)
+                .unwrap()
+                .into_iter()
+                .map(|(p, _, _)| p.replace('\\', "/"))
+                .collect();
+            got.sort();
+            got
+        };
+
+        let logseq = tempfile::tempdir().unwrap();
+        let root = logseq.path();
+        touch(&root.join("pages/Games.md"), "");
+        touch(&root.join("pages/fireSeqSearch___test.md"), "");
+        // Same leading letters, different page: still the user's own note.
+        touch(&root.join("pages/fireSeqSearchKnowledgeBaseIdeas.md"), "");
+        touch(&root.join("pages/fireSeqSearchKnowledgeBase.md"), "");
+        touch(&root.join("pages/fireSeqSearchKnowledgeBase___Games.md"), "");
+        touch(&root.join("pages/fireSeqSearchKnowledgeBase%2FTopic.md"), "");
+        assert_eq!(
+            walk(root, NotebookSoftware::Logseq),
+            vec![
+                "pages/Games.md",
+                "pages/fireSeqSearchKnowledgeBaseIdeas.md",
+                "pages/fireSeqSearch___test.md",
+            ]
+        );
+
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path();
+        touch(&root.join("Games.md"), "");
+        touch(&root.join("fireSeqSearchKnowledgeBase/Games.md"), "");
+        assert_eq!(walk(root, NotebookSoftware::Obsidian), vec!["Games.md"]);
     }
 
     #[test]

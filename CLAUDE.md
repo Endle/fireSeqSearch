@@ -59,6 +59,9 @@ glance.
   construction.
 - **Obsidian:** recursive walk over the vault; skips any dot-prefixed
   directory (`.obsidian/`, `.git/`, `.stversions/`, …) and `trash/`.
+- **Both:** the `fireSeqSearchKnowledgeBase` namespace (`KB_NAMESPACE`) is never
+  indexed. It holds LLM-generated pages; indexing them would let `/ask` cite
+  the model's own output as the user's notes.
 
 ### URI generation
 
