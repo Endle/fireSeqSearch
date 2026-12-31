@@ -4,6 +4,10 @@
 //! are; the model only names, groups and describes them. Every answer is
 //! matched back to names we already know, so an invented label can't get onto
 //! the page, and a label nobody could place is listed instead of vanishing.
+//!
+//! Labels are right about nearly every note that has them, but many notes about a
+//! subject have none. So the notes that no topic reaches through a label are
+//! sorted into the topics by what they say.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
@@ -14,6 +18,7 @@ use regex::Regex;
 
 use crate::indexer::pipeline::{walk_notebook_at, KB_NAMESPACE};
 use crate::note_intake::NotebookSoftware;
+use crate::post_query::logseq_uri::parse_date_from_str;
 
 /// A label needs this many notes before the model gets to see it.
 const LABEL_MIN_NOTES: usize = 5;
@@ -28,6 +33,14 @@ const PAGE_MIN_NOTES: usize = 15;
 const MAX_LABELS: usize = 250;
 const MAX_EXCERPT_CHARS: usize = 6000;
 const ASSIGN_BATCH: usize = 20;
+/// Notes per question when they are sorted by their text, and how much of each.
+const SORT_BATCH: usize = 10;
+const SORT_CHARS: usize = 600;
+/// Shorter notes, such as a lone to-do, say too little to be sorted.
+const SORT_MIN_CHARS: usize = 40;
+const MAX_TOPICS_PER_NOTE: usize = 3;
+/// Labels shown at once; the others are folded away under them.
+const LABELS_SHOWN: usize = 4;
 /// An inbox rather than a subject: `SlipBox/Travel` counts as `Travel`.
 const INBOX: &str = "slipbox";
 /// Tick marks and quick notes, whatever the model says.
@@ -54,6 +67,10 @@ struct Note {
     rel_path: String,
     /// Year of a diary day; `None` for a page.
     year: Option<String>,
+    /// What a `[[link]]` to this note says.
+    title: String,
+    /// The start of its text, without the parts that every day has.
+    text: String,
 }
 
 struct Label {
@@ -130,6 +147,23 @@ fn content_lines(raw: &str) -> Vec<String> {
         .collect()
 }
 
+/// The user's words on one line, as the model gets to see them.
+fn plain_text(lines: &[String]) -> String {
+    lazy_static! {
+        static ref NOISE: Regex =
+            Regex::new(r"(?i)^(journal template|(\[\[|#)habit\b.{0,20}|quick capture)$").unwrap();
+        static ref BLOCK_REF: Regex = Regex::new(r"\(\([0-9a-f]{8}-[0-9a-f-]+\)\)").unwrap();
+        static ref URL: Regex = Regex::new(r"!?\[([^\[\]]*)\]\([^)]*\)").unwrap();
+    }
+    let lines: Vec<String> = lines
+        .iter()
+        .filter(|l| !NOISE.is_match(l))
+        .map(|l| URL.replace_all(&BLOCK_REF.replace_all(l, ""), "$1").trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    lines.join(" / ")
+}
+
 impl Corpus {
     /// Reads every note (blocking). Generated pages are skipped by the walker.
     pub fn read(notebook: &Path, software: &NotebookSoftware) -> Result<Corpus, String> {
@@ -154,6 +188,13 @@ impl Corpus {
             let year = year.map(str::to_string);
             let is_page = day.is_none();
             let lines = content_lines(&raw);
+            let stem = rel_path.rsplit('/').next().unwrap_or(&rel_path);
+            let stem = stem.strip_suffix(".md").unwrap_or(stem);
+            let date = if is_page { None } else { parse_date_from_str(stem) };
+            let title = match date {
+                Some(date) => date.to_string(),
+                None => urlencoding::decode(stem).map(|s| s.into_owned()).unwrap_or_else(|_| stem.to_string()).replace("___", "/"),
+            };
 
             let mut add = |label: &str, text: &str| {
                 let mut path = label;
@@ -182,17 +223,15 @@ impl Corpus {
             };
 
             if is_page {
-                let stem = rel_path.rsplit('/').next().unwrap_or(&rel_path);
-                let stem = stem.strip_suffix(".md").unwrap_or(stem);
-                let title = urlencoding::decode(stem).map(|s| s.into_owned()).unwrap_or_else(|_| stem.to_string());
-                add(&title.replace("___", "/"), &clip(&lines.join(" "), 400));
+                add(&title, &clip(&lines.join(" "), 400));
             }
             for line in &lines {
                 for label in labels_in(line) {
                     add(&label, line);
                 }
             }
-            notes.push(Note { rel_path, year });
+            let text = clip(&plain_text(&lines), SORT_CHARS);
+            notes.push(Note { rel_path, year, title, text });
         }
 
         let mut labels: Vec<Label> = found
@@ -218,6 +257,18 @@ impl Corpus {
         self.notes_of(labels).len()
     }
 
+    /// Big enough for a section of its own on the page.
+    fn is_listed(&self, t: &Topic) -> bool {
+        self.count(&t.labels) >= PAGE_MIN_NOTES
+    }
+
+    /// `[[links]]` to notes, diary days first and the newest of them on top.
+    fn links(&self, notes: &BTreeSet<usize>) -> String {
+        let (days, pages): (Vec<usize>, Vec<usize>) = notes.iter().partition(|&&n| self.notes[n].year.is_some());
+        let link = |n: usize| format!("[[{}]]", self.notes[n].title);
+        days.into_iter().rev().chain(pages).map(link).collect::<Vec<_>>().join(" ")
+    }
+
     fn days(&self, notes: &BTreeSet<usize>) -> usize {
         notes.iter().filter(|&&n| self.notes[n].year.is_some()).count()
     }
@@ -241,11 +292,16 @@ impl Corpus {
 
     /// Up to `n` excerpts, spread evenly over the label's history.
     fn sample(&self, l: usize, n: usize) -> Vec<&(usize, String)> {
+        self.sample_from(l, n, 0)
+    }
+
+    /// The same, or with `half` = 1 the ones in between.
+    fn sample_from(&self, l: usize, n: usize, half: usize) -> Vec<&(usize, String)> {
         let e = &self.labels[l].excerpts;
         if e.len() <= n {
             return e.iter().collect();
         }
-        (0..n).map(|i| &e[i * e.len() / n]).collect()
+        (0..n).map(|i| &e[(2 * i + half) * e.len() / (2 * n)]).collect()
     }
 }
 
@@ -264,18 +320,36 @@ struct Topic {
     about: String,
     kind: Kind,
     labels: Vec<usize>,
+    /// Notes without one of the labels, put here for what they say.
+    unlabelled: BTreeSet<usize>,
 }
 
 pub struct TopicList {
     topics: Vec<Topic>,
     unplaced: Vec<usize>,
     bookkeeping: Vec<usize>,
+    /// Notes with some text that the model found no topic for.
+    unsorted: BTreeSet<usize>,
 }
 
 /// `a => b` lines, without the bullets and quotes models like to add.
 fn arrows(reply: &str) -> Vec<(String, String)> {
     let clean = |s: &str| s.trim_matches([' ', '-', '*', '`', '"', '\t']).to_string();
     reply.lines().filter_map(|l| l.rsplit_once("=>")).map(|(a, b)| (clean(a), clean(b))).collect()
+}
+
+/// `3 => a; b` lines as `(3, [a, b])`. Models also write `3. a; b` or repeat the
+/// title, `3. (Jan 5th, 2025) => a`.
+fn numbered(reply: &str) -> Vec<(usize, Vec<String>)> {
+    lazy_static! {
+        static ref LINE: Regex = Regex::new(r"^\W*(\d+)\b[\s.:)*]*(?:.*=>)?(.*)$").unwrap();
+    }
+    let clean = |s: &str| s.trim_matches([' ', '.', '-', '*', '`', '"']).to_lowercase();
+    reply
+        .lines()
+        .filter_map(|l| LINE.captures(l))
+        .filter_map(|c| Some((c[1].parse().ok()?, c[2].split(';').map(clean).collect())))
+        .collect()
 }
 
 /// `Name (12 notes; …)` → `name`: how a reply is matched to what we asked about.
@@ -350,7 +424,49 @@ impl<A: Ask> Builder<'_, A> {
             .filter(|l| !topics.iter().any(|t| t.labels.contains(l)) && !bookkeeping.contains(l))
             .collect();
         topics.sort_by(|a, b| self.c.count(&b.labels).cmp(&self.c.count(&a.labels)).then_with(|| a.name.cmp(&b.name)));
-        Ok(TopicList { topics, unplaced, bookkeeping })
+        let unsorted = self.sort_unlabelled(&mut topics).await?;
+        Ok(TopicList { topics, unplaced, bookkeeping, unsorted })
+    }
+
+    /// Sorts the notes that no listed topic reaches through a label into the
+    /// topics, and returns the ones that fit nowhere.
+    async fn sort_unlabelled(&self, topics: &mut [Topic]) -> Result<BTreeSet<usize>, String> {
+        let listed: Vec<usize> = (0..topics.len()).filter(|&t| self.c.is_listed(&topics[t])).collect();
+        let reached: BTreeSet<usize> = listed.iter().flat_map(|&t| self.c.notes_of(&topics[t].labels)).collect();
+        let mut left: BTreeSet<usize> = (0..self.c.notes.len())
+            .filter(|n| !reached.contains(n) && self.c.notes[*n].text.chars().count() >= SORT_MIN_CHARS)
+            .collect();
+        if listed.is_empty() || left.is_empty() {
+            return Ok(left);
+        }
+        let list: Vec<String> = listed.iter().map(|&t| format!("- {}: {}", topics[t].name, topics[t].about)).collect();
+        let system = SORT.replace("{topics}", &list.join("\n"));
+        let mut unanswered = left.clone();
+        // The model sometimes skips a page or garbles a whole reply: ask again, once.
+        for _ in 0..2 {
+            let todo: Vec<usize> = unanswered.iter().copied().collect();
+            let batches: Vec<_> = todo.chunks(SORT_BATCH).collect();
+            for (i, batch) in batches.iter().enumerate() {
+                (self.progress)("Sorting notes without a label", i, batches.len());
+                let pages: Vec<String> = batch
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &n)| format!("{}. ({}) {}", k + 1, self.c.notes[n].title, self.c.notes[n].text))
+                    .collect();
+                let reply = self.llm.ask(&system, &pages.join("\n\n"), 500).await?;
+                for (number, names) in numbered(&reply) {
+                    let Some(&n) = number.checked_sub(1).and_then(|k| batch.get(k)) else { continue };
+                    unanswered.remove(&n);
+                    for name in names.into_iter().take(MAX_TOPICS_PER_NOTE) {
+                        if let Some(&t) = listed.iter().find(|&&t| topics[t].name.to_lowercase() == name) {
+                            topics[t].unlabelled.insert(n);
+                            left.remove(&n);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(left)
     }
 
     /// Every label with enough notes is a candidate, unless its notes show that
@@ -472,11 +588,15 @@ impl<A: Ask> Builder<'_, A> {
             Kind::Record
         };
         let about = clip(field("ABOUT").unwrap_or_default().trim_end_matches('.'), 240);
-        Ok((Topic { name: name.to_string(), about, kind, labels: keep }, out))
+        Ok((Topic { name: name.to_string(), about, kind, labels: keep, unlabelled: BTreeSet::new() }, out))
     }
 
     fn quote(&self, l: usize, n: usize) -> String {
-        let lines: Vec<String> = self.c.sample(l, n).iter().map(|(_, t)| format!("- {}", clip(t, 200))).collect();
+        self.quote_from(l, n, 0)
+    }
+
+    fn quote_from(&self, l: usize, n: usize, half: usize) -> String {
+        let lines: Vec<String> = self.c.sample_from(l, n, half).iter().map(|(_, t)| format!("- {}", clip(t, 200))).collect();
         if lines.is_empty() { "- (no text, only the label)".to_string() } else { lines.join("\n") }
     }
 
@@ -485,8 +605,16 @@ impl<A: Ask> Builder<'_, A> {
         Ok(reply.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase().starts_with("yes"))
     }
 
+    /// A "no" costs a whole topic, so it takes two, on different excerpts. Real
+    /// bookkeeping gets both; subjects such as `Nix` got only one of them.
     async fn is_subject(&self, l: usize) -> Result<bool, String> {
-        self.yes(SUBJECT, &format!("LABEL: {}\nNotes under it:\n{}", self.c.describe(l), self.quote(l, 10))).await
+        for half in [0, 1] {
+            let user = format!("LABEL: {}\nNotes under it:\n{}", self.c.describe(l), self.quote_from(l, 10, half));
+            if self.yes(SUBJECT, &user).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn belongs(&self, l: usize, topic: &str, head: usize) -> Result<bool, String> {
@@ -612,10 +740,27 @@ impl<A: Ask> Builder<'_, A> {
 
 // ------------------------------------------------------------------- the page
 
+/// A block that Logseq shows closed, with one block inside.
+fn folded(indent: &str, title: &str, inside: &str) -> String {
+    format!("{indent}- {title}\n{indent}  collapsed:: true\n{indent}\t- {inside}\n")
+}
+
 impl TopicList {
     /// Topics with a section of their own on the page.
     pub fn listed(&self, c: &Corpus) -> usize {
-        self.topics.iter().filter(|t| c.count(&t.labels) >= PAGE_MIN_NOTES).count()
+        self.topics.iter().filter(|t| c.is_listed(t)).count()
+    }
+
+    /// `(notes under a listed topic, notes with any text)`
+    pub fn reach(&self, c: &Corpus) -> (usize, usize) {
+        let reached: BTreeSet<usize> = self
+            .topics
+            .iter()
+            .filter(|t| c.is_listed(t))
+            .flat_map(|t| c.notes_of(&t.labels).into_iter().chain(t.unlabelled.iter().copied()))
+            .collect();
+        let with_text = |n: &usize| !c.notes[*n].text.is_empty();
+        (reached.iter().filter(|n| with_text(n)).count(), (0..c.notes.len()).filter(with_text).count())
     }
 
     /// Logseq Markdown. `has_page` says whether a generated page exists for a
@@ -642,7 +787,8 @@ impl TopicList {
                     Some((a, b)) => format!(", {a}–{b}"),
                     None => String::new(),
                 };
-                let start: Vec<String> = t.labels.iter().take(4).map(|&l| format!("[[{}]]", c.labels[l].name)).collect();
+                let labels: Vec<String> = t.labels.iter().map(|&l| format!("[[{}]]", c.labels[l].name)).collect();
+                let (start, more) = labels.split_at(labels.len().min(LABELS_SHOWN));
                 o += &format!("\t- **{}**\n", t.name);
                 if !t.about.is_empty() {
                     o += &format!("\t\t- {}\n", t.about);
@@ -656,15 +802,23 @@ impl TopicList {
                 if has_page(&t.name) {
                     o += &format!("\t\t- Page: [[{KB_NAMESPACE}/{}]]\n", t.name);
                 }
+                if !more.is_empty() {
+                    o += &folded("\t\t", &format!("{} more labels", more.len()), &more.join(" "));
+                }
+                if !t.unlabelled.is_empty() {
+                    o += &folded("\t\t", &format!("{} more notes without a label", t.unlabelled.len()), &c.links(&t.unlabelled));
+                }
             }
         }
         let small = self.topics.iter().map(|t| (&t.name, c.count(&t.labels))).filter(|t| t.1 < PAGE_MIN_NOTES);
         let unplaced = self.unplaced.iter().map(|&l| (&c.labels[l].name, c.labels[l].notes.len()));
         let mut seen = HashSet::new();
         let rest: Vec<String> =
-            small.chain(unplaced).filter(|t| seen.insert(t.0)).map(|(n, k)| format!("{n} ({k})")).collect();
+            small.chain(unplaced).filter(|t| seen.insert(t.0)).map(|(n, k)| format!("[[{n}]] ({k})")).collect();
         let ignored: Vec<&str> = self.bookkeeping.iter().map(|&l| c.labels[l].name.as_str()).collect();
-        if !rest.is_empty() || !ignored.is_empty() {
+        let (reached, all) = self.reach(c);
+        let short = all - reached - self.unsorted.len();
+        if !rest.is_empty() || !ignored.is_empty() || !self.unsorted.is_empty() || short > 0 {
             o += "- ## Not used yet\n";
         }
         if !rest.is_empty() {
@@ -672,6 +826,12 @@ impl TopicList {
         }
         if !ignored.is_empty() {
             o += &format!("\t- Ignored as bookkeeping: {}\n", ignored.join(", "));
+        }
+        if !self.unsorted.is_empty() {
+            o += &folded("\t", &format!("{} notes fit no topic", self.unsorted.len()), &c.links(&self.unsorted));
+        }
+        if short > 0 {
+            o += &format!("\t- {short} notes are too short to sort\n");
         }
         o
     }
@@ -704,6 +864,35 @@ Each item was already taken off one of these pages because it did not belong the
 Output one line per item and nothing else, in the form: item => page"#;
 
 const DOUBLES: &str = r#"Some of these pages may be about exactly the same subject, for example the same person, animal or place under two names. List only such pairs, one per line, in the form: page A + page B. If there are none, output: none. Do not pair pages that are merely related."#;
+
+const SORT: &str = r#"Each numbered text is one page from a person's private notes. Say under which topics its owner would look for something written on it.
+Topics:
+{topics}
+
+A page may cover several things: name each topic it says something about, the most important first, at most three. Do not add topics that are only loosely connected. If nothing fits well, name the one closest topic. Write "None" only if nothing on the page has to do with any topic.
+Output one line per page and nothing else: the page's number, "=>", and the topics separated by ";". For example:
+1 => Topic A
+2 => Topic B; Topic C"#;
+
+/// A question the model is asked, for showing it to the user.
+#[derive(serde::Serialize)]
+pub struct Prompt {
+    step: &'static str,
+    when: &'static str,
+    text: &'static str,
+}
+
+/// All of them, in the order they are used.
+pub const PROMPTS: [Prompt; 8] = [
+    Prompt { step: "Is it a subject?", when: "For each label with 10 or more notes, sent with up to 10 lines from them. After a no, it is asked again with other lines.", text: SUBJECT },
+    Prompt { step: "Sort the small labels", when: "For the labels with 5 to 9 notes, 20 at a time. Sent with their counts.", text: FILE },
+    Prompt { step: "Merge topics", when: "Once, with the names of all topics. Two topics with 20 or more notes are never merged.", text: MERGE },
+    Prompt { step: "Does a label belong?", when: "For each further label of a topic. Sent with up to 6 lines from each side.", text: BELONGS },
+    Prompt { step: "Describe a topic", when: "Once for each topic. Sent with up to 6,000 characters from its notes.", text: DESCRIBE },
+    Prompt { step: "Place what is left over", when: "Once, if some labels did not belong to their topic.", text: PLACE },
+    Prompt { step: "Find doubles", when: "Once, with the descriptions of all topics.", text: DOUBLES },
+    Prompt { step: "Sort notes without a label", when: "For the notes no topic reaches, 10 at a time. Sent with the first 600 characters of each.", text: SORT },
+];
 
 #[cfg(test)]
 mod tests {
@@ -740,8 +929,10 @@ mod tests {
         file: &'static str,
         merge: &'static str,
         belongs: &'static str,
+        /// `yes`, `no`, or `Label: no` for one of them.
         subject: &'static str,
         doubles: &'static str,
+        sort: &'static str,
         asked: Mutex<Vec<String>>,
     }
 
@@ -753,6 +944,7 @@ mod tests {
                 belongs: "yes",
                 subject: "yes",
                 doubles: "none",
+                sort: "",
                 asked: Mutex::default(),
             }
         }
@@ -761,7 +953,12 @@ mod tests {
     impl Ask for Script {
         async fn ask(&self, system: &str, user: &str, _: u32) -> Result<String, String> {
             self.asked.lock().unwrap().push(user.to_string());
-            Ok(if system.starts_with("File each label") {
+            // What the panel shows is what is asked.
+            let start = &system[..20];
+            assert!(PROMPTS.iter().any(|p| p.text.starts_with(start)), "not in PROMPTS: {start}");
+            Ok(if system.starts_with("Each numbered") {
+                self.sort.to_string()
+            } else if system.starts_with("File each label") {
                 self.file.to_string()
             } else if system == MERGE {
                 self.merge.to_string()
@@ -820,9 +1017,57 @@ mod tests {
         let p = page(&c, &Script::default()).await;
         assert!(p.starts_with("- ## Experiences and opinions\n\t- **Games**\n\t\t- What I noted about it\n"), "{p}");
         assert!(p.contains("20 notes, 20 diary days, 2025 · start from [[Games]]\n\t\t- Page: [[fireSeqSearchKnowledgeBase/Games]]"), "{p}");
-        assert!(p.contains("\t- Too small, or no clear home: Go (12), habit (6)\n"), "{p}");
+        assert!(p.contains("\t- Too small, or no clear home: [[Go]] (12), [[habit]] (6)\n"), "{p}");
         assert!(!p.contains("Rare"));
         assert_eq!(p.matches("Page:").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn one_yes_in_two_makes_a_subject() {
+        struct Unsure(Mutex<Vec<String>>);
+        impl Ask for Unsure {
+            async fn ask(&self, system: &str, user: &str, n: u32) -> Result<String, String> {
+                if system != SUBJECT {
+                    return Script::default().ask(system, user, n).await;
+                }
+                self.0.lock().unwrap().push(user.to_string());
+                Ok(if user.contains("level 0 ") || user.contains("batch 21 ") { "no" } else { "yes" }.to_string())
+            }
+        }
+        let (c, s) = (corpus(), Unsure(Mutex::default()));
+        let p = build(&c, &s, &|_, _, _| {}).await.unwrap().render(&c, |_| false);
+        assert!(p.contains("- **Games**") && p.contains("- **Tea**"), "{p}");
+        // Games and Tea twice, with different notes, and Go once.
+        let asked = s.0.lock().unwrap();
+        assert_eq!(asked.len(), 5);
+        assert!(asked[0].contains("level 0 ") && asked[1].contains("level 1 ") && !asked[1].contains("level 0 "));
+    }
+
+    #[test]
+    fn numbered_replies_are_read_in_all_their_forms() {
+        let topics = |s: &str| s.split('|').map(str::to_string).collect::<Vec<_>>();
+        let reply = "Here you go:\n1 => Tea; Games\n**2.** (Jan 5th, 2025) => Tea\n- 3. Go; `Tea`.\n4: None\n\nTea; Games";
+        assert_eq!(numbered(reply), [(1, topics("tea|games")), (2, topics("tea")), (3, topics("go|tea")), (4, topics("none"))]);
+    }
+
+    #[tokio::test]
+    async fn notes_without_a_label_are_sorted_by_their_text() {
+        // The three `Rare` days and the twelve about `Go`; habit days have no text.
+        let c = corpus();
+        let s = Script { sort: "1. (Jan 5th) => Tea; Games\n- 2 => none\n3 => Astronomy\n99 => Tea\n0 => Tea\nx => Tea", ..Default::default() };
+        let list = build(&c, &s, &|_, _, _| {}).await.unwrap();
+        let p = list.render(&c, |_| false);
+        let title = |i: usize| c.notes[i].title.clone();
+        // Note 1 of both batches and of the second round, the newest day first.
+        let links = format!("[[{}]] [[{}]] [[{}]]", title(46), title(39), title(36));
+        let expected = format!("\t\t- 3 more notes without a label\n\t\t  collapsed:: true\n\t\t\t- {links}\n");
+        assert_eq!(p.matches(&expected).count(), 2, "{p}");
+        assert_eq!(title(36), "Feb 9th, 2025");
+        assert!(p.contains("\t- 12 notes fit no topic\n\t  collapsed:: true\n") && !p.contains("Astronomy"), "{p}");
+        assert_eq!(list.reach(&c), (39, 51));
+        // Two batches, then one with the 9 notes that got no answer.
+        let asked = s.asked.lock().unwrap().iter().filter(|u| u.starts_with("1. (")).count();
+        assert_eq!(asked, 3);
     }
 
     #[tokio::test]

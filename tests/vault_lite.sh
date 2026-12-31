@@ -2,8 +2,8 @@
 #
 # Part 0, mode: lite. The committed astro-wiki-lite fixture — 2 notes plus a
 # trash/ decoy. Fast (well under a minute, CPU-only) and hermetic, so it can
-# assert the mechanical invariants: walker parity, URI integrity, summary
-# health. It CANNOT say anything about ranking — with 2 notes, whatever comes
+# assert the mechanical invariants: walker parity, URI integrity.
+# It CANNOT say anything about ranking — with 2 notes, whatever comes
 # back is trivially the top hit. For that, use vault_full.sh.
 #
 # Prints KEY=VALUE to STDOUT; diagnostics to STDERR.

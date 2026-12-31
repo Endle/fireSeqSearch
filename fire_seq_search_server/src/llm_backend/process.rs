@@ -205,19 +205,17 @@ fn build_command(
                 .arg("-b").arg("8192")
                 .arg("-c").arg("8192");
         } else {
-            // Chat backend serves background summarization AND `/ask`
-            // concurrently. Each /ask packs K=8 pages × (summary + best chunk),
-            // routinely hitting 3000+ prompt tokens; a summarization in the
-            // sibling slot can be similarly large. 8192 was fine for the old
-            // 7B but the 9B default has a larger per-token KV footprint, and
-            // two concurrent prompts overflowed the shared cache. 16384 gives
-            // both slots room; users on tight VRAM can override via
-            // `--chat-extra-args "-c N"` (later -c wins).
+            // Each /ask packs K=8 pages, routinely 3000+ prompt tokens, and
+            // two can run at once; knowledge-base prompts are similarly large.
+            // 8192 was fine for the old 7B but the 9B default has a larger
+            // per-token KV footprint, and two concurrent prompts overflowed the
+            // shared cache. 16384 gives both slots room; users on tight VRAM can
+            // override via `--chat-extra-args "-c N"` (later -c wins).
             c.arg("-c").arg("16384")
                 // Activate the model's Jinja chat template so the request body's
                 // `chat_template_kwargs.enable_thinking=false` is actually read.
                 // Without --jinja, Qwen3-family models default to thinking and
-                // generate ~3000 tokens of reasoning per summary call.
+                // generate ~3000 tokens of reasoning per call.
                 .arg("--jinja");
         }
         c
@@ -235,8 +233,8 @@ fn build_command(
                 .arg("-b").arg("8192")
                 .arg("-c").arg("8192");
         } else {
-            // See note above: chat backend needs a bigger context for `/ask`
-            // plus concurrent summarization on the 9B default.
+            // See note above: chat backend needs a bigger context for
+            // concurrent `/ask` prompts on the 9B default.
             c.arg("-c").arg("16384")
                 // See --jinja note in the llamafile branch above.
                 .arg("--jinja");

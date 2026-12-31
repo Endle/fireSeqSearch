@@ -133,13 +133,12 @@ struct Cli {
     show_summary_single_line_chars_limit: usize,
 
     /// Minimum cosine similarity for the dense pass to contribute a chunk
-    /// or summary to the fused ranking. Acts as a noise gate on the dense
-    /// side only; the lexical (substring) pass has its own implicit floor
-    /// (tf > 0) and is unaffected. Final results are top-K by RRF over
-    /// the surviving dense ranks, the lexical ranks, and the summary
-    /// ranks — so a chunk below this threshold can still surface if the
-    /// lexical pass ranks it highly. Calibrated for bge-m3 with packed
-    /// multi-bullet chunks; raise if you see dense-side noise.
+    /// to the fused ranking. Acts as a noise gate on the dense side only; the
+    /// lexical (substring) pass has its own implicit floor (tf > 0) and is
+    /// unaffected. Final results are top-K by RRF over the surviving dense
+    /// ranks and the lexical ranks — so a chunk below this threshold can still
+    /// surface if the lexical pass ranks it highly. Calibrated for bge-m3 with
+    /// packed multi-bullet chunks; raise if you see dense-side noise.
     ///
     /// KNOWN: this is provisional. Obsidian smoke runs show top hits in the
     /// 0.03–0.05 band (vs ≥0.50 typical on Logseq) — the floor is too low
@@ -278,18 +277,6 @@ async fn main() {
         engine.kb = Some(Arc::new(knowledge_base::KbJob::new(kb_backup_dir)));
     }
 
-    // Background summarizer: drains low-priority backlog (all rows with no
-    // summary yet) and accepts high-priority promotions from /query.
-    let summarizer_handle = fire_seq_search_server::indexer::Summarizer::spawn(
-        store,
-        backend.clone(),
-        notebook_path,
-        indexer_handle,
-        software,
-        engine.kb.clone(),
-    );
-    engine.summarizer = Some(summarizer_handle);
-
     let engine_arc = Arc::new(engine);
     let backend_for_destructor = backend.clone();
     ctrlc::set_handler(move || {
@@ -309,11 +296,11 @@ async fn main() {
         .route("/highlight", axum::routing::post(endpoints::highlight))
         .route("/server_info", axum::routing::get(endpoints::get_server_info))
         .route("/status", axum::routing::get(status::status))
-        .route("/summaries/retry", axum::routing::post(status::retry_summaries))
         .route("/reindex", axum::routing::post(endpoints::reindex))
         .route("/ask", axum::routing::post(ask::ask))
         .route("/kb/generate", axum::routing::post(endpoints::kb_generate))
         .route("/kb/status", axum::routing::get(endpoints::kb_status))
+        .route("/kb/prompts", axum::routing::get(endpoints::kb_prompts))
         .with_state(engine_arc.clone());
 
     let listener = tokio::net::TcpListener::bind(&engine_arc.server_info.host)

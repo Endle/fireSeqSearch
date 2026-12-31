@@ -2,31 +2,28 @@
 
 Local search server + browser extension that appends hits from your
 Logseq/Obsidian notebook to Google search results. Architecture is **LLM-first**:
-dense semantic retrieval over the user's notes plus per-page LLM-generated
-summaries, with the goal of making search results explain themselves at a
-glance.
+dense semantic retrieval over the user's notes, plus LLM-written pages that serve
+as an entry point to them. Search itself needs no chat model.
 
 ## Surface area
 
 - `/query/:term` — semantic search, sub-second. Returns ranked `PageHit`s
-  (`title`, `logseq_uri`, `score`, `chunk_id`, `top_snippet`, `summary`,
-  `summary_status`).
+  (`title`, `logseq_uri`, `score`, `chunk_id`, `top_snippet`).
 - `POST /ask` — deliberate Q&A. Body `{question, k?}`; SSE `meta` (sources +
   `confidence`) → `delta*` → `done` (`{cited, invalid, chars, answered,
   confidence}`) or `error`. Cited `[N]` markers validated against the retrieved
   set; anything invented lands in `done.invalid`.
 - `POST /reindex` — manual rescan trigger.
-- `/server_info` — config + indexer/summarizer counts + crate version +
+- `/server_info` — config + indexer counts + crate version +
   capabilities. Addon hard-floors on `MIN_BACKEND_VERSION` and soft-gates UI
   on `capabilities`.
 - `GET /status` — everything the Logseq control panel shows, in one call: both
-  models (`up`/`down`/`unknown`), indexer, summarizer (activity, failures with the
-  reason), knowledge base. Advertised as the `status` capability. `/server_info`
+  models (`up`/`down`/`unknown`), indexer, knowledge base. Advertised as the `status` capability. `/server_info`
   stays the small, stable answer for the addon.
-- `POST /summaries/retry` — body `{}`; gives failed pages a fresh set of attempts.
 - `POST /kb/generate` — body `{"page":"Topic"}` (the only page so far). Starts one
   background job that force-regenerates the page: `202`, or `409` if one is
   running. `GET /kb/status` — `{state, step, done, total, file, previous, error, …}`.
+  `GET /kb/prompts` — the prompts of each page, read-only, for the panel.
   Logseq only; advertised as the `kb` capability.
 - `POST /highlight` — dormant; kept as scaffolding for a future "explain this
   card" action.
@@ -42,8 +39,14 @@ glance.
 - **Storage:** SQLite (`notes` + `chunks`, raw f32 LE BLOBs). Storage, not a
   search index — all rows hydrate into the in-memory vec on startup.
 - **Change detection:** mtime as fast filter, Blake3 `content_hash` as truth.
-- **Dual signal:** `note_score = max(best_chunk · query, summary · query)`.
-  Pages whose *gist* matches rise even when no individual chunk does.
+- **Ranking:** a note ranks by its best chunk: reciprocal rank fusion of the dense
+  and the lexical (query words) ranking. The fused `score` only knows ranks; how good
+  a match is (`/ask`'s `confidence`) comes from the cosine `similarity`.
+- **No page summaries.** They used to be a third ranking signal and the text in the
+  results. Measured 2026-12-31 on the author's notebook (211 searches, 71 pages):
+  without them the right page is in the top 5 in 72% of searches instead of 64%.
+  They lose detail, and most notes are one chunk anyway. The `summary*` columns of
+  older databases are left alone and unused.
 - **`CHUNKER_VERSION`** in `store.rs` — bump it when chunker logic changes.
   Stale chunks otherwise hash-match and skip re-embedding forever.
 
@@ -96,7 +99,7 @@ glance.
   `~/.cache/fire_seq_search` and spawns it. The `.llamafile` extension is what
   switches `process.rs` into llamafile mode (no `--model` arg). An explicit
   `--embed-model PATH` overrides; bump all three pin constants together.
-- **One chat backend, shared between summarizer and `/ask`.** Deliberate —
+- **One chat backend, shared between `/ask` and the generated pages.** Deliberate —
   one process to warm, one set of args to tune. If quality demands more, the
   lever is `--chat-endpoint` pointed at a bigger server, which upgrades both
   paths at once. Don't fork the chat path.
@@ -106,29 +109,6 @@ glance.
 - **GPU:** Vulkan, not ROCm. gfx1102 + ROCm 6.4 on Fedora is rough; Vulkan
   works on stock Mesa 25.3+. We build llama-server in podman/Fedora 43
   (`scripts/Containerfile`, `scripts/build_llama_server.sh`).
-
-### Summarization
-
-- One sentence per page, background worker, status lifecycle in
-  `notes.summary_status`: `NONE → QUEUED_LOW → QUEUED_HIGH → IN_PROGRESS →
-  OK | FAILED`.
-- **Deterministic content gate** (`is_summarizable`) — pages below
-  `SUMMARIZABLE_MIN_CHARS` (16 narrative chars post-strip) skip the LLM call
-  entirely. NOT a prompt instruction: models ignore those, and the rule
-  must not depend on swappable chat backends.
-- **Junk-summary defense** (`is_junk_summary`) — `"Empty."`, `"Summary:"`,
-  `"空页面"` and friends are dropped post-LLM, not embedded.
-- **An unreachable model costs no attempts** (`LlmError::is_unavailable`). A page
-  is given up after 3 failures of its own; when the model is down, the worker puts
-  the page back and waits.
-- **The database is the queue.** The in-memory high-priority channel only makes
-  things faster: it is lost on restart, so `pull_summary_candidate` also picks up
-  `QUEUED_HIGH` rows, first.
-- **Lazy-eval bump** — `/query` promotes pending top-10 pages to the
-  high-priority queue, so what users actually search for gets summarized
-  first.
-- Summary text + embedding written atomically; queries never see a
-  half-applied state.
 
 ### Indexing lifecycle
 
@@ -148,10 +128,17 @@ glance.
   old text is first copied next to the database (`<db>.kb_backup/`). A failed job
   leaves the page alone.
 - **Code counts, the model judges.** Every label with ≥10 notes is a topic
-  candidate; the model only says whether its notes are a subject, and merges and
-  describes. Don't ask it for a list of topics: it echoes the labels, and what it
-  skips is lost. Replies are matched back to known names; unplaced labels are
-  listed on the page.
+  candidate; the model only says whether its notes are a subject (a "no" takes two,
+  on different excerpts, because it costs a whole topic), and merges and describes.
+  Don't ask it for a list of topics: it echoes the labels, and what it skips is lost.
+  Replies are matched back to known names; unplaced labels are listed on the page.
+- **Recall before precision.** `Topic` is an entry point: a missing note is worse
+  than an extra one. Links and tags are right about nearly every note that has them,
+  but over a third of the notes with text have none that name a subject. So notes
+  that no topic reaches are sorted by their text (`sort_unlabelled`), and what fits
+  nowhere is listed too. `fsq-notes` on the page says how many notes it leads to.
+- **The panel shows the real prompts:** `topics::PROMPTS` holds the constants that
+  are sent, and a test fails if a prompt is missing there.
 - **No CORS headers.** `/kb/generate` takes JSON only, so a website would need a
   preflight that never succeeds. The Logseq plugin doesn't need CORS: it uses
   `logseq.Request`, which runs in Logseq's main process.
@@ -168,15 +155,15 @@ glance.
   unproven gain. Revisit only if `tests/eval_retrieval.py` shows dense failing
   on a class of queries.
 - **Per-chunk LLM context blurbs** (Anthropic-style contextual retrieval).
-  Page summaries cover most of the same value at a fraction of indexing cost.
+  Most notes are a single chunk already, and page summaries made ranking worse.
 - **Late chunking** (Jina). Requires per-token hidden states that
   llama-server's `/v1/embeddings` doesn't expose.
-- **Forking the chat path** into separate summarizer / `/ask` models.
+- **Forking the chat path** into separate models for `/ask` and generated pages.
 
 ## Where things live
 
-- Indexer + chunker + summarizer + store: `fire_seq_search_server/src/indexer/`
-- Query path: `fire_seq_search_server/src/query_engine/semantic_query.rs`
+- Indexer + chunker + store: `fire_seq_search_server/src/indexer/`
+- Query path: `fire_seq_search_server/src/semantic_query.rs`
 - /ask: `fire_seq_search_server/src/http_client/ask.rs`
 - URI generation: `fire_seq_search_server/src/post_query/`
 - Browser extension: `fireSeqSearch_addon/main.js`
@@ -197,7 +184,7 @@ glance.
   provisioner (`tests/vault_*.sh`) + a chat provisioner (`tests/chat_*.sh`, one per
   flavour) with the flavour-agnostic `tests/obsidian_smoke.sh`.
   - **lite** — committed `tests/astro-wiki-lite` fixture (2 notes). Fast and hermetic;
-    asserts walker parity, URI integrity, summary health. Proves the plumbing only:
+    asserts walker parity, URI integrity. Proves the plumbing only:
     with 2 notes there is nothing to outrank, so it says nothing about ranking.
   - **full** — the real `AstroWiki_2.0` vault (~366 notes), cloned + cached under
     `~/.cache/fire_seq_search`, pinned to the revision `tests/astro_wiki_eval.json`
@@ -207,7 +194,7 @@ glance.
     `tests/eval_retrieval.py --set`; a right-page-but-outranked result is a WARN,
     a right-page-missing result is a FAIL.
 
-  `.claude/agents/obsidian-smoke.md` drives both and judges snippet and summary
+  `.claude/agents/obsidian-smoke.md` drives both and judges snippet
   *quality* — the part the script can't assert.
 - **/ask smoke:** `.claude/agents/ask-smoke.md`
 - **Eval regression set:** `tests/eval_retrieval.py` (built-in set = the author's

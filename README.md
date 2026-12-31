@@ -5,9 +5,8 @@ Local semantic search and RAG over your **Logseq** or **Obsidian** notes,
 surfaced in your search engine.
 
 When you google, fireSeqSearch appends hits from your personal notebook to the
-search results — ranked by meaning rather than keyword overlap, each with a
-one-line LLM summary so you can scan them at a glance. Ask a question and
-`/ask` answers it with citations back to your own notes. Everything runs on
+search results — ranked by meaning as well as keywords, each with the lines of
+your note that match. Ask a question and `/ask` answers it with citations back to your own notes. Everything runs on
 your machine; no note ever leaves it.
 
 > Works the same on Bing, DuckDuckGo, Searx, and Metager — "google" is just
@@ -74,7 +73,7 @@ engine's results.
 ### 5. Control panel and Topic page (optional, Logseq only)
 
 The panel shows inside Logseq what the server is doing and what is wrong: whether
-the models answer, how far indexing and summaries are, which pages failed and why.
+the models answer, how far indexing is, and what failed and why.
 
 To add it, turn on **Settings → Advanced → Developer mode**, then **Plugins → Load
 unpacked plugin** and choose the `fireSeqSearch_logseq` folder. Click the flame in
@@ -84,13 +83,15 @@ programs, so when the server or the chat model is down, the panel shows a comman
 to copy. You can set your own in the plugin's settings.
 
 The server can write a page into your graph, `fireSeqSearchKnowledgeBase/Topic`:
-the subjects your notes are about, with counts and links to start from. It never
+the subjects your notes are about, with counts and links to start from. Notes that
+mention a subject without a link or tag are listed under it as well. It never
 changes your own pages, and generated pages are never searched or used as sources.
 
-**Regenerate** in the panel writes it. That takes a few minutes, and you can close
+**Regenerate** in the panel writes it. That takes several minutes, and you can close
 the panel meanwhile. It **replaces the whole page, including your edits**. The
 previous text is saved next to the server's database, in
-`~/.cache/fire_seq_search/<notebook>.kb_backup/`. Without the plugin:
+`~/.cache/fire_seq_search/<notebook>.kb_backup/`. **Prompts**
+shows what the model is told. Without the plugin:
 
 ```bash
 curl -X POST -H 'Content-Type: application/json' -d '{"page":"Topic"}' http://127.0.0.1:3030/kb/generate
@@ -102,7 +103,8 @@ Chat backends
 -------------
 
 `--chat` takes a preset: `local` (spawn llama-server), `ollama[:MODEL]`, or
-`openai[:MODEL]`. One chat backend serves both the summarizer and `/ask`.
+`openai[:MODEL]`. One chat backend serves both `/ask` and the
+generated pages. Search doesn't need it.
 
 ### llama.cpp — best quality
 
@@ -168,13 +170,14 @@ How it works
   browser extension appends to search results
 ```
 
-**Retrieval.** Dense only — no BM25, no reranker. Embeddings are `bge-m3`
+**Retrieval.** Two rankings of the same chunks — by embedding similarity and by
+the query's words — fused by reciprocal rank; no reranker. Embeddings are `bge-m3`
 (1024-dim, multilingual, 8K context) at Q4_K_M, pinned so retrieval quality
 isn't a moving variable. The index is a flat in-memory `Vec<(ChunkId,
 [f32; 1024])>` scanned by brute-force cosine; at ~10K chunks that's under
-50ms, which is why there's no ANN structure and no vector database. A page's
-score is `max(best_chunk · query, summary · query)`, so a note whose overall
-gist matches surfaces even when no single chunk does.
+50ms, which is why there's no ANN structure and no vector database. A page
+ranks by its best chunk. Earlier versions also ranked by a one-sentence LLM summary
+of each page; on a real notebook that made results worse, so it is gone.
 
 **Chunking** is flavour-aware, because the two apps mean different things by
 "a note". In Logseq, top-level bullets are the boundary unit — adjacent ones
@@ -192,16 +195,6 @@ and a Blake3 content hash as truth. Writes are transactional: a note's
 `content_hash` is committed only after every one of its chunks embeds
 successfully, so a mid-scan failure can't leave rows that the hash fast-path
 skips forever.
-
-**Summarization** runs in a background worker, one sentence per page, through
-a status lifecycle (`NONE → QUEUED_LOW → QUEUED_HIGH → IN_PROGRESS → OK |
-FAILED`). Two filters keep it honest: a deterministic content gate skips pages
-with almost no narrative text before the LLM is called at all, and a
-junk-summary check drops degenerate outputs like `"Empty."` or `"Summary:"`
-after. Neither is a prompt instruction — models ignore those, and the rule
-can't depend on which chat backend you swapped in. Searching also bumps
-priority: `/query` promotes pending top-10 pages to the high queue, so the
-pages you actually look for get summarized first.
 
 **Serving.** The LLM transport is OpenAI-compatible HTTP throughout —
 `/v1/embeddings` and `/v1/chat/completions` — which is what makes
@@ -227,7 +220,7 @@ Known limitations
 **Thinking models are slow over Ollama.** Qwen3-family models emit a reasoning
 trace by default, and the flag that disables it
 (`chat_template_kwargs.enable_thinking=false`) is one Ollama rejects — so
-summaries run at roughly one note per minute. The tested workaround is a
+even a short answer takes a minute or more. The tested workaround is a
 derived model whose chat template prefills a closed `<think></think>` block;
 `tests/chat_ollama.sh` uses exactly that, under the name `qwen3-nothink`.
 The llama.cpp path has no such problem: it passes `--jinja` and the flag is

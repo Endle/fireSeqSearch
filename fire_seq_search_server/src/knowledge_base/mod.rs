@@ -32,6 +32,13 @@ impl KbPage {
             KbPage::Topic => "Topic",
         }
     }
+
+    /// What the model is asked while this page is generated.
+    pub fn prompts(self) -> &'static [topics::Prompt] {
+        match self {
+            KbPage::Topic => &topics::PROMPTS,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -67,6 +74,8 @@ pub struct PageInfo {
     pub page: KbPage,
     pub updated: Option<String>,
     pub topics: Option<usize>,
+    /// How many notes it leads to, like `1950 of 2159`.
+    pub notes: Option<String>,
 }
 
 pub struct KbJob {
@@ -91,10 +100,6 @@ impl KbJob {
 
     pub fn status(&self) -> KbStatus {
         self.status.lock().unwrap().clone()
-    }
-
-    pub fn is_running(&self) -> bool {
-        self.status.lock().unwrap().state == KbState::Running
     }
 
     /// Claims the only slot. `false` if a job is already running.
@@ -193,8 +198,9 @@ async fn generate(app: Arc<AppState>, job: Arc<KbJob>, page: KbPage) -> Result<W
         return Err("no topic has enough notes for a list, so the page was left alone".to_string());
     }
     let body = list.render(&corpus, |topic| page_file(&notebook, topic).is_some_and(|p| p.exists()));
+    let (reached, all) = list.reach(&corpus);
     let text = format!(
-        "fsq-generated:: true\nfsq-model:: {}\nfsq-updated:: {}\nfsq-topics:: {}\n\n{body}",
+        "fsq-generated:: true\nfsq-model:: {}\nfsq-updated:: {}\nfsq-topics:: {}\nfsq-notes:: {reached} of {all}\n\n{body}",
         app.backend.chat_model_label(),
         timestamp(&jiff::Zoned::now()),
         list.listed(&corpus),
@@ -232,6 +238,7 @@ pub fn page_info(notebook: &Path, page: KbPage) -> Option<PageInfo> {
         page,
         updated: property("fsq-updated").map(str::to_string),
         topics: property("fsq-topics").and_then(|n| n.parse().ok()),
+        notes: property("fsq-notes").map(str::to_string),
     })
 }
 
@@ -309,10 +316,9 @@ mod tests {
     #[test]
     fn one_job_at_a_time_and_a_failure_frees_the_slot() {
         let job = KbJob::new(PathBuf::new());
-        assert!(!job.is_running());
         assert!(job.claim(KbPage::Topic));
         assert!(!job.claim(KbPage::Topic));
-        assert!(job.is_running());
+        assert_eq!(job.status().state, KbState::Running);
         job.finish(Err("model went away".to_string()));
         let s = job.status();
         assert_eq!((s.state, s.error.as_deref()), (KbState::Failed, Some("model went away")));
@@ -324,10 +330,10 @@ mod tests {
     fn page_info_comes_from_the_page_itself() {
         let g = graph("{:file/name-format :triple-lowbar}");
         assert_eq!(page_info(g.path(), KbPage::Topic), None);
-        let text = "fsq-generated:: true\nfsq-updated:: 2026-01-02 03:04:05\nfsq-topics:: 32\n\n- fsq-topics:: 9\n";
+        let text = "fsq-generated:: true\nfsq-updated:: 2026-01-02 03:04:05\nfsq-topics:: 32\nfsq-notes:: 7 of 9\n\n- fsq-topics:: 9\n";
         replace_page(g.path(), KbPage::Topic, text, &g.path().join("b")).unwrap();
         let info = page_info(g.path(), KbPage::Topic).unwrap();
-        assert_eq!((info.updated.as_deref(), info.topics), (Some("2026-01-02 03:04:05"), Some(32)));
+        assert_eq!((info.updated.as_deref(), info.topics, info.notes.as_deref()), (Some("2026-01-02 03:04:05"), Some(32), Some("7 of 9")));
     }
 
     #[test]

@@ -230,8 +230,7 @@ struct StreamChatRequest<'a> {
 
 // Disables the Qwen3-family thinking trace via the jinja chat template.
 // Without this, every chat call generates thousands of reasoning tokens
-// before the actual answer — summarizing one note then takes ~100s and the
-// summary backlog drains at roughly 1/min. The `/no_think` magic string in
+// before the actual answer — a one-sentence reply then takes ~100s. The `/no_think` magic string in
 // the prompt is a Qwen3-original convention that the Qwen3.5 build ignores;
 // this flag is the supported control.
 #[derive(Serialize, Clone, Copy)]
@@ -346,7 +345,7 @@ impl LlmBackend {
         let mut rb = self
             .client
             .post(&url)
-            // Override the client-wide 60s timeout: summarizing a long page on
+            // Override the client-wide 60s timeout: answering a long prompt on
             // CPU/limited-GPU can take longer than that. Same rationale as
             // chat_stream below.
             .timeout(Duration::from_secs(600))
@@ -482,13 +481,6 @@ impl LlmBackend {
             self.model_status(&self.embed, &self.embed_label, &self.embed_last),
             self.model_status(&self.chat, &self.chat_label, &self.chat_last),
         )
-    }
-
-    /// True if a model is certain to be out of reach. A server without
-    /// `/health` never is: only the next real request can tell.
-    pub async fn is_down(&self) -> bool {
-        let (embed, chat) = futures::join!(self.probe(&self.embed), self.probe(&self.chat));
-        [embed, chat].into_iter().flatten().any(|p| p.is_err())
     }
 
     async fn model_status(&self, endpoint: &EndpointHandle, name: &str, last: &LastCall) -> ModelStatus {
@@ -643,8 +635,8 @@ mod tests {
     #[test]
     fn strip_think_artifact_preserves_clean_response() {
         // Steady-state with enable_thinking=false and a model that obeys.
-        let out = strip_think_artifact("Just the summary.");
-        assert_eq!(out, "Just the summary.");
+        let out = strip_think_artifact("Just the answer.");
+        assert_eq!(out, "Just the answer.");
     }
 
     #[test]

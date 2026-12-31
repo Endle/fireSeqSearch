@@ -7,7 +7,7 @@
 # Usage:  bash tests/run_smoke.sh [llamacpp|ollama] [lite|full] [query]
 #
 #   lite  the committed tests/astro-wiki-lite fixture (2 notes). Fast, hermetic,
-#         proves the plumbing: walker parity, URI integrity, summary health.
+#         proves the plumbing: walker parity, URI integrity.
 #         It CANNOT judge ranking — with 2 notes there is nothing to outrank.
 #   full  the real AstroWiki_2.0 vault (~366 notes; cloned + cached on first run,
 #         ~1GB on disk). The only mode that can test whether score priority and /ask

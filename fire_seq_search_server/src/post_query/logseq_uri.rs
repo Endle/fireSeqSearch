@@ -59,8 +59,9 @@ pub struct JournalDate {
     pub date: u32,
 }
 
-impl JournalDate {
-    pub fn to_str(&self, _: &ServerInformation) -> String {
+/// The page title Logseq gives a diary day by default, like `Nov 26th, 2022`.
+impl std::fmt::Display for JournalDate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut result = Vec::new();
         result.push(match self.month {
             1 => "Jan",
@@ -108,7 +109,7 @@ impl JournalDate {
         result.push(", ".to_string());
         result.push(self.year.to_string());
 
-        result.concat()
+        f.write_str(&result.concat())
     }
 }
 
@@ -124,7 +125,7 @@ fn generate_logseq_journal_uri(title: &str, server_info: &ServerInformation) -> 
         }
         Some(x) => x
     };
-    let journal_name = dt.to_str(server_info);
+    let journal_name = dt.to_string();
     uri.query_pairs_mut()
         .append_pair("page", &journal_name);
     uri.to_string()
@@ -189,12 +190,11 @@ mod test_logseq_uri {
 
     #[test]
     fn test_parse() {
-        let server_info = generate_server_info_for_test();
         assert_eq!(None, parse_date_from_str("22"));
         let d = parse_date_from_str("2022_12_05");
         assert!(d.is_some());
         let d = d.unwrap();
-        assert_eq!(d.to_str(&server_info), "Dec 5th, 2022");
+        assert_eq!(d.to_string(), "Dec 5th, 2022");
     }
     #[test]
     fn test_generate() {

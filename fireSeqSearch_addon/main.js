@@ -89,14 +89,13 @@ const fireSeqSearchScriptCSS = `
         text-decoration-thickness: 1px;
         text-underline-offset: 2px;
     }
-    .fireSeqSearchHitSummary {
+    .fireSeqSearchHitSnippet {
         color: #4d5156;
-        margin-left: 0.4em;
-    }
-    .fireSeqSearchHitSummary::before {
-        content: "\\2014\\00A0";
-        color: #bdc1c6;
-        margin-right: 0.2em;
+        display: -webkit-box;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 2;
+        overflow: hidden;
+        overflow-wrap: anywhere;
     }
     .fireSeqSearchHighlight {
         padding: 0 4px;
@@ -224,7 +223,6 @@ function checkUserOptions() {
         /*global browser */
         browser.storage.sync.get("debugStr"),
         browser.storage.sync.get("ExperimentalLayout"),
-        browser.storage.sync.get("ShowHighlight"),
         browser.storage.sync.get("ShowScore")
     ]).then(function(res) {
         consoleLogForDebug(res);
@@ -232,8 +230,7 @@ function checkUserOptions() {
         const options = {
             debugStr: res[0].debugStr,
             ExperimentalLayout: res[1].ExperimentalLayout,
-            ShowHighlight: res[2].ShowHighlight,
-            ShowScore: res[3].ShowScore
+            ShowScore: res[2].ShowScore
         }
         return options;
     });
@@ -515,10 +512,9 @@ function createFireSeqDom(serverInfo, parsedSearchResult, caps, searchParameter)
     const toggle = document.createElement("div");
     toggle.classList.add("fireSeqSearchViewToggle");
 
-    function setSummaryState(cl, state) {
-        const prop = state ? '' : 'none';
-        for (const el of document.querySelectorAll(cl)) {
-            el.style.display = prop;
+    function showSnippets(yes) {
+        for (const el of document.querySelectorAll(".fireSeqSearchHitSnippet")) {
+            el.style.display = yes ? '' : 'none';
         }
     }
     function makeSegment(label, onActivate) {
@@ -532,14 +528,14 @@ function createFireSeqDom(serverInfo, parsedSearchResult, caps, searchParameter)
         return seg;
     }
     const segHide = makeSegment("Hide", function () {
-        setSummaryState(".fireSeqSearchHitSummary", false);
+        showSnippets(false);
     });
-    const segSummary = makeSegment("Summary", function () {
-        setSummaryState(".fireSeqSearchHitSummary", true);
+    const segSnippet = makeSegment("Text", function () {
+        showSnippets(true);
     });
-    segSummary.classList.add("active"); // default render shows summaries
+    segSnippet.classList.add("active"); // shown by default
     toggle.appendChild(segHide);
-    toggle.appendChild(segSummary);
+    toggle.appendChild(segSnippet);
     titleBar.appendChild(toggle);
 
     const spacer = document.createElement("div");
@@ -551,6 +547,17 @@ function createFireSeqDom(serverInfo, parsedSearchResult, caps, searchParameter)
     div.appendChild(titleBar);
     if (ask) { div.appendChild(ask.answerBox); }
     return div;
+}
+
+// One line of plain words out of Markdown bullets.
+function snippetText(markdown) {
+    return (markdown || "")
+        .replace(/^(\s*([-*]|#+)\s+)+/gm, "")
+        .replace(/!?\[([^\[\]]+)\]\([^)]*\)/g, "$1")
+        .replace(/\[\[([^\[\]]+)\]\]/g, "$1")
+        .replace(/\*\*/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
 }
 
 async function appendResultToSearchResult(serverInfo, parsedSearchResult, dom) {
@@ -570,12 +577,12 @@ async function appendResultToSearchResult(serverInfo, parsedSearchResult, dom) {
             const href = createHrefToLogseq(record, serverInfo);
             li.appendChild(href);
 
-            // Summary text comes from an LLM run over the user's notes; render
-            // as text, not HTML. Notes ingested from the web can carry script
-            // fragments and the model will reproduce them verbatim.
-            const summary = createElementWithText("span", record.summary || "");
-            summary.classList.add('fireSeqSearchHitSummary');
-            li.appendChild(summary);
+            // The matching lines of the note. Render as text, not HTML: notes
+            // ingested from the web can carry script fragments.
+            const snippet = createElementWithText("div", snippetText(record.top_snippet));
+            snippet.classList.add('fireSeqSearchHitSnippet');
+            snippet.title = snippet.textContent; // all of it, where two lines are too few
+            li.appendChild(snippet);
 
             hitList.appendChild(li);
         }

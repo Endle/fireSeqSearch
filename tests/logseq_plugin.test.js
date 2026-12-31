@@ -21,7 +21,6 @@ function status(change = () => {}) {
       embed: { name: 'bge-m3', address: 'localhost:8082', managed: true, state: 'up', error: null },
     },
     indexer: { total_notes: 2640, indexed_notes: 2640, indexed_chunks: 9, in_flight: false, last_scan_at: NOW - 60, failed_notes: 0, error: null },
-    summarizer: { ok: 2640, pending: 0, failed: 0, state: 'idle', detail: null, failures: [] },
     kb: { job: { state: 'idle', step: '', done: 0, total: 0, error: null }, pages: [{ page: 'Topic', updated: '2026-12-31 10:07:21', topics: 35 }] },
   }
   change(s)
@@ -90,9 +89,9 @@ test('a healthy server: no problems, plain numbers', async () => {
   assert.deepEqual(v.headline, ['ok', 'Running'])
   assert.equal(v.server, 'Version 1.0.1, up 12 min')
   assert.equal(v.notes, '2,640 notes indexed')
-  assert.equal(v.summaries, '2,640 of 2,640 done')
   assert.deepEqual([v.topic, v.topicMore], ['35 topics', 'Written 2026-12-31 10:07:21'])
-  assert.deepEqual([v.canRegenerate, v.canOpen, v.canRetry], [true, true, false])
+  assert.deepEqual([v.canRegenerate, v.canOpen], [true, true])
+  assert.equal((await start()).describe(status((s) => { s.kb.pages[0].notes = '1950 of 2159' })).topic, '35 topics, leading to 1950 of 2159 notes')
 })
 
 test('each problem is named, with the command to fix it', async () => {
@@ -122,30 +121,19 @@ test('Topic is not regenerated for another graph, without a model, or twice', as
   assert.deepEqual([running.topic, running.topicBar, running.topicMore, running.canRegenerate], ['Reading notes, 3 of 17', [2, 17], 'Running for 1 min', false])
 })
 
-test('failures say why, and one reason is said once', async () => {
+test('failures say why', async () => {
   const v = (await start()).describe(status((s) => {
     Object.assign(s.indexer, { failed_notes: 1, error: 'pages/a.md: broken' })
-    Object.assign(s.summarizer, { ok: 2630, pending: 3, failed: 7, state: 'waiting', failures: [{ page: 'A', error: 'too long' }, { page: 'B', error: null }, { page: 'C', error: 'too long' }] })
     Object.assign(s.kb.job, { state: 'failed', error: 'the chat model did not answer' })
   }))
   assert.match(v.notesError, /1 note could not be indexed.*broken/)
-  assert.equal(v.summariesMore, '3 to go. Waiting for a model.')
-  assert.deepEqual(v.failures, ['7 pages failed earlier. Press Retry to try again.', 'A, C: too long', 'B: the reason was not recorded', 'and 4 more'])
   assert.match(v.topicError, /unchanged.*did not answer/)
-  assert.equal(v.canRetry, true)
-})
-
-test('a failed page does not look like a paused one', async () => {
-  const p = await start()
-  const more = (pending) => p.describe(status((s) => Object.assign(s.summarizer, { pending, failed: 1, state: 'paused' }))).summariesMore
-  assert.equal(more(0), '')
-  assert.equal(more(2), '2 to go. Paused while a page is generated.')
 })
 
 test('the buttons ask the server for the right thing', async () => {
-  const p = await start({ '/status': [status()], '/reindex': [''], '/summaries/retry': [{ retried: 1 }], '/kb/generate': [{ state: 'running' }] })
-  for (const id of ['scan', 'retry', 'regenerate', 'open']) await p.click(id)
-  assert.deepEqual(p.posts(), [['/reindex', '{}'], ['/summaries/retry', '{}'], ['/kb/generate', '{"page":"Topic"}']])
+  const p = await start({ '/status': [status()], '/reindex': [''], '/kb/generate': [{ state: 'running' }] })
+  for (const id of ['scan', 'regenerate', 'open']) await p.click(id)
+  assert.deepEqual(p.posts(), [['/reindex', '{}'], ['/kb/generate', '{"page":"Topic"}']])
   assert.ok(p.seen.calls.every((c) => c.headers['Content-Type'] === 'application/json'))
   assert.deepEqual(p.seen.opened, ['fireSeqSearchKnowledgeBase/Topic'])
   assert.equal(p.page.problems.children.length, 0)
@@ -188,6 +176,21 @@ test('the cursor leaves Topic while it is regenerated, and only then', async () 
   assert.equal(await left(busy, 'Coffee'), false)
   assert.equal(await left(busy, null), false)
   assert.equal(await left(idle, 'fireSeqSearchKnowledgeBase/Topic'), false)
+})
+
+test('the prompts are the server\'s own, fetched when they are opened', async () => {
+  const prompts = [{ step: 'Is it a subject?', when: 'Once for each label.', text: 'Answer <b>yes</b> or no.' }]
+  const p = await start({ '/status': [status()], '/kb/prompts': [[{ page: 'Topic', prompts }], new Error('404')] })
+  const open = async (yes) => { p.page.prompts.open = yes; p.page.prompts.on.toggle(); await p.settle() }
+  await open(false)
+  assert.ok(!p.seen.calls.some((c) => c.url.endsWith('/kb/prompts')))
+  await open(true)
+  const [title, when, words] = p.page['prompts-list'].children[0].children[0].children
+  assert.deepEqual([title, when, words].map((e) => e.children[0]), ['Is it a subject?', 'Once for each label.', 'Answer <b>yes</b> or no.'])
+  await open(true)
+  assert.match(p.page['prompts-note'].textContent, /too old/)
+  assert.equal(p.page['prompts-list'].children.length, 0)
+  assert.deepEqual(p.posts(), [])
 })
 
 test('an old server is told apart from none', async () => {

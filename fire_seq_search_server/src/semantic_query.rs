@@ -4,8 +4,8 @@ use log::info;
 
 use crate::config::ServerInformation;
 use crate::indexer::chunker::split_into_obsidian_units;
-use crate::indexer::store::{summary_status_str, ChunkDetail, NoteDetail, SUMMARY_OK};
-use crate::indexer::{IndexerHandle, Store, SummarizerHandle};
+use crate::indexer::store::{ChunkDetail, NoteDetail};
+use crate::indexer::{IndexerHandle, Store};
 use crate::llm_backend::LlmBackend;
 use crate::note_intake::{is_stub_unit, split_into_top_level_units, NotebookSoftware};
 use crate::post_query::app_uri::generate_uri_v2;
@@ -33,8 +33,10 @@ pub struct PageHit {
     pub score: f32,
     pub top_snippet: String,
     pub chunk_id: i64,
-    pub summary: Option<String>,
-    pub summary_status: &'static str,
+    /// Cosine similarity of the shown chunk, or 1 if it contains the query word
+    /// for word. Unlike `score`, which only knows ranks, this says how good a match is.
+    #[serde(skip)]
+    pub similarity: f32,
 }
 
 pub async fn semantic_query(
@@ -42,7 +44,6 @@ pub async fn semantic_query(
     backend: &LlmBackend,
     indexer: &IndexerHandle,
     store: &Store,
-    summarizer: Option<&SummarizerHandle>,
     min_score: f32,
     server_info: &ServerInformation,
 ) -> Result<Vec<PageHit>, String> {
@@ -69,10 +70,11 @@ pub async fn semantic_query(
     let top_chunk_score = dense_scored.first().map(|(s, _)| *s).unwrap_or(0.0);
     // Gate dense's contribution by min_score: anything below threshold is
     // semantically too weak to be worth ranking even at the bottom of the
-    // top-200. The lexical and summary passes still get a chance to surface
-    // these chunks if they're a strong literal/page-level match.
+    // top-200. The lexical pass still gets a chance to surface these chunks
+    // if they're a strong literal/page-level match.
     dense_scored.retain(|(s, _)| *s >= min_score);
     dense_scored.truncate(RANK_DEPTH);
+    let similarity: HashMap<i64, f32> = dense_scored.iter().map(|(s, id)| (*id, *s)).collect();
     let dense_rank: HashMap<i64, usize> = dense_scored
         .iter()
         .enumerate()
@@ -157,65 +159,17 @@ pub async fn semantic_query(
         }
     }
 
-    // ---- Summary signal -----------------------------------------------
-    // Per-note page-level dense signal, contributed via RRF rank just like
-    // the chunk-level passes. Recovers notes whose gist matches the query
-    // but whose individual chunks are diluted by competing topics.
-    let summary_vec = indexer.summary_vec.read().await;
-    let summary_total = summary_vec.len();
-    let mut summary_scored: Vec<(f32, i64)> = summary_vec
-        .iter()
-        .map(|(nid, emb)| (dot(emb, &query_emb), *nid))
-        .collect();
-    drop(summary_vec);
-    summary_scored
-        .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    let top_summary_score = summary_scored.first().map(|(s, _)| *s).unwrap_or(0.0);
-    summary_scored.retain(|(s, _)| *s >= min_score);
-    summary_scored.truncate(RANK_DEPTH);
-    let summary_rank: HashMap<i64, usize> = summary_scored
-        .iter()
-        .enumerate()
-        .map(|(i, (_, nid))| (*nid, i))
-        .collect();
-
-    // ---- Final per-note fusion ----------------------------------------
-    let mut all_note_ids: std::collections::HashSet<i64> =
-        std::collections::HashSet::with_capacity(
-            note_best_chunk.len() + summary_rank.len(),
-        );
-    all_note_ids.extend(note_best_chunk.keys());
-    all_note_ids.extend(summary_rank.keys());
-
-    let mut note_hits: Vec<(f32, i64, i64)> = Vec::new();
-    for note_id in all_note_ids {
-        let (chunk_rrf, chunk_id) = note_best_chunk
-            .get(&note_id)
-            .copied()
-            .unwrap_or((0.0, -1));
-        let summary_rrf = summary_rank
-            .get(&note_id)
-            .map(|r| 1.0 / (RRF_K + *r as f32))
-            .unwrap_or(0.0);
-        let combined = chunk_rrf + summary_rrf;
-        if combined <= 0.0 {
-            continue;
-        }
-        note_hits.push((combined, note_id, chunk_id));
-    }
+    let mut note_hits: Vec<(f32, i64, i64)> =
+        note_best_chunk.iter().map(|(note_id, (rrf, chunk_id))| (*rrf, *note_id, *chunk_id)).collect();
 
     info!(
-        "hybrid retrieval: chunks={} dense_kept={} (top={:.3}, ≥{:.3}) \
-         lex_kept={} (top={:.3}) summaries={} kept={} (top={:.3}) → fused notes={}",
+        "hybrid retrieval: chunks={} dense_kept={} (top={:.3}, ≥{:.3}) lex_kept={} (top={:.3}) → fused notes={}",
         chunk_total,
         dense_rank.len(),
         top_chunk_score,
         min_score,
         lex_rank.len(),
         top_lex_score,
-        summary_total,
-        summary_rank.len(),
-        top_summary_score,
         note_hits.len(),
     );
 
@@ -251,55 +205,27 @@ pub async fn semantic_query(
             Some(n) => n,
             None => continue,
         };
-        // chunk_id == -1 means this note hit via the summary signal alone;
-        // there's no chunk anchor to render. Fall back to summary-derived
-        // preview text.
-        let (top_snippet, chunk_text_for_log) = match id_to_detail.get(chunk_id) {
-            Some(c) => {
-                let snippet = snippet_map
-                    .get(chunk_id)
-                    .cloned()
-                    .unwrap_or_else(|| first_content_line(&c.text, &note.page_title));
-                (truncate_chars(&snippet, SNIPPET_MAX_CHARS), preview(&c.text, 200))
-            }
-            None => (
-                note.summary
-                    .as_deref()
-                    .map(|s| s.lines().next().unwrap_or("").to_string())
-                    .unwrap_or_default(),
-                "(summary-only hit, no chunk anchor)".to_string(),
-            ),
-        };
+        let Some(chunk) = id_to_detail.get(chunk_id) else { continue };
+        let snippet = snippet_map
+            .get(chunk_id)
+            .cloned()
+            .unwrap_or_else(|| first_content_line(&chunk.text, &note.page_title));
         let logseq_uri = generate_uri_v2(&note.page_title, &note.rel_path, server_info);
-        let status_str = summary_status_str(note.summary_status);
         info!(
-            "hit: page={:?} score={:.3} chunk_id={} summary={} chunk_text={:?}",
+            "hit: page={:?} score={:.3} chunk_id={} chunk_text={:?}",
             note.page_title,
             score,
             chunk_id,
-            status_str,
-            chunk_text_for_log,
+            preview(&chunk.text, 200),
         );
-
-        // If this page doesn't have a usable summary yet, ask the summarizer
-        // to bump it to the top of the queue. Best-effort: we don't block on
-        // it. Also persist the QUEUED_HIGH state so it stays prioritized
-        // across restarts.
-        if note.summary_status != SUMMARY_OK {
-            if let Some(s) = summarizer {
-                s.request_high_priority(note.id);
-            }
-            let _ = store.promote_to_high(note.id);
-        }
 
         result.push(PageHit {
             title: note.page_title.clone(),
             logseq_uri,
             score: *score,
-            top_snippet,
+            top_snippet: truncate_chars(&snippet, SNIPPET_MAX_CHARS),
             chunk_id: *chunk_id,
-            summary: note.summary.clone(),
-            summary_status: status_str,
+            similarity: if lex_rank.contains_key(chunk_id) { 1.0 } else { similarity.get(chunk_id).copied().unwrap_or(0.0) },
         });
     }
 

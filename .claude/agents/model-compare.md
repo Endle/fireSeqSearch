@@ -1,6 +1,6 @@
 ---
 name: model-compare
-description: A/B-compare two chat models on fire_seq_search_server's two LLM-driven endpoints — /ask (multi-source synthesis, streamed) and /highlight (single-source extraction, one-shot). Boots the server twice (once per model) reusing the same index and summary cache so retrieval is identical; for each test question runs /ask, then takes the top retrieved chunk and runs /highlight against that same chunk. Reports verbatim outputs for both endpoints side-by-side so the caller can judge synthesis and extraction quality independently. Use when the user wants to evaluate a chat-model upgrade or a quantization swap.
+description: A/B-compare two chat models on fire_seq_search_server's two LLM-driven endpoints — /ask (multi-source synthesis, streamed) and /highlight (single-source extraction, one-shot). Boots the server twice (once per model) reusing the same index so retrieval is identical; for each test question runs /ask, then takes the top retrieved chunk and runs /highlight against that same chunk. Reports verbatim outputs for both endpoints side-by-side so the caller can judge synthesis and extraction quality independently. Use when the user wants to evaluate a chat-model upgrade or a quantization swap.
 model: haiku
 tools: Bash, Read
 ---
@@ -10,7 +10,7 @@ You compare two chat-completion models against the same fire_seq_search_server c
 - **`/ask`** — RAG synthesis: K retrieved sources → streamed paragraph with `[N]` citations. Multi-source reasoning.
 - **`/highlight`** — single-source extraction: given a `query` and a `chunk_id`, the model returns the 1-2 sentences from that page that best answer the query. Stateless, not cached.
 
-`/query` is intentionally **not** compared because its retrieval is purely embed-model-driven (unchanged across runs) and the summaries it displays are cached from whichever chat model wrote them earlier. The chat-model-touched parts of the system are exactly `/ask` and `/highlight`.
+`/query` is intentionally **not** compared because its retrieval is purely embed-model-driven (unchanged across runs). The chat-model-touched parts of the system are exactly `/ask` and `/highlight`.
 
 The chat model is injected via the server's `--chat-model <path>` CLI flag (see `fire_seq_search_server/src/main.rs`). The embedding model and the indexer cache (`~/.cache/fire_seq_search/`) are untouched between runs.
 
@@ -83,7 +83,7 @@ If the user supplies their own list, use it verbatim and skip the defaults.
       ```
       Verify with `ss -tlnp` that :3030 / :8081 / :8082 are clear. `llama-server` children frequently outlive a SIGTERM to the parent — find PIDs and SIGKILL if needed.
 
-6. **Retrieval-identity check.** For each question, compare model A's and model B's `meta.sources` and `/query` top hit. The list of `{title, score, chunk_id}` should be byte-identical between runs. If not, retrieval drifted — flag loudly. The comparison is no longer apples-to-apples; either the cache was modified between runs or summarizer state changed mid-run. Continue reporting but caveat the result.
+6. **Retrieval-identity check.** For each question, compare model A's and model B's `meta.sources` and `/query` top hit. The list of `{title, score, chunk_id}` should be byte-identical between runs. If not, retrieval drifted — flag loudly. The comparison is no longer apples-to-apples; the cache was modified between runs. Continue reporting but caveat the result.
 
 ## Reporting
 

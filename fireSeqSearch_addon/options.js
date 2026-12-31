@@ -6,8 +6,7 @@ function saveOptions(e) {
     browser.storage.sync.set({
         debugStr: document.querySelector("#debugStr").value,
         ExperimentalLayout: ex,
-        ShowScore: document.querySelector("#ShowScore").checked,
-        ShowHighlight: document.querySelector("#ShowHighlight").checked
+        ShowScore: document.querySelector("#ShowScore").checked
     });
 }
 
@@ -27,12 +26,6 @@ function restoreOptions() {
         }
     });
 
-    browser.storage.sync.get('ShowHighlight')
-        .then((res) => {
-        if (res.ShowHighlight) {
-            document.querySelector("#ShowHighlight").checked = true;
-        }
-    });
     browser.storage.sync.get('ShowScore')
         .then((res) => {
             if (res.ShowScore) {

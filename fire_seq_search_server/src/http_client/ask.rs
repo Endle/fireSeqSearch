@@ -3,22 +3,21 @@
 //! Wire format (Server-Sent Events):
 //!   event: meta   data: {"question": "...", "confidence": "high"|"low",
 //!                        "sources": [{"idx":1,"title":..,"logseq_uri":..,
-//!                        "score":..,"summary_status":..}, ...]}
+//!                        "score":..}, ...]}
 //!   event: delta  data: {"text": "..."}        (repeated, token chunks)
 //!   event: done   data: {"cited":[1,3],"invalid":[],"chars":N,"answered":bool,
 //!                        "confidence":"high"|"low"}
 //!   event: error  data: {"message": "..."}     (terminal, on failure)
 //!
-//! When the best retrieval score is below `CONFIDENT_SCORE` the sources are
+//! When the best match is less similar than `CONFIDENT_SIMILARITY` the sources are
 //! probably only loosely related, so we switch to a "low-confidence" prompt:
 //! instead of synthesising a confident answer (which, on an off-topic source
 //! set, reads as fluent-but-wrong), the model just points at what each source
 //! mentions — "this note [2] mentions A, B, C, which might answer you" — and
 //! lets the reader follow the links into their own notebook.
 //!
-//! Retrieval reuses `semantic_query` — which already bumps pending-summary
-//! pages onto the high-priority summarizer queue — then feeds the top-K pages
-//! (`summary` + best chunk) to a single streamed chat call. Cited `[N]` markers
+//! Retrieval reuses `semantic_query`, then feeds the best chunk of each of the
+//! top-K pages to a single streamed chat call. Cited `[N]` markers
 //! in the answer are validated server-side against the retrieved set.
 
 use std::collections::{HashMap, HashSet};
@@ -54,15 +53,13 @@ const MAX_QUESTION_CHARS: usize = 4000;
 /// `CAP_TOKENS`, so a single packed chunk fits without truncation.
 const EXCERPT_BUDGET_CHARS: usize = 2400;
 
-/// Retrieval scores at/above this look like a genuine topical match; below it
-/// we treat the source set as "loosely related" and switch to the
-/// low-confidence answer mode (see module docs). Scale is the RRF-fused score
-/// from `semantic_query`: `1/(60+rank_dense) + 1/(60+rank_lex) + 1/(60+rank_summary)`,
-/// so a chunk ranked #1 in all three passes tops out at ~0.050 and a single
-/// top-1 pass alone contributes ~0.017. Calibration target: real on-topic
-/// proper-noun queries (e.g. "dota") land around 0.025-0.032 on this corpus
-/// and should be answered confidently, so the gate sits just below that.
-const CONFIDENT_SCORE: f32 = 0.020;
+/// From this similarity on, the best match is probably about the question; below it
+/// we treat the source set as "loosely related" and switch to the low-confidence
+/// answer mode (see module docs). Measured with bge-m3 on the author's notebook:
+/// 43 of 45 questions about the notes reach 0.54 and 41 reach 0.56, against 5 and 1
+/// of 24 questions about things that aren't in them. The fused `score` can't tell
+/// these apart: some note always ranks first.
+const CONFIDENT_SIMILARITY: f32 = 0.55;
 
 const NO_NOTES_MSG: &str = "I don't have any notes covering that.";
 
@@ -108,16 +105,14 @@ async fn run_ask(engine: &AppState, req: &AskRequest, tx: &mut EventTx) -> Resul
         &engine.backend,
         indexer,
         &engine.store,
-        engine.summarizer.as_ref(),
         engine.min_score,
         &engine.server_info,
     )
     .await?;
     let hits: Vec<_> = hits.into_iter().take(k).collect();
 
-    // `hits` come back sorted by descending score, so the first is the best.
-    let top_score = hits.first().map(|h| h.score).unwrap_or(0.0);
-    let low_confidence = top_score < CONFIDENT_SCORE;
+    let similarity = hits.iter().map(|h| h.similarity).fold(0.0, f32::max);
+    let low_confidence = similarity < CONFIDENT_SIMILARITY;
     let confidence = if low_confidence { "low" } else { "high" };
 
     let sources: Vec<Value> = hits
@@ -129,7 +124,6 @@ async fn run_ask(engine: &AppState, req: &AskRequest, tx: &mut EventTx) -> Resul
                 "title": h.title,
                 "logseq_uri": h.logseq_uri,
                 "score": h.score,
-                "summary_status": h.summary_status,
             })
         })
         .collect();
@@ -164,13 +158,6 @@ async fn run_ask(engine: &AppState, req: &AskRequest, tx: &mut EventTx) -> Resul
     for (i, h) in hits.iter().enumerate() {
         let n = i + 1;
         context.push_str(&format!("## Source [{}]: {}\n", n, h.title));
-        if let Some(s) = &h.summary {
-            if !s.trim().is_empty() {
-                context.push_str("Summary: ");
-                context.push_str(s.trim());
-                context.push('\n');
-            }
-        }
         let excerpt = chunk_text
             .get(&h.chunk_id)
             .map(|t| strip_title_prefix(t, &h.title))
@@ -221,8 +208,8 @@ single-source answer, longer when many sources are relevant."
     };
     let user = format!("Question: {}\n\nSources:\n\n{}", question, context);
     info!(
-        "/ask prompt (k={}, confidence={}, top_score={:.3}):\n--- system ---\n{}\n--- user ---\n{}\n--- end ---",
-        hits.len(), confidence, top_score, system, user,
+        "/ask prompt (k={}, confidence={}, similarity={:.3}):\n--- system ---\n{}\n--- user ---\n{}\n--- end ---",
+        hits.len(), confidence, similarity, system, user,
     );
     let messages = vec![
         Message { role: "system".to_string(), content: system.to_string() },

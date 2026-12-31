@@ -7,10 +7,10 @@
 # any chat flavour.
 #
 # Does the deterministic work: index a vault, boot the server, cold-index, query,
-# and assert walker parity, non-empty snippets, no failed summaries, and that
+# and assert walker parity, non-empty snippets, and that
 # every result URI resolves to a real file (so the %2F directory-prefix bug can't
-# come back). Prints a RESULTS block (hits, for a human/LLM to judge snippet &
-# summary *quality*) and a CHECKS block, then exits 0 iff every hard check passed.
+# come back). Prints a RESULTS block (hits, for a human/LLM to judge snippet
+# *quality*) and a CHECKS block, then exits 0 iff every hard check passed.
 #
 # VAULT-AGNOSTIC too: the corpus comes in via env from a part-0 provisioner
 # (vault_lite.sh or vault_full.sh). If that provisioner also hands over an eval
@@ -49,7 +49,6 @@ SERVER_LOG="$FIX_DIR/server.log"
 
 BASE="http://127.0.0.1:3030"
 INDEX_WAIT_MAX="${FSQ_INDEX_WAIT:-600}"   # seconds to wait for the index before querying anyway
-SUMMARY_GRACE="${FSQ_SUMMARY_GRACE:-45}"  # seconds to let top-hit summaries land after the first query
 COLD="${FSQ_COLD:-1}"                     # 1 = wipe DB for a cold-start run; 0 = reuse (fast local iteration)
 
 # ---- check bookkeeping -------------------------------------------------------
@@ -65,9 +64,9 @@ hits=""; nhits=0; eval_out=""
 
 print_report() {
   echo
-  echo "===== RESULTS (query='$QUERY' via $CHAT_FLAVOUR — judge snippet/summary quality) ====="
+  echo "===== RESULTS (query='$QUERY' via $CHAT_FLAVOUR — judge snippet quality) ====="
   if [ -n "$hits" ] && echo "$hits" | jq -e 'type=="array" and length>0' >/dev/null 2>&1; then
-    echo "$hits" | jq -r '.[] | "• \(.title)  [score \(.score)]  \(.summary_status)\n    uri    : \(.logseq_uri)\n    snippet: \(.top_snippet)\n    summary: \(.summary // "(none)")"'
+    echo "$hits" | jq -r '.[] | "• \(.title)  [score \(.score)]\n    uri    : \(.logseq_uri)\n    snippet: \(.top_snippet)"'
   else
     echo "(no hits captured)"
   fi
@@ -219,10 +218,8 @@ else
   warn "walker_parity" "found 0 .md files under vault — check fixture"
 fi
 
-# ---- 7. query (twice: first triggers the lazy summary bump on top hits) ------
+# ---- 7. query ----------------------------------------------------------------
 enc="$(urlencode "$QUERY")"
-curl -s "$BASE/query/$enc" >/dev/null                 # warm: promote top-10 summaries
-sleep "$SUMMARY_GRACE"
 hits="$(curl -s "$BASE/query/$enc")"
 if ! echo "$hits" | jq -e 'type == "array"' >/dev/null 2>&1; then
   echo "$hits" | head -3
@@ -241,10 +238,6 @@ if [ "$nhits" -ge 1 ] 2>/dev/null; then
   top_score="$(echo "$hits" | jq -r '.[0].score')"
   awk "BEGIN{exit !($top_score >= 0.50)}" 2>/dev/null && pass "top_score" "top score $top_score" \
     || warn "top_score" "top score $top_score < 0.50 (weak, or term thin in corpus — Obsidian floor runs low)"
-
-  failed_summaries="$(echo "$hits" | jq '[.[] | select(.summary_status == "failed")] | length')"
-  [ "$failed_summaries" -eq 0 ] && pass "summaries" "no failed summaries" \
-    || fail "summaries" "$failed_summaries hit(s) with summary_status=failed"
 
   # Frontmatter leak: only a snippet that *starts* with a '---' fence indicates a
   # strip regression. A '---' mid-snippet is a Markdown horizontal rule (legit),

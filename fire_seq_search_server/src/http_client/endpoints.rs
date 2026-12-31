@@ -21,18 +21,10 @@ pub struct IndexerStatusJson {
 }
 
 #[derive(serde::Serialize)]
-pub struct SummarizerStatusJson {
-    pub ok: i64,
-    pub pending: i64,
-    pub failed: i64,
-}
-
-#[derive(serde::Serialize)]
 pub struct ServerInfoResponse {
     #[serde(flatten)]
     pub info: ServerInformation,
     pub indexer: Option<IndexerStatusJson>,
-    pub summarizer: Option<SummarizerStatusJson>,
 }
 
 pub async fn get_server_info(
@@ -50,17 +42,9 @@ pub async fn get_server_info(
     } else {
         None
     };
-    let summarizer = match engine_arc.store.count_summary_status() {
-        Ok((ok, pending, failed)) => Some(SummarizerStatusJson { ok, pending, failed }),
-        Err(e) => {
-            error!("/server_info: count_summary_status failed: {}", e);
-            None
-        }
-    };
     Json(ServerInfoResponse {
         info: engine_arc.server_info.clone(),
         indexer,
-        summarizer,
     })
 }
 
@@ -102,6 +86,17 @@ pub async fn kb_status(
     Ok(Json(job.status()))
 }
 
+#[derive(serde::Serialize)]
+pub struct KbPrompts {
+    page: KbPage,
+    prompts: &'static [knowledge_base::topics::Prompt],
+}
+
+/// What the model is asked for each page the server can write.
+pub async fn kb_prompts() -> Json<[KbPrompts; 1]> {
+    Json([KbPage::Topic].map(|page| KbPrompts { page, prompts: page.prompts() }))
+}
+
 /// URL-decode the path-captured term and run the same CJK whitespace
 /// normalization the addon expects. Kept inline here since `/query` is the
 /// only caller.
@@ -133,7 +128,6 @@ pub async fn query(
         &engine_arc.backend,
         indexer,
         &engine_arc.store,
-        engine_arc.summarizer.as_ref(),
         engine_arc.min_score,
         &engine_arc.server_info,
     )

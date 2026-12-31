@@ -15,8 +15,7 @@ pub fn strip(input: &str) -> String {
         // `{{tweet url}}`, `{{cards [[Page]]}}`, `{{cloze answer}}`,
         // `{{namespace [[Parent]]}}`, etc. The on-disk text is a transclusion
         // marker, not the rendered content — embedding it as chunk text
-        // produces UUID-dominated vectors and "this page contains an embed
-        // with ID …" prompt-echo summaries. None of these forms carry
+        // produces UUID-dominated vectors. None of these forms carry
         // extractable narrative content, so strip the whole macro.
         static ref MACRO_CALL: Regex =
             Regex::new(r"\{\{[a-z][a-z-]*(?:\s+[^}]*)?\}\}").unwrap();
@@ -288,16 +287,11 @@ mod tests {
         // The Bin Ma case: a page whose only content is a {{embed ((uuid))}}
         // block-embed marker. The on-disk UUID is meaningless to the LLM and
         // dominates any embedding it lands in. After stripping, the page has
-        // no narrative content and should not pass the summarizer gate.
+        // no narrative content (`embed_only_page_passes_through_to_zero_chunks`).
         let md = "- {{embed ((63509f59-0731-4231-ba77-91096fb044db))}}\n- \n- \n";
         let out = preprocess(LOGSEQ, md);
         assert!(!out.contains("embed"), "macro survived: {out:?}");
         assert!(!out.contains("63509f59"), "uuid survived: {out:?}");
-        assert_eq!(
-            crate::note_intake::narrative_chars(LOGSEQ, md),
-            0,
-            "page should now register as zero-content"
-        );
     }
 
     #[test]
@@ -352,8 +346,7 @@ mod tests {
     #[test]
     fn embed_only_page_passes_through_to_zero_chunks() {
         // End-to-end: a Bin-Ma-shape page goes through chunker as zero chunks
-        // (because narrative_chars is zero → is_stub_unit drops the macro
-        // line after strip).
+        // (is_stub_unit drops the macro line after strip).
         use crate::indexer::chunker::chunk_note;
         let md = "- {{embed ((63509f59-0731-4231-ba77-91096fb044db))}}\n- \n- \n";
         let chunks = chunk_note(LOGSEQ, "Bin Ma", md);

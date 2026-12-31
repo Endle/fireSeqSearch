@@ -35,22 +35,12 @@ function clock(unix, now) {
 }
 
 function modelProblem(kind, model, command) {
-  const effect = kind === 'chat' ? 'No summaries, answers or generated pages until it is back.' : 'Search does not work until it is back.'
+  const effect = kind === 'chat' ? 'No answers or generated pages until it is back.' : 'Search does not work until it is back.'
   const fix = model.managed ? 'The server started it, so restart the server.' : 'Start it, and the server carries on by itself.'
   return {
     text: `The ${kind === 'chat' ? 'chat' : 'embedding'} model does not answer at ${model.address}: ${model.error}. ${effect} ${fix}`,
     command: kind === 'chat' && !model.managed ? command : '',
   }
-}
-
-// Many pages usually fail for one reason, so each reason is said once.
-function byReason(failures) {
-  const pages = new Map()
-  for (const { page, error } of failures) {
-    const reason = error || 'the reason was not recorded'
-    pages.set(reason, [...(pages.get(reason) || []), page])
-  }
-  return [...pages].map(([reason, names]) => `${names.join(', ')}: ${reason}`)
 }
 
 // `status` is the server's answer, or 'down' or 'old'.
@@ -68,7 +58,7 @@ function describe(status, { graph, server, serverCommand, modelCommand, now }) {
     return { headline: ['bad', 'Too old'], problems: [{ text: 'This server is too old for the control panel. Please update it.' }] }
   }
 
-  const { models: { chat, embed }, indexer, summarizer, kb } = status
+  const { models: { chat, embed }, indexer, kb } = status
   const problems = []
   const [theirs, ours] = [lastPart(status.notebook_path), lastPart(graph?.path)]
   const wrongGraph = theirs !== ours
@@ -94,17 +84,6 @@ function describe(status, { graph, server, serverCommand, modelCommand, now }) {
       : `The last scan failed. ${indexer.error}`
   }
 
-  if (summarizer) {
-    const { ok, pending, failed, state, detail, failures } = summarizer
-    view.summaries = `${number(ok)} of ${number(ok + pending + failed)} done`
-    // With nothing left to do, "paused" would read as the reason for a failed page.
-    const doing = { working: `Now: ${detail}`, paused: 'Paused while a page is generated.', waiting: 'Waiting for a model.' }[state] || ''
-    view.summariesMore = pending ? `${number(pending)} to go. ${doing}` : ''
-    view.failures = failed ? [`${plural(failed, 'page')} failed earlier. Press Retry to try again.`, ...byReason(failures)] : []
-    if (failed > failures.length) view.failures.push(`and ${number(failed - failures.length)} more`)
-    view.canRetry = failed > 0
-  }
-
   const running = kb?.job.state === 'running'
   if (kb) {
     const { job } = kb
@@ -115,7 +94,7 @@ function describe(status, { graph, server, serverCommand, modelCommand, now }) {
       view.topicBar = [job.done, job.total]
       view.topicMore = `Running for ${duration(now - job.started_at)}`
     } else {
-      view.topic = !page ? 'Not written yet' : page.topics ? plural(page.topics, 'topic') : 'Written by hand or by an older version'
+      view.topic = !page ? 'Not written yet' : page.topics ? plural(page.topics, 'topic') + (page.notes ? `, leading to ${page.notes} notes` : '') : 'Written by hand or by an older version'
       view.topicMore = written
     }
     view.topicError = job.state === 'failed' ? `The last run failed, and the page is unchanged. ${job.error}` : ''
@@ -126,7 +105,6 @@ function describe(status, { graph, server, serverCommand, modelCommand, now }) {
   view.headline = problems.length ? ['warn', 'Needs attention']
     : running ? ['busy', 'Writing Topic']
     : scanning ? ['busy', 'Scanning notes']
-    : summarizer?.state === 'working' ? ['busy', 'Summarizing']
     : ['ok', 'Running']
   return view
 }
@@ -185,13 +163,10 @@ function draw(view) {
   list('problems', complaint ? [{ text: complaint }, ...view.problems] : view.problems, problemBox)
   $('rows').hidden = !view.server
   if (!view.server) return
-  for (const id of ['server', 'notebook', 'chat', 'embed', 'notes', 'summaries', 'topic']) text(id, view[id])
+  for (const id of ['server', 'notebook', 'chat', 'embed', 'notes', 'topic']) text(id, view[id])
   text('notes-more', view.notesMore)
   text('notes-error', view.notesError)
   bar('notes-bar', view.notesBar)
-  text('summaries-more', view.summariesMore)
-  list('failures', view.failures || [], (line) => element('li', '', line))
-  $('retry').hidden = !view.canRetry
   $('topic-row').hidden = !view.topic
   text('topic-more', view.topicMore)
   text('topic-error', view.topicError)
@@ -253,6 +228,19 @@ async function refresh() {
     modelCommand: logseq.settings?.modelCommand?.trim(),
     now: Date.now() / 1000,
   }))
+}
+
+// Read-only, and asked for each time the list is opened: a newer server may have
+// other prompts.
+async function showPrompts() {
+  if (!$('prompts').open) return
+  const pages = await call('/kb/prompts').catch(() => null)
+  const prompts = Array.isArray(pages) ? pages.find((p) => p.page === 'Topic')?.prompts : null
+  text('prompts-note', prompts
+    ? 'What the chat model is told, in the order it is used. Words in {braces} are filled in each time. They can only be read here.'
+    : 'The server did not send its prompts. It may be down, or too old for this.')
+  list('prompts-list', prompts || [], ({ step, when, text: words }) => element('li', '',
+    element('details', '', element('summary', '', step), element('p', 'minor', when), element('pre', '', words))))
 }
 
 // Looks only while somebody is watching or a page is being generated.
@@ -368,9 +356,9 @@ async function main() {
   document.addEventListener('keydown', (e) => e.key === 'Escape' && hidePanel())
   $('settings').addEventListener('click', () => logseq.showSettingsUI())
   $('scan').addEventListener('click', () => ask('scan the notes', '/reindex', {}, 'text'))
-  $('retry').addEventListener('click', () => ask('retry the summaries', '/summaries/retry', {}))
   $('regenerate').addEventListener('click', () => ask('regenerate Topic', '/kb/generate', { page: 'Topic' }))
   $('open').addEventListener('click', openTopic)
+  $('prompts').addEventListener('toggle', showPrompts)
 
   // Logseq was reloaded while a page was being generated: say when it is ready.
   await refresh()

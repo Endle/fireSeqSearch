@@ -3,13 +3,11 @@
 
 Hits /server_info once, then either runs a single query passed on the
 command line (`tests/test_endpoints.py cruise`) or drops into an interactive
-loop. Renders each hit with its title, score, summary, and top_snippet.
-Summaries are generated asynchronously by the server's background
-summarizer; pages that don't have one yet show as "(pending)".
+loop. Renders each hit with its title, score and top_snippet.
 
 `/ask` (streamed RAG): `tests/test_endpoints.py --ask "what is softmax?"` POSTs
 the question, consumes the SSE stream, and prints sources, the streamed
-answer, and the server-side citation-validation summary.
+answer, and the server-side citation check.
 """
 import json
 import sys
@@ -45,23 +43,13 @@ def run_query(term):
     encoded = urllib.parse.quote(term, safe="")
     print(f"\nGET {BASE}/query/{encoded}")
     hits = http_get(f"/query/{encoded}")
-    pending = sum(1 for h in hits if h.get("summary_status") != "ok")
-    note = f" ({pending} summary pending)" if pending else ""
-    print(f"  {len(hits)} hit(s){note}\n")
+    print(f"  {len(hits)} hit(s)\n")
     return hits
 
 
 def render_hit(i, hit):
     print(f"  [{i}] {hit['title']}   score={hit['score']:.3f}   chunk_id={hit['chunk_id']}")
     print(f"      {hit['logseq_uri']}")
-    status = hit.get("summary_status", "ok")
-    summary = hit.get("summary")
-    if summary:
-        print(f"      summary   : {summary}")
-    elif status == "failed":
-        print("      summary   : (failed to summarize)")
-    else:
-        print("      summary   : (pending — re-run query in a moment)")
     print(f"      top_snippet : {hit['top_snippet']}")
     print()
 
@@ -117,10 +105,7 @@ def run_ask(question):
                 srcs = data.get("sources", []) if isinstance(data, dict) else []
                 print(f"  sources ({len(srcs)}):")
                 for s in srcs:
-                    print(
-                        f"    [{s['idx']}] {s['title']}   score={s['score']:.3f}"
-                        f"   summary={s.get('summary_status')}"
-                    )
+                    print(f"    [{s['idx']}] {s['title']}   score={s['score']:.3f}")
                     print(f"        {s['logseq_uri']}")
                 print("\n  answer:\n", end="")
                 if not srcs:

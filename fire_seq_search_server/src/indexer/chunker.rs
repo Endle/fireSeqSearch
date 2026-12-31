@@ -540,8 +540,7 @@ mod tests {
     #[test]
     fn obsidian_image_only_note_is_empty() {
         // A note that's nothing but an image embed has no narrative content
-        // post-strip; it should produce no chunks. Gate behavior is tested
-        // in indexer::summarizer.
+        // post-strip; it should produce no chunks.
         let md = "![[diagram.svg]]\n";
         assert_eq!(chunk_note(OBSIDIAN, "Page", md).len(), 0);
     }
