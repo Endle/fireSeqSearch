@@ -228,6 +228,15 @@ async function getStatus() {
   return call('/server_info').then(() => 'old', () => 'down')
 }
 
+// Logseq keeps the text of the block the cursor is in, and saves it over the new
+// page as soon as the cursor leaves. So no cursor in a page about to be replaced.
+async function leaveTopic() {
+  const uuid = await logseq.Editor.checkEditing()
+  const block = uuid && (await logseq.Editor.getBlock(uuid))
+  const page = block && (await logseq.Editor.getPage(block.page.id))
+  if (page?.name === TOPIC.toLowerCase()) await logseq.Editor.exitEditingMode()
+}
+
 async function refresh() {
   const [status, graph] = await Promise.all([getStatus(), logseq.App.getCurrentGraph()])
   const job = status.kb?.job
@@ -236,6 +245,7 @@ async function refresh() {
     else logseq.UI.showMsg(`fireSeqSearch: Topic was not regenerated: ${job.error || 'the server was restarted'}. Your page is unchanged.`, 'error')
   }
   if (job) running = job.state === 'running' // without an answer, keep looking
+  if (running) await leaveTopic().catch(() => {})
   draw(describe(status, {
     graph,
     server: serverUrl(),

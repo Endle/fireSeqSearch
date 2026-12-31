@@ -30,8 +30,8 @@ function status(change = () => {}) {
 const down = (model) => Object.assign(model, { state: 'down', error: 'nothing is running at this address' })
 
 // `answers` maps a path to a list of replies; the last one repeats, an Error is thrown.
-async function start(answers = {}, { graph = '/home/me/logseq' } = {}) {
-  const seen = { calls: [], messages: [], opened: [] }
+async function start(answers = {}, { graph = '/home/me/logseq', editing = null } = {}) {
+  const seen = { calls: [], messages: [], opened: [], left: 0 }
   const next = (list) => (list.length > 1 ? list.shift() : list[0])
   const element = () => ({
     textContent: '', dataset: {}, children: [], on: {},
@@ -53,7 +53,11 @@ async function start(answers = {}, { graph = '/home/me/logseq' } = {}) {
       provideModel: (m) => Object.assign(seen, m),
       useSettingsSchema: nothing, setMainUIInlineStyle: nothing, provideStyle: nothing, showMainUI: nothing, hideMainUI: nothing,
       UI: { showMsg: (text) => seen.messages.push(text), resolveThemeCssPropsVals: async () => ({}) },
-      Editor: { getPage: async () => true },
+      Editor: {
+        // The block being edited has its page's name as its id.
+        checkEditing: async () => editing, getBlock: async (id) => ({ page: { id } }), getPage: async (id) => ({ name: id.toLowerCase() }),
+        exitEditingMode: async () => { seen.left += 1 },
+      },
       App: {
         getCurrentGraph: async () => ({ path: graph }), getUserConfigs: async () => ({}), onThemeModeChanged: nothing,
         registerUIItem: nothing, registerCommandPalette: nothing, pushState: (_, p) => seen.opened.push(p.name),
@@ -174,6 +178,16 @@ test('it only polls while open, or until a running page is ready', async () => {
   await p.later()
   await p.later()
   assert.equal(asked(), before)
+})
+
+test('the cursor leaves Topic while it is regenerated, and only then', async () => {
+  const idle = { '/status': [status()] }
+  const busy = { '/status': [status((s) => { s.kb.job.state = 'running' })] }
+  const left = async (answers, editing) => (await start(answers, { editing })).seen.left > 0
+  assert.equal(await left(busy, 'fireSeqSearchKnowledgeBase/Topic'), true)
+  assert.equal(await left(busy, 'Coffee'), false)
+  assert.equal(await left(busy, null), false)
+  assert.equal(await left(idle, 'fireSeqSearchKnowledgeBase/Topic'), false)
 })
 
 test('an old server is told apart from none', async () => {
