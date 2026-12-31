@@ -1,5 +1,6 @@
 fire_seq_search_server/target
 dev_scripts
+private_notes/
 # === https://github.com/rust-lang/rust/blob/master/.gitignore ===
 
 ## File system
