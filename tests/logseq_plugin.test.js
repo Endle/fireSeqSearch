@@ -126,9 +126,16 @@ test('failures say why, and one reason is said once', async () => {
   }))
   assert.match(v.notesError, /1 note could not be indexed.*broken/)
   assert.equal(v.summariesMore, '3 to go. Waiting for a model.')
-  assert.deepEqual(v.failures, ['7 pages failed.', 'A, C: too long', 'B: the reason was not recorded', 'and 4 more'])
+  assert.deepEqual(v.failures, ['7 pages failed earlier. Press Retry to try again.', 'A, C: too long', 'B: the reason was not recorded', 'and 4 more'])
   assert.match(v.topicError, /unchanged.*did not answer/)
   assert.equal(v.canRetry, true)
+})
+
+test('a failed page does not look like a paused one', async () => {
+  const p = await start()
+  const more = (pending) => p.describe(status((s) => Object.assign(s.summarizer, { pending, failed: 1, state: 'paused' }))).summariesMore
+  assert.equal(more(0), '')
+  assert.equal(more(2), '2 to go. Paused while a page is generated.')
 })
 
 test('the buttons ask the server for the right thing', async () => {

@@ -97,9 +97,10 @@ function describe(status, { graph, server, serverCommand, modelCommand, now }) {
   if (summarizer) {
     const { ok, pending, failed, state, detail, failures } = summarizer
     view.summaries = `${number(ok)} of ${number(ok + pending + failed)} done`
-    const left = pending ? `${number(pending)} to go. ` : ''
-    view.summariesMore = left + ({ working: `Now: ${detail}`, paused: 'Paused while a page is generated.', waiting: 'Waiting for a model.' }[state] || '')
-    view.failures = failed ? [`${plural(failed, 'page')} failed.`, ...byReason(failures)] : []
+    // With nothing left to do, "paused" would read as the reason for a failed page.
+    const doing = { working: `Now: ${detail}`, paused: 'Paused while a page is generated.', waiting: 'Waiting for a model.' }[state] || ''
+    view.summariesMore = pending ? `${number(pending)} to go. ${doing}` : ''
+    view.failures = failed ? [`${plural(failed, 'page')} failed earlier. Press Retry to try again.`, ...byReason(failures)] : []
     if (failed > failures.length) view.failures.push(`and ${number(failed - failures.length)} more`)
     view.canRetry = failed > 0
   }
