@@ -12,13 +12,17 @@ pub use chunker::{chunk_note, Chunk};
 pub use pipeline::Indexer;
 pub use summarizer::{Summarizer, SummarizerHandle};
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize)]
 pub struct IndexerStatus {
     pub total_notes: usize,
     pub indexed_notes: usize,
     pub indexed_chunks: usize,
     pub in_flight: bool,
     pub last_scan_at: Option<u64>,
+    /// Notes the current or last scan could not process; the next one tries again.
+    pub failed_notes: usize,
+    /// The last thing that went wrong in that scan.
+    pub error: Option<String>,
 }
 
 #[derive(Clone)]

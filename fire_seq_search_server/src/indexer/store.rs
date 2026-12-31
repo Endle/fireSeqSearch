@@ -68,7 +68,8 @@ impl Store {
                summary           TEXT,
                summary_status    INTEGER NOT NULL DEFAULT 0,
                summary_attempts  INTEGER NOT NULL DEFAULT 0,
-               summary_embedding BLOB
+               summary_embedding BLOB,
+               summary_error     TEXT
              );
              CREATE TABLE IF NOT EXISTS chunks (
                id        INTEGER PRIMARY KEY,
@@ -92,6 +93,7 @@ impl Store {
             "ALTER TABLE notes ADD COLUMN summary_status INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE notes ADD COLUMN summary_attempts INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE notes ADD COLUMN summary_embedding BLOB",
+            "ALTER TABLE notes ADD COLUMN summary_error TEXT",
             "CREATE INDEX IF NOT EXISTS idx_notes_summary_status ON notes(summary_status)",
         ] {
             match conn.execute(stmt, []) {
@@ -276,20 +278,24 @@ impl Store {
 
     // ---- Summary lifecycle methods ----
 
-    pub fn pull_low_priority_candidate(&self) -> Result<Option<i64>, IndexerError> {
+    /// The next page that still needs a summary, searched-for pages first. Those
+    /// are normally handed over through the summarizer's in-memory queue; they
+    /// are included here because that queue is lost on a restart and drops
+    /// entries when full, which used to leave them waiting forever.
+    pub fn pull_summary_candidate(&self) -> Result<Option<i64>, IndexerError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id FROM notes
-             WHERE summary_status IN (?1, ?2)
-               AND summary_attempts < ?3
-             ORDER BY id ASC
+             WHERE summary_status IN (?1, ?2, ?3)
+               AND summary_attempts < ?4
+             ORDER BY summary_status = ?3 DESC, id ASC
              LIMIT 1",
         )?;
         // Distinguish "no candidate" (normal) from real DB errors. The old
         // code .ok()'d both, which made the summarizer look idle and silently
         // loop on a broken DB.
         match stmt.query_row(
-            params![SUMMARY_NONE, SUMMARY_QUEUED_LOW, SUMMARY_MAX_ATTEMPTS],
+            params![SUMMARY_NONE, SUMMARY_QUEUED_LOW, SUMMARY_QUEUED_HIGH, SUMMARY_MAX_ATTEMPTS],
             |row| row.get::<_, i64>(0),
         ) {
             Ok(id) => Ok(Some(id)),
@@ -450,14 +456,15 @@ impl Store {
         Ok((ok, total - ok - failed, failed))
     }
 
-    pub fn record_summary_failure(&self, note_id: i64) -> Result<i64, IndexerError> {
+    pub fn record_summary_failure(&self, note_id: i64, error: &str) -> Result<i64, IndexerError> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE notes
              SET summary_attempts = summary_attempts + 1,
-                 summary_status   = CASE WHEN summary_attempts + 1 >= ?1 THEN ?2 ELSE ?3 END
+                 summary_status   = CASE WHEN summary_attempts + 1 >= ?1 THEN ?2 ELSE ?3 END,
+                 summary_error    = ?5
              WHERE id = ?4",
-            params![SUMMARY_MAX_ATTEMPTS, SUMMARY_FAILED, SUMMARY_NONE, note_id],
+            params![SUMMARY_MAX_ATTEMPTS, SUMMARY_FAILED, SUMMARY_NONE, note_id, error],
         )?;
         let attempts: i64 = conn.query_row(
             "SELECT summary_attempts FROM notes WHERE id = ?1",
@@ -465,6 +472,25 @@ impl Store {
             |row| row.get(0),
         )?;
         Ok(attempts)
+    }
+
+    /// (page title, why) for up to `limit` pages the summarizer gave up on. The
+    /// reason is missing for pages that failed before it was recorded.
+    pub fn failed_summaries(&self, limit: usize) -> Result<Vec<(String, Option<String>)>, IndexerError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT page_title, summary_error FROM notes WHERE summary_status = ?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![SUMMARY_FAILED, limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Gives every page the summarizer gave up on a fresh set of attempts.
+    pub fn retry_failed_summaries(&self) -> Result<usize, IndexerError> {
+        Ok(self.conn.lock().unwrap().execute(
+            "UPDATE notes SET summary_status = ?1, summary_attempts = 0 WHERE summary_status = ?2",
+            params![SUMMARY_QUEUED_LOW, SUMMARY_FAILED],
+        )?)
     }
 
     /// On startup, re-queue anything left as IN_PROGRESS from a prior crash.
@@ -574,6 +600,34 @@ mod tests {
 
         store.delete_note("pages/del.md").unwrap();
         assert_eq!(store.load_all_embeddings().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_searched_page_is_summarized_first_and_survives_a_restart() {
+        let store = open_memory();
+        let a = store.upsert_note("a.md", "a", 0, &[0; 32]).unwrap();
+        let b = store.upsert_note("b.md", "b", 0, &[0; 32]).unwrap();
+        // Nothing but the database row says that b was searched for, as after a restart.
+        store.promote_to_high(b).unwrap();
+        assert_eq!(store.pull_summary_candidate().unwrap(), Some(b));
+        store.save_summary_with_embedding(b, "s", None).unwrap();
+        assert_eq!(store.pull_summary_candidate().unwrap(), Some(a));
+    }
+
+    #[test]
+    fn failed_pages_keep_the_reason_and_can_be_retried() {
+        let store = open_memory();
+        let a = store.upsert_note("a.md", "Page A", 0, &[0; 32]).unwrap();
+        for i in 1..=SUMMARY_MAX_ATTEMPTS {
+            assert_eq!(store.pull_summary_candidate().unwrap(), Some(a), "attempt {i}");
+            store.record_summary_failure(a, "too long").unwrap();
+        }
+        assert_eq!(store.pull_summary_candidate().unwrap(), None);
+        assert_eq!(store.failed_summaries(5).unwrap(), [("Page A".to_string(), Some("too long".to_string()))]);
+        assert_eq!(store.retry_failed_summaries().unwrap(), 1);
+        assert_eq!(store.count_summary_status().unwrap(), (0, 1, 0));
+        assert_eq!(store.pull_summary_candidate().unwrap(), Some(a));
+        assert_eq!(store.failed_summaries(5).unwrap(), []);
     }
 
     #[test]

@@ -5,7 +5,7 @@ use clap::Parser;
 use kill_tree::blocking::kill_tree;
 use log::{error, info};
 
-use fire_seq_search_server::http_client::{ask, endpoints};
+use fire_seq_search_server::http_client::{ask, endpoints, status};
 use fire_seq_search_server::indexer::{Indexer, IndexerHandle, Store};
 use fire_seq_search_server::knowledge_base;
 use fire_seq_search_server::llm_backend::{
@@ -308,6 +308,8 @@ async fn main() {
         .route("/query/:term", axum::routing::get(endpoints::query))
         .route("/highlight", axum::routing::post(endpoints::highlight))
         .route("/server_info", axum::routing::get(endpoints::get_server_info))
+        .route("/status", axum::routing::get(status::status))
+        .route("/summaries/retry", axum::routing::post(status::retry_summaries))
         .route("/reindex", axum::routing::post(endpoints::reindex))
         .route("/ask", axum::routing::post(ask::ask))
         .route("/kb/generate", axum::routing::post(endpoints::kb_generate))
@@ -445,7 +447,7 @@ fn build_server_info(args: &Cli) -> ServerInformation {
     };
     let host: String = args.host.clone().unwrap_or_else(|| "127.0.0.1:3030".to_string());
     let software = args.notebook.into();
-    let mut capabilities = vec!["query".to_string(), "ask".to_string()];
+    let mut capabilities = vec!["query".to_string(), "ask".to_string(), "status".to_string()];
     if knowledge_base::supported(&software) {
         capabilities.push("kb".to_string());
     }

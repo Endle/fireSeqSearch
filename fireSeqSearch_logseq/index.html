@@ -3,9 +3,57 @@
   <head>
     <meta charset="utf-8" />
     <title>fireSeqSearch</title>
+    <link rel="stylesheet" href="./panel.css" />
     <!-- @logseq/libs 0.0.17, unchanged -->
     <script src="./lib/lsplugin.user.js"></script>
-    <script src="./index.js"></script>
+    <script src="./index.js" defer></script>
   </head>
-  <body></body>
+  <body>
+    <header>
+      <h1>fireSeqSearch</h1>
+      <p id="headline" class="dot" role="status"></p>
+      <button id="close" title="Close (Esc)" aria-label="Close">✕</button>
+    </header>
+
+    <div id="problems" role="alert"></div>
+
+    <main id="rows" hidden>
+      <section>
+        <h2>Server</h2>
+        <p id="server"></p>
+        <p id="notebook" class="minor"></p>
+      </section>
+      <section>
+        <h2>Models</h2>
+        <p id="chat" class="dot"></p>
+        <p id="embed" class="dot"></p>
+      </section>
+      <section>
+        <h2>Notes</h2>
+        <p id="notes"></p>
+        <progress id="notes-bar" hidden></progress>
+        <p id="notes-more" class="minor"></p>
+        <p id="notes-error" class="minor"></p>
+        <div class="actions"><button id="scan">Scan now</button></div>
+      </section>
+      <section>
+        <h2>Summaries</h2>
+        <p id="summaries"></p>
+        <p id="summaries-more" class="minor"></p>
+        <ul id="failures" class="minor"></ul>
+        <div class="actions"><button id="retry">Retry</button></div>
+      </section>
+      <section id="topic-row">
+        <h2>Topic page</h2>
+        <p id="topic"></p>
+        <progress id="topic-bar" hidden></progress>
+        <p id="topic-more" class="minor"></p>
+        <p id="topic-error" class="minor"></p>
+        <div class="actions"><button id="regenerate">Regenerate</button><button id="open">Open page</button></div>
+        <p class="minor">Regenerating replaces the page, your edits included. The old text is saved outside the graph.</p>
+      </section>
+    </main>
+
+    <footer><button id="settings">Settings</button></footer>
+  </body>
 </html>

@@ -4,6 +4,7 @@
 //! describes this server instance.
 
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::ServerInformation;
 use crate::indexer::{IndexerHandle, Store, SummarizerHandle};
@@ -11,6 +12,8 @@ use crate::knowledge_base::KbJob;
 use crate::llm_backend::LlmBackend;
 
 pub struct AppState {
+    /// Unix time.
+    pub started_at: u64,
     pub server_info: ServerInformation,
     pub backend: Arc<LlmBackend>,
     pub store: Arc<Store>,
@@ -29,6 +32,7 @@ impl AppState {
         min_score: f32,
     ) -> Self {
         AppState {
+            started_at: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
             server_info,
             backend,
             store,

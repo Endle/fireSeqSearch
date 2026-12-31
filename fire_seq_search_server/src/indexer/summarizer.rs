@@ -1,24 +1,49 @@
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use log::{error, info};
-use tokio::sync::mpsc;
+use log::{error, info, warn};
+use tokio::sync::{mpsc, Notify};
 
-use crate::indexer::store::{Store, SUMMARY_IN_PROGRESS};
+use crate::indexer::store::{Store, SUMMARY_IN_PROGRESS, SUMMARY_OK};
 use crate::indexer::IndexerHandle;
 use crate::knowledge_base::KbJob;
-use crate::llm_backend::{LlmBackend, Message};
+use crate::llm_backend::{clip, LlmBackend, LlmError, Message};
 use crate::note_intake::{narrative_chars, preprocess, NotebookSoftware};
 
 const PAGE_BUDGET_CHARS: usize = 8000;
 const QUEUE_CAPACITY: usize = 256;
-const IDLE_POLL_SECS: u64 = 60;
+/// The check is one indexed lookup, and somebody may be watching new notes come in.
+const IDLE_POLL_SECS: u64 = 5;
 const PAUSE_POLL_SECS: u64 = 2;
+/// How long to leave a model alone that could not be reached.
+const MODEL_RETRY_SECS: u64 = 15;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SummarizerState {
+    #[default]
+    Idle,
+    Working,
+    /// A knowledge-base page is being generated.
+    Paused,
+    /// A model can't be reached; see `detail`.
+    Waiting,
+}
+
+/// What the background worker is doing right now.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct SummarizerActivity {
+    pub state: SummarizerState,
+    /// The page while working, the reason while waiting.
+    pub detail: Option<String>,
+}
 
 #[derive(Clone)]
 pub struct SummarizerHandle {
     queue_high: mpsc::Sender<i64>,
+    activity: Arc<Mutex<SummarizerActivity>>,
+    wake: Arc<Notify>,
 }
 
 impl SummarizerHandle {
@@ -28,6 +53,28 @@ impl SummarizerHandle {
     /// so it'll get processed eventually.
     pub fn request_high_priority(&self, note_id: i64) {
         let _ = self.queue_high.try_send(note_id);
+    }
+
+    pub fn activity(&self) -> SummarizerActivity {
+        self.activity.lock().unwrap().clone()
+    }
+
+    /// Look for work now instead of at the next periodic check.
+    pub fn wake(&self) {
+        self.wake.notify_one();
+    }
+}
+
+/// Why a page got no summary.
+enum Failure {
+    /// The model can't be reached. Not this page's fault, so it isn't counted.
+    Unavailable(String),
+    Page(String),
+}
+
+impl From<LlmError> for Failure {
+    fn from(e: LlmError) -> Self {
+        if e.is_unavailable() { Failure::Unavailable(e.to_string()) } else { Failure::Page(e.to_string()) }
     }
 }
 
@@ -39,6 +86,8 @@ pub struct Summarizer {
     handle: IndexerHandle,
     software: NotebookSoftware,
     kb: Option<Arc<KbJob>>,
+    activity: Arc<Mutex<SummarizerActivity>>,
+    wake: Arc<Notify>,
 }
 
 impl Summarizer {
@@ -51,9 +100,16 @@ impl Summarizer {
         kb: Option<Arc<KbJob>>,
     ) -> SummarizerHandle {
         let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
-        let s = Self { store, backend, notebook_path, rx_high: rx, handle, software, kb };
+        let activity = Arc::new(Mutex::new(SummarizerActivity::default()));
+        let wake = Arc::new(Notify::new());
+        let public = SummarizerHandle { queue_high: tx, activity: activity.clone(), wake: wake.clone() };
+        let s = Self { store, backend, notebook_path, rx_high: rx, handle, software, kb, activity, wake };
         tokio::spawn(async move { s.run().await });
-        SummarizerHandle { queue_high: tx }
+        public
+    }
+
+    fn show(&self, state: SummarizerState, detail: Option<String>) {
+        *self.activity.lock().unwrap() = SummarizerActivity { state, detail };
     }
 
     async fn run(mut self) {
@@ -87,29 +143,32 @@ impl Summarizer {
             // The backlog waits while a knowledge-base page is being generated:
             // somebody is watching that one, and they share one chat backend.
             if self.kb.as_ref().is_some_and(|kb| kb.is_running()) {
+                self.show(SummarizerState::Paused, None);
                 tokio::time::sleep(Duration::from_secs(PAUSE_POLL_SECS)).await;
                 continue;
             }
-            // 2. Low-priority backlog.
-            match self.store.pull_low_priority_candidate() {
+            // 2. Backlog.
+            match self.store.pull_summary_candidate() {
                 Ok(Some(note_id)) => {
                     self.process(note_id).await;
                     continue;
                 }
                 Ok(None) => {} // backlog empty
                 Err(e) => {
-                    error!("summarizer: pull_low_priority_candidate: {}", e);
+                    error!("summarizer: pull_summary_candidate: {}", e);
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     continue;
                 }
             }
             // 3. Nothing pending; wait for either a high-priority hit or a
             // periodic re-check (in case the indexer added new low-pri rows).
+            self.show(SummarizerState::Idle, None);
             tokio::select! {
                 some = self.rx_high.recv() => match some {
                     Some(note_id) => self.process(note_id).await,
                     None => return, // sender dropped, app shutting down
                 },
+                _ = self.wake.notified() => {},
                 _ = tokio::time::sleep(Duration::from_secs(IDLE_POLL_SECS)) => {},
             }
         }
@@ -157,11 +216,24 @@ impl Summarizer {
         // `UPDATE … WHERE summary_status = IN_PROGRESS` so the write becomes
         // a no-op if the indexer already requeued. Defer until it actually
         // bites in practice.
+        let note = match self.store.get_notes_by_ids(&[note_id]).map(|mut v| v.pop()) {
+            Ok(Some(n)) => n,
+            Ok(None) => return, // deleted while it was waiting
+            Err(e) => {
+                error!("summarizer: look up note {}: {}", note_id, e);
+                return;
+            }
+        };
+        // Searching for a page twice queues it twice.
+        if note.summary_status == SUMMARY_OK {
+            return;
+        }
+        self.show(SummarizerState::Working, Some(note.page_title.clone()));
         if let Err(e) = self.store.set_summary_status(note_id, SUMMARY_IN_PROGRESS) {
             error!("summarizer: set IN_PROGRESS for {}: {}", note_id, e);
             return;
         }
-        match self.summarize_one(note_id).await {
+        match self.summarize_one(&note.page_title, &note.rel_path).await {
             Ok((summary, embedding)) => {
                 if let Err(e) = self.store.save_summary_with_embedding(
                     note_id,
@@ -181,28 +253,40 @@ impl Summarizer {
                 }
                 info!("summarized note {}: {:?}", note_id, preview(&summary, 80));
             }
-            Err(e) => {
-                error!("summarizer: summarize {} failed: {}", note_id, e);
-                if let Ok(attempts) = self.store.record_summary_failure(note_id) {
+            Err(Failure::Unavailable(why)) => {
+                warn!("summarizer: waiting for the model: {}", why);
+                if let Err(e) = self.store.set_summary_status(note_id, note.summary_status) {
+                    error!("summarizer: put note {} back: {}", note_id, e);
+                }
+                self.show(SummarizerState::Waiting, Some(clip(&why, 300)));
+                self.wait_for_model().await;
+            }
+            Err(Failure::Page(why)) => {
+                error!("summarizer: summarize {} failed: {}", note_id, why);
+                if let Ok(attempts) = self.store.record_summary_failure(note_id, &clip(&why, 300)) {
                     info!("summarizer: note {} attempts={}", note_id, attempts);
                 }
             }
         }
     }
 
+    async fn wait_for_model(&self) {
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(MODEL_RETRY_SECS)) => {},
+                _ = self.wake.notified() => return,
+            }
+            if !self.backend.is_down().await {
+                return;
+            }
+        }
+    }
+
     /// Returns (summary_text, summary_embedding). Embedding is None for stub-only
     /// pages where the summary is empty.
-    async fn summarize_one(&self, note_id: i64) -> Result<(String, Option<Vec<f32>>), String> {
-        let note = self
-            .store
-            .get_notes_by_ids(&[note_id])
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .next()
-            .ok_or_else(|| format!("note {} not found", note_id))?;
-
-        let path = self.notebook_path.join(&note.rel_path);
-        let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    async fn summarize_one(&self, title: &str, rel_path: &str) -> Result<(String, Option<Vec<f32>>), Failure> {
+        let path = self.notebook_path.join(rel_path);
+        let raw = std::fs::read_to_string(&path).map_err(|e| Failure::Page(format!("could not read the note: {e}")))?;
         // Deterministic gate: don't ask the LLM about pages with no narrative
         // content. Its only honest answers ("Empty.", title-echo) become noise
         // vectors in summary_vec. This does not depend on model behaviour.
@@ -212,13 +296,12 @@ impl Summarizer {
         let clean = preprocess(&self.software, &raw);
         let clipped: String = clean.chars().take(PAGE_BUDGET_CHARS).collect();
 
-        let prompt = build_prompt(&note.page_title, &clipped);
+        let prompt = build_prompt(title, &clipped);
         let messages = vec![Message { role: "user".to_string(), content: prompt }];
         let summary = self
             .backend
             .chat(messages)
-            .await
-            .map_err(|e| e.to_string())?
+            .await?
             .trim()
             .to_string();
 
@@ -234,16 +317,15 @@ impl Summarizer {
         let mut embeddings = self
             .backend
             .embed(&[summary.clone()])
-            .await
-            .map_err(|e| e.to_string())?;
+            .await?;
         let emb = embeddings
             .pop()
-            .ok_or_else(|| "embed returned no vectors".to_string())?;
+            .ok_or_else(|| Failure::Page("embed returned no vectors".to_string()))?;
         if emb.len() != 1024 {
-            return Err(format!(
+            return Err(Failure::Page(format!(
                 "summary embedding has {} dims, expected 1024",
                 emb.len()
-            ));
+            )));
         }
         Ok((summary, Some(emb)))
     }

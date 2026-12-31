@@ -2,6 +2,7 @@ pub mod model_fetch;
 pub mod process;
 
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -24,8 +25,32 @@ pub enum LlmError {
     Decode(String),
     #[error("backend error: {0}")]
     Backend(String),
+    /// The server turned the request away for a reason that has nothing to do
+    /// with its content: starting up, over a quota, wrong key, unknown model.
+    #[error("backend not available: {0}")]
+    Unavailable(String),
     #[error("config error: {0}")]
     Config(String),
+}
+
+impl LlmError {
+    fn from_status(what: &str, status: reqwest::StatusCode, body: &str) -> Self {
+        let text = format!("{what} {status}: {body}");
+        match status.as_u16() {
+            401 | 403 | 404 | 429 | 502 | 503 | 504 => LlmError::Unavailable(text),
+            _ => LlmError::Backend(text),
+        }
+    }
+
+    /// True if sending something else would have failed just the same, so the
+    /// thing to do is wait, not give up on this one input.
+    pub fn is_unavailable(&self) -> bool {
+        match self {
+            LlmError::Unavailable(_) => true,
+            LlmError::Http(e) => e.is_connect(),
+            _ => false,
+        }
+    }
 }
 
 /// Which OpenAI-compatible server an `External` endpoint actually is. They all
@@ -97,11 +122,52 @@ pub(crate) struct EndpointHandle {
     pub api_key: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelState {
+    Up,
+    Down,
+    /// Not asked yet, and this kind of server has nothing to probe.
+    Unknown,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ModelStatus {
+    pub name: String,
+    /// `host:port`. Never the whole URL, which may hold a password.
+    pub address: String,
+    /// This server started the model itself, so restarting one restarts both.
+    pub managed: bool,
+    pub state: ModelState,
+    pub error: Option<String>,
+}
+
+/// How the last request to an endpoint went, for servers without `/health`.
+#[derive(Default)]
+struct LastCall(Mutex<Option<Result<(), String>>>);
+
+impl LastCall {
+    fn record<T>(&self, result: &Result<T, LlmError>) {
+        let seen = match result {
+            Err(e) if e.is_unavailable() => Err(e.to_string()),
+            // No answer in time or half an answer: says nothing for certain.
+            Err(LlmError::Http(_)) => return,
+            _ => Ok(()),
+        };
+        *self.0.lock().unwrap() = Some(seen);
+    }
+}
+
 pub struct LlmBackend {
     embed: EndpointHandle,
     chat: EndpointHandle,
+    embed_last: LastCall,
+    chat_last: LastCall,
     embed_model_name: String,
     chat_model_name: String,
+    /// What people are shown; the names above are what the servers are sent.
+    embed_label: String,
+    chat_label: String,
     client: reqwest::Client,
 }
 
@@ -196,6 +262,8 @@ struct StreamDelta {
 impl LlmBackend {
     pub async fn launch(cfg: LlmBackendConfig) -> Result<Self, LlmError> {
         let bin = cfg.llama_server_bin;
+        let embed_label = label(&cfg.embed_model_name, &cfg.embed);
+        let chat_label = label(&cfg.chat_model_name, &cfg.chat);
         let embed = process::resolve_endpoint(cfg.embed, &bin, true).await?;
         let chat = process::resolve_endpoint(cfg.chat, &bin, false).await?;
         let client = reqwest::Client::builder()
@@ -205,13 +273,23 @@ impl LlmBackend {
         Ok(Self {
             embed,
             chat,
+            embed_last: LastCall::default(),
+            chat_last: LastCall::default(),
             embed_model_name: cfg.embed_model_name,
             chat_model_name: cfg.chat_model_name,
+            embed_label,
+            chat_label,
             client,
         })
     }
 
     pub async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, LlmError> {
+        let result = self.embed_request(texts).await;
+        self.embed_last.record(&result);
+        result
+    }
+
+    async fn embed_request(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, LlmError> {
         let url = format!("{}/v1/embeddings", self.embed.url);
         let req = EmbedRequest {
             model: &self.embed_model_name,
@@ -225,7 +303,7 @@ impl LlmBackend {
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            return Err(LlmError::Backend(format!("embed {}: {}", status, body)));
+            return Err(LlmError::from_status("embed", status, &body));
         }
         let body: EmbedResponse = resp
             .json()
@@ -239,6 +317,16 @@ impl LlmBackend {
     }
 
     pub async fn chat_with(
+        &self,
+        messages: Vec<Message>,
+        options: ChatOptions,
+    ) -> Result<String, LlmError> {
+        let result = self.chat_request(messages, options).await;
+        self.chat_last.record(&result);
+        result
+    }
+
+    async fn chat_request(
         &self,
         messages: Vec<Message>,
         options: ChatOptions,
@@ -270,7 +358,7 @@ impl LlmBackend {
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            return Err(LlmError::Backend(format!("chat {}: {}", status, body)));
+            return Err(LlmError::from_status("chat", status, &body));
         }
         let body: ChatResponse = resp
             .json()
@@ -288,6 +376,15 @@ impl LlmBackend {
     /// `data: [DONE]` sentinel ends the stream; transport errors are delivered
     /// as the final `Err` item. Used by `/ask`.
     pub async fn chat_stream(
+        &self,
+        messages: Vec<Message>,
+    ) -> Result<futures::channel::mpsc::Receiver<Result<String, LlmError>>, LlmError> {
+        let result = self.chat_stream_request(messages).await;
+        self.chat_last.record(&result);
+        result
+    }
+
+    async fn chat_stream_request(
         &self,
         messages: Vec<Message>,
     ) -> Result<futures::channel::mpsc::Receiver<Result<String, LlmError>>, LlmError> {
@@ -315,7 +412,7 @@ impl LlmBackend {
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            return Err(LlmError::Backend(format!("chat stream {}: {}", status, body)));
+            return Err(LlmError::from_status("chat stream", status, &body));
         }
 
         let (mut tx, rx) = futures::channel::mpsc::channel::<Result<String, LlmError>>(64);
@@ -379,8 +476,58 @@ impl LlmBackend {
         }
     }
 
-    pub fn chat_model_name(&self) -> &str {
-        &self.chat_model_name
+    /// (embedding model, chat model), asked just now where that is possible.
+    pub async fn status(&self) -> (ModelStatus, ModelStatus) {
+        futures::join!(
+            self.model_status(&self.embed, &self.embed_label, &self.embed_last),
+            self.model_status(&self.chat, &self.chat_label, &self.chat_last),
+        )
+    }
+
+    /// True if a model is certain to be out of reach. A server without
+    /// `/health` never is: only the next real request can tell.
+    pub async fn is_down(&self) -> bool {
+        let (embed, chat) = futures::join!(self.probe(&self.embed), self.probe(&self.chat));
+        [embed, chat].into_iter().flatten().any(|p| p.is_err())
+    }
+
+    async fn model_status(&self, endpoint: &EndpointHandle, name: &str, last: &LastCall) -> ModelStatus {
+        let seen = match self.probe(endpoint).await {
+            Some(probe) => Some(probe),
+            None => last.0.lock().unwrap().clone(),
+        };
+        let (state, error) = match seen {
+            None => (ModelState::Unknown, None),
+            Some(Ok(())) => (ModelState::Up, None),
+            Some(Err(e)) => (ModelState::Down, Some(clip(&e, 300))),
+        };
+        ModelStatus {
+            name: name.to_string(),
+            address: address(&endpoint.url),
+            managed: endpoint.child.is_some(),
+            state,
+            error,
+        }
+    }
+
+    /// `None` if this kind of server has no `/health`.
+    async fn probe(&self, endpoint: &EndpointHandle) -> Option<Result<(), String>> {
+        if !endpoint.flavour.has_health_endpoint() {
+            return None;
+        }
+        let url = format!("{}/health", endpoint.url);
+        Some(match self.client.get(&url).timeout(Duration::from_secs(2)).send().await {
+            Ok(r) if r.status().is_success() => Ok(()),
+            Ok(r) if r.status().as_u16() == 503 => Err("still loading".to_string()),
+            Ok(r) => Err(format!("answered {}", r.status())),
+            Err(e) if e.is_timeout() => Err("no answer within 2 seconds".to_string()),
+            Err(_) => Err("nothing is running at this address".to_string()),
+        })
+    }
+
+    /// Name of the chat model, for people to read.
+    pub fn chat_model_label(&self) -> &str {
+        &self.chat_label
     }
 
     pub fn child_pids(&self) -> Vec<u32> {
@@ -392,6 +539,37 @@ impl LlmBackend {
             pids.push(c.id());
         }
         pids
+    }
+}
+
+/// A model nobody named is called `default`, which tells the user nothing: use
+/// its file name, or else where it runs.
+fn label(name: &str, source: &EndpointSource) -> String {
+    match source {
+        _ if name != "default" => name.to_string(),
+        EndpointSource::Spawn { model, .. } => {
+            model.file_stem().unwrap_or_default().to_string_lossy().into_owned()
+        }
+        EndpointSource::External { url, .. } => address(url),
+    }
+}
+
+/// `host:port` of a URL, without a password that may be in it.
+fn address(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(u) => {
+            let host = u.host_str().unwrap_or_default();
+            u.port_or_known_default().map_or(host.to_string(), |p| format!("{host}:{p}"))
+        }
+        Err(_) => String::new(),
+    }
+}
+
+/// The first `max` characters, for text that ends up in front of the user.
+pub(crate) fn clip(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_string(),
     }
 }
 
@@ -426,6 +604,19 @@ mod tests {
         let parsed: EmbedResponse = serde_json::from_str(json).unwrap();
         assert_eq!(parsed.data.len(), 2);
         assert_eq!(parsed.data[0].embedding, vec![0.1, 0.2, 0.3]);
+    }
+
+    #[test]
+    fn an_unnamed_model_is_shown_by_file_or_address() {
+        let file = EndpointSource::Spawn {
+            model: PathBuf::from("~/llm/Qwen3.5-9B-UD-Q4_K_XL.gguf"), port: 1, gpu_layers: 0, extra_args: vec![],
+        };
+        let server = EndpointSource::External {
+            url: "http://me:secret@box:8081/x".into(), flavour: LlmFlavour::LlamaServer, api_key: None,
+        };
+        assert_eq!(label("default", &file), "Qwen3.5-9B-UD-Q4_K_XL");
+        assert_eq!(label("default", &server), "box:8081");
+        assert_eq!(label("qwen4", &server), "qwen4");
     }
 
     #[test]

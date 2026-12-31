@@ -19,6 +19,11 @@ glance.
 - `/server_info` — config + indexer/summarizer counts + crate version +
   capabilities. Addon hard-floors on `MIN_BACKEND_VERSION` and soft-gates UI
   on `capabilities`.
+- `GET /status` — everything the Logseq control panel shows, in one call: both
+  models (`up`/`down`/`unknown`), indexer, summarizer (activity, failures with the
+  reason), knowledge base. Advertised as the `status` capability. `/server_info`
+  stays the small, stable answer for the addon.
+- `POST /summaries/retry` — body `{}`; gives failed pages a fresh set of attempts.
 - `POST /kb/generate` — body `{"page":"Topic"}` (the only page so far). Starts one
   background job that force-regenerates the page: `202`, or `409` if one is
   running. `GET /kb/status` — `{state, step, done, total, file, previous, error, …}`.
@@ -113,6 +118,12 @@ glance.
   must not depend on swappable chat backends.
 - **Junk-summary defense** (`is_junk_summary`) — `"Empty."`, `"Summary:"`,
   `"空页面"` and friends are dropped post-LLM, not embedded.
+- **An unreachable model costs no attempts** (`LlmError::is_unavailable`). A page
+  is given up after 3 failures of its own; when the model is down, the worker puts
+  the page back and waits.
+- **The database is the queue.** The in-memory high-priority channel only makes
+  things faster: it is lost on restart, so `pull_summary_candidate` also picks up
+  `QUEUED_HIGH` rows, first.
 - **Lazy-eval bump** — `/query` promotes pending top-10 pages to the
   high-priority queue, so what users actually search for gets summarized
   first.
@@ -170,8 +181,10 @@ glance.
 - URI generation: `fire_seq_search_server/src/post_query/`
 - Browser extension: `fireSeqSearch_addon/main.js`
 - Knowledge base: `fire_seq_search_server/src/knowledge_base/`
-- Logseq plugin (button for the knowledge base): `fireSeqSearch_logseq/index.js`;
-  test with `node --test tests/logseq_plugin.test.js`
+- `/status`: `fire_seq_search_server/src/http_client/status.rs`
+- Logseq plugin (control panel): `fireSeqSearch_logseq/`. `describe()` in `index.js`
+  turns `/status` into words and is pure; plain JS, no build step. Test with
+  `node --test tests/logseq_plugin.test.js`
 
 ## Running
 

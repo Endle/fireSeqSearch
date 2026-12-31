@@ -1,92 +1,176 @@
 // node --test tests/logseq_plugin.test.js
-// Runs the Logseq plugin against a stand-in for Logseq. No server needed.
+// Runs the Logseq plugin against stand-ins for Logseq and the page. No server needed.
 const { test } = require('node:test')
 const assert = require('node:assert')
 const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
 
-const CODE = fs.readFileSync(path.join(__dirname, '../fireSeqSearch_logseq/index.js'), 'utf8')
-const INFO = { capabilities: ['query', 'ask', 'kb'], notebook_path: '/var/home/me/logseq/' }
+const DIR = path.join(__dirname, '../fireSeqSearch_logseq')
+const CODE = fs.readFileSync(path.join(DIR, 'index.js'), 'utf8')
+const IDS = [...fs.readFileSync(path.join(DIR, 'index.html'), 'utf8').matchAll(/ id="([^"]+)"/g)].map((m) => m[1])
+const SERVER = 'http://127.0.0.1:3030'
+const NOW = 1_800_000_000
+
+// What a healthy, idle server says; `change` edits a copy.
+function status(change = () => {}) {
+  const s = {
+    version: '1.0.1', notebook_path: '/var/home/me/logseq', started_at: NOW - 750,
+    models: {
+      chat: { name: 'qwen', address: 'localhost:18081', managed: false, state: 'up', error: null },
+      embed: { name: 'bge-m3', address: 'localhost:8082', managed: true, state: 'up', error: null },
+    },
+    indexer: { total_notes: 2640, indexed_notes: 2640, indexed_chunks: 9, in_flight: false, last_scan_at: NOW - 60, failed_notes: 0, error: null },
+    summarizer: { ok: 2640, pending: 0, failed: 0, state: 'idle', detail: null, failures: [] },
+    kb: { job: { state: 'idle', step: '', done: 0, total: 0, error: null }, pages: [{ page: 'Topic', updated: '2026-12-31 10:07:21', topics: 35 }] },
+  }
+  change(s)
+  return s
+}
+const down = (model) => Object.assign(model, { state: 'down', error: 'nothing is running at this address' })
 
 // `answers` maps a path to a list of replies; the last one repeats, an Error is thrown.
-async function run(answers, { graph = '/home/me/logseq', pages = [true] } = {}) {
+async function start(answers = {}, { graph = '/home/me/logseq' } = {}) {
   const seen = { calls: [], messages: [], opened: [] }
   const next = (list) => (list.length > 1 ? list.shift() : list[0])
-  let click
-  const logseq = {
-    settings: { serverUrl: 'http://127.0.0.1:3030/ ' },
-    useSettingsSchema() {},
-    provideModel(m) { click = m.regenerateTopic },
-    ready: (f) => Promise.resolve(f()),
-    UI: { showMsg: (text, status) => { seen.messages.push([status, text]) } },
-    Editor: { getPage: async () => next(pages) },
-    App: {
-      getCurrentGraph: async () => ({ path: graph }),
-      registerUIItem() {},
-      registerCommandPalette() {},
-      pushState: (_, p) => { seen.opened.push(p.name) },
-    },
-    Request: {
-      _request: async (r) => {
-        seen.calls.push(r)
-        const a = next(answers[r.url.replace('http://127.0.0.1:3030', '')] || [new Error('404')])
-        if (a instanceof Error) throw a
-        return a
+  const element = () => ({
+    textContent: '', dataset: {}, children: [], on: {},
+    append(...c) { this.children.push(...c) },
+    replaceChildren(...c) { this.children = c },
+    addEventListener(type, f) { this.on[type] = f },
+  })
+  const page = Object.fromEntries(IDS.map((id) => [id, element()]))
+  const timers = []
+  const nothing = () => {}
+  const context = vm.createContext({
+    console,
+    // Only runs out when a test says so, except the limit on a request, which never does.
+    setTimeout: (f, ms) => { if (ms < 6000) timers.push(f) },
+    document: { getElementById: (id) => page[id], createElement: element, addEventListener: nothing, documentElement: { style: { setProperty: nothing } } },
+    logseq: {
+      settings: { serverUrl: `${SERVER}/ ` },
+      ready: (f) => Promise.resolve(f()),
+      provideModel: (m) => Object.assign(seen, m),
+      useSettingsSchema: nothing, setMainUIInlineStyle: nothing, provideStyle: nothing, showMainUI: nothing, hideMainUI: nothing,
+      UI: { showMsg: (text) => seen.messages.push(text), resolveThemeCssPropsVals: async () => ({}) },
+      Editor: { getPage: async () => true },
+      App: {
+        getCurrentGraph: async () => ({ path: graph }), getUserConfigs: async () => ({}), onThemeModeChanged: nothing,
+        registerUIItem: nothing, registerCommandPalette: nothing, pushState: (_, p) => seen.opened.push(p.name),
+      },
+      Request: {
+        _request: async (r) => {
+          seen.calls.push(r)
+          const a = next(answers[r.url.replace(SERVER, '')] || [new Error('404')])
+          if (a instanceof Error) throw a
+          return a
+        },
       },
     },
-  }
-  // Waiting costs no time here; the ten-second limit on a request never fires.
-  const setTimeout = (f, ms) => { if (ms < 10000) setImmediate(f) }
-  vm.runInNewContext(CODE, { logseq, setTimeout, console, Promise, Error })
-  await new Promise(setImmediate)
-  seen.calls.length = 0
-  await click()
-  return { ...seen, click, last: seen.messages.at(-1) }
-}
-const posts = (r) => r.calls.filter((c) => c.method === 'POST')
-
-test('starts the job, shows progress, opens the page', async () => {
-  const r = await run({
-    '/server_info': [INFO],
-    '/kb/generate': [{ state: 'running' }],
-    '/kb/status': [{ state: 'idle' }, { state: 'running', step: 'Reading notes', done: 2, total: 17 }, { state: 'done' }],
-  }, { pages: [null, null, true] })
-  assert.equal(posts(r).length, 1)
-  assert.equal(JSON.stringify(posts(r)[0].data), '{"page":"Topic"}')
-  assert.equal(posts(r)[0].headers['Content-Type'], 'application/json')
-  assert.match(r.messages[0][1], /Reading notes \(3 of 17\)/)
-  assert.deepEqual(r.opened, ['fireSeqSearchKnowledgeBase/Topic'])
-})
-
-test('a failed job says so and opens nothing', async () => {
-  const r = await run({
-    '/server_info': [INFO], '/kb/generate': [{ state: 'running' }],
-    '/kb/status': [{ state: 'idle' }, { state: 'failed', error: 'the chat model did not answer' }],
   })
-  assert.equal(r.last[0], 'error')
-  assert.match(r.last[1], /did not answer.*unchanged/)
-  assert.deepEqual(r.opened, [])
-})
-
-test('never starts a job for another graph, an old server, or no server', async () => {
-  const status = { '/kb/status': [{ state: 'idle' }] }
-  for (const [answers, options, why] of [
-    [{ '/server_info': [INFO] }, { graph: '/home/me/work' }, /“logseq”.*“work”/],
-    [{ '/server_info': [{ ...INFO, capabilities: ['query', 'ask'] }] }, {}, /too old/],
-    [{ '/server_info': [new Error('refused')] }, {}, /does not answer/],
-  ]) {
-    const r = await run({ ...answers, ...status }, options)
-    assert.equal(posts(r).length, 0)
-    assert.match(r.last[1], why)
+  vm.runInContext(CODE, context)
+  const settle = () => new Promise((r) => setTimeout(r, 5))
+  await settle()
+  return {
+    seen, page, settle,
+    later: async () => { for (const f of timers.splice(0)) f(); await settle() },
+    click: async (id) => { page[id].on.click(); await settle() },
+    posts: () => seen.calls.filter((c) => c.method === 'POST').map((c) => [c.url.replace(SERVER, ''), JSON.stringify(c.data)]),
+    describe: (s, options) => JSON.parse(JSON.stringify(context.describe(s, { graph: { path: graph }, server: SERVER, now: NOW, ...options }))),
   }
+}
+
+test('a healthy server: no problems, plain numbers', async () => {
+  const v = (await start()).describe(status())
+  assert.deepEqual(v.problems, [])
+  assert.deepEqual(v.headline, ['ok', 'Running'])
+  assert.equal(v.server, 'Version 1.0.1, up 12 min')
+  assert.equal(v.notes, '2,640 notes indexed')
+  assert.equal(v.summaries, '2,640 of 2,640 done')
+  assert.deepEqual([v.topic, v.topicMore], ['35 topics', 'Written 2026-12-31 10:07:21'])
+  assert.deepEqual([v.canRegenerate, v.canOpen, v.canRetry], [true, true, false])
 })
 
-test('a short outage is survived, a long one is reported', async () => {
-  const down = new Error('refused')
-  const base = { '/server_info': [INFO], '/kb/generate': [{ state: 'running' }] }
-  const ok = await run({ ...base, '/kb/status': [{ state: 'idle' }, down, down, { state: 'done' }] })
-  assert.match(ok.last[1], /ready/)
-  const lost = await run({ ...base, '/kb/status': [{ state: 'idle' }, down] })
-  assert.match(lost.last[1], /lost the connection/)
+test('each problem is named, with the command to fix it', async () => {
+  const p = await start()
+  const first = (s, options) => p.describe(s, options).problems[0]
+  assert.match(first('down').text, /does not answer at http:\/\/127/)
+  assert.equal(first('down').command, 'fire_seq_search_server --notebook-path "/home/me/logseq"')
+  assert.equal(first('down', { serverCommand: './run_fsq.sh' }).command, './run_fsq.sh')
+  assert.match(first('old').text, /too old/)
+
+  const chat = first(status((s) => down(s.models.chat)), { modelCommand: './qwen.sh' })
+  assert.match(chat.text, /chat model does not answer at localhost:18081.*Start it/)
+  assert.equal(chat.command, './qwen.sh')
+  // The server started this one itself, so a command for the model would not help.
+  const embed = first(status((s) => down(s.models.embed)), { modelCommand: './qwen.sh' })
+  assert.match(embed.text, /embedding model.*Search does not work.*restart the server/)
+  assert.ok(!embed.command)
+})
+
+test('Topic is not regenerated for another graph, without a model, or twice', async () => {
+  const p = await start()
+  const other = p.describe(status(), { graph: { path: '/home/me/work' } })
+  assert.match(other.problems[0].text, /“logseq”.*“work”/)
+  assert.deepEqual([other.canRegenerate, other.canOpen], [false, false])
+  assert.equal(p.describe(status((s) => down(s.models.chat))).canRegenerate, false)
+  const running = p.describe(status((s) => { s.kb.job = { state: 'running', step: 'Reading notes', done: 2, total: 17, started_at: NOW - 75 } }))
+  assert.deepEqual([running.topic, running.topicBar, running.topicMore, running.canRegenerate], ['Reading notes, 3 of 17', [2, 17], 'Running for 1 min', false])
+})
+
+test('failures say why, and one reason is said once', async () => {
+  const v = (await start()).describe(status((s) => {
+    Object.assign(s.indexer, { failed_notes: 1, error: 'pages/a.md: broken' })
+    Object.assign(s.summarizer, { ok: 2630, pending: 3, failed: 7, state: 'waiting', failures: [{ page: 'A', error: 'too long' }, { page: 'B', error: null }, { page: 'C', error: 'too long' }] })
+    Object.assign(s.kb.job, { state: 'failed', error: 'the chat model did not answer' })
+  }))
+  assert.match(v.notesError, /1 note could not be indexed.*broken/)
+  assert.equal(v.summariesMore, '3 to go. Waiting for a model.')
+  assert.deepEqual(v.failures, ['7 pages failed.', 'A, C: too long', 'B: the reason was not recorded', 'and 4 more'])
+  assert.match(v.topicError, /unchanged.*did not answer/)
+  assert.equal(v.canRetry, true)
+})
+
+test('the buttons ask the server for the right thing', async () => {
+  const p = await start({ '/status': [status()], '/reindex': [''], '/summaries/retry': [{ retried: 1 }], '/kb/generate': [{ state: 'running' }] })
+  for (const id of ['scan', 'retry', 'regenerate', 'open']) await p.click(id)
+  assert.deepEqual(p.posts(), [['/reindex', '{}'], ['/summaries/retry', '{}'], ['/kb/generate', '{"page":"Topic"}']])
+  assert.ok(p.seen.calls.every((c) => c.headers['Content-Type'] === 'application/json'))
+  assert.deepEqual(p.seen.opened, ['fireSeqSearchKnowledgeBase/Topic'])
+  assert.equal(p.page.problems.children.length, 0)
+})
+
+test('a refused request is shown, not swallowed', async () => {
+  const p = await start({ '/status': [status()] })
+  p.seen.togglePanel()
+  await p.settle()
+  await p.click('scan')
+  assert.match(p.page.problems.children[0].children[0].children[0], /did not accept the request to scan/)
+})
+
+test('it only polls while open, or until a running page is ready', async () => {
+  const busy = status((s) => { s.kb.job.state = 'running' })
+  const p = await start({ '/status': [status(), status(), busy, busy, status((s) => { s.kb.job.state = 'done' })] })
+  const asked = () => p.seen.calls.length
+  await p.later()
+  assert.equal(asked(), 1, 'closed: one look at the start')
+  p.seen.togglePanel()
+  await p.settle()
+  await p.later()
+  assert.equal(p.page.headline.textContent, 'Writing Topic')
+  await p.click('close')
+  await p.later()
+  assert.deepEqual(p.seen.messages, [])
+  await p.later()
+  assert.deepEqual(p.seen.messages, ['fireSeqSearch: Topic is ready.'])
+  const before = asked()
+  await p.later()
+  await p.later()
+  assert.equal(asked(), before)
+})
+
+test('an old server is told apart from none', async () => {
+  const old = await start({ '/server_info': [{ version: '1.0.1' }] })
+  assert.equal(old.page.headline.textContent, 'Too old')
+  assert.equal((await start()).page.headline.textContent, 'Not running')
 })

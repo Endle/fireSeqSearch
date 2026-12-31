@@ -61,6 +61,14 @@ pub struct KbStatus {
     pub error: Option<String>,
 }
 
+/// What a generated page says about itself, so it is right after a restart too.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct PageInfo {
+    pub page: KbPage,
+    pub updated: Option<String>,
+    pub topics: Option<usize>,
+}
+
 pub struct KbJob {
     status: Mutex<KbStatus>,
     /// Replaced pages end up here. Outside the graph, so Logseq doesn't show them.
@@ -187,7 +195,7 @@ async fn generate(app: Arc<AppState>, job: Arc<KbJob>, page: KbPage) -> Result<W
     let body = list.render(&corpus, |topic| page_file(&notebook, topic).is_some_and(|p| p.exists()));
     let text = format!(
         "fsq-generated:: true\nfsq-model:: {}\nfsq-updated:: {}\nfsq-topics:: {}\n\n{body}",
-        app.backend.chat_model_name(),
+        app.backend.chat_model_label(),
         timestamp(&jiff::Zoned::now()),
         list.listed(&corpus),
     );
@@ -212,6 +220,19 @@ fn page_file(notebook: &Path, name: &str) -> Option<PathBuf> {
     let config = std::fs::read_to_string(notebook.join("logseq/config.edn")).unwrap_or_default();
     let separator = if TRIPLE.is_match(&config) { "___" } else { "%2F" };
     Some(notebook.join("pages").join(format!("{KB_NAMESPACE}{separator}{name}.md")))
+}
+
+/// `None` if the page doesn't exist.
+pub fn page_info(notebook: &Path, page: KbPage) -> Option<PageInfo> {
+    let text = std::fs::read_to_string(page_file(notebook, page.name())?).ok()?;
+    let property = |name: &str| {
+        text.lines().take_while(|l| l.contains("::")).find_map(|l| l.strip_prefix(name)?.strip_prefix("::")).map(str::trim)
+    };
+    Some(PageInfo {
+        page,
+        updated: property("fsq-updated").map(str::to_string),
+        topics: property("fsq-topics").and_then(|n| n.parse().ok()),
+    })
 }
 
 /// Saves the old text outside the graph, then swaps in the new one with a
@@ -297,6 +318,16 @@ mod tests {
         assert_eq!((s.state, s.error.as_deref()), (KbState::Failed, Some("model went away")));
         assert!(job.claim(KbPage::Topic));
         assert!(job.status().error.is_none());
+    }
+
+    #[test]
+    fn page_info_comes_from_the_page_itself() {
+        let g = graph("{:file/name-format :triple-lowbar}");
+        assert_eq!(page_info(g.path(), KbPage::Topic), None);
+        let text = "fsq-generated:: true\nfsq-updated:: 2026-01-02 03:04:05\nfsq-topics:: 32\n\n- fsq-topics:: 9\n";
+        replace_page(g.path(), KbPage::Topic, text, &g.path().join("b")).unwrap();
+        let info = page_info(g.path(), KbPage::Topic).unwrap();
+        assert_eq!((info.updated.as_deref(), info.topics), (Some("2026-01-02 03:04:05"), Some(32)));
     }
 
     #[test]

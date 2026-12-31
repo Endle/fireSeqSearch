@@ -71,21 +71,26 @@ Firefox: <https://addons.mozilla.org/en-US/firefox/addon/fireseqsearch/>
 Search for something you've written about. Notebook hits appear alongside the
 engine's results.
 
-### 5. Topic page (optional, Logseq only)
+### 5. Control panel and Topic page (optional, Logseq only)
+
+The panel shows inside Logseq what the server is doing and what is wrong: whether
+the models answer, how far indexing and summaries are, which pages failed and why.
+
+To add it, turn on **Settings → Advanced → Developer mode**, then **Plugins → Load
+unpacked plugin** and choose the `fireSeqSearch_logseq` folder. Click the flame in
+the toolbar (you may have to pin it from the plugins menu), or run *fireSeqSearch:
+open or close the control panel* from the command palette. A plugin can't start
+programs, so when the server or the chat model is down, the panel shows a command
+to copy. You can set your own in the plugin's settings.
 
 The server can write a page into your graph, `fireSeqSearchKnowledgeBase/Topic`:
 the subjects your notes are about, with counts and links to start from. It never
 changes your own pages, and generated pages are never searched or used as sources.
 
-Add the button to Logseq: turn on **Settings → Advanced → Developer mode**, then
-**Plugins → Load unpacked plugin** and choose the `fireSeqSearch_logseq` folder.
-Click the refresh icon in the toolbar (you may have to pin it from the plugins
-menu), or run *fireSeqSearch: force regenerate Topic* from the command palette.
-It takes a few minutes.
-
-The button **replaces the whole page, including your edits**. The previous text is
-saved next to the server's database, in `~/.cache/fire_seq_search/<notebook>.kb_backup/`.
-Without the plugin:
+**Regenerate** in the panel writes it. That takes a few minutes, and you can close
+the panel meanwhile. It **replaces the whole page, including your edits**. The
+previous text is saved next to the server's database, in
+`~/.cache/fire_seq_search/<notebook>.kb_backup/`. Without the plugin:
 
 ```bash
 curl -X POST -H 'Content-Type: application/json' -d '{"page":"Topic"}' http://127.0.0.1:3030/kb/generate

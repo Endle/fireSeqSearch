@@ -1,7 +1,7 @@
 {
   "name": "logseq-fireseqsearch",
-  "version": "0.1.0",
-  "description": "Force regenerate the Topic page of your fireSeqSearch knowledge base.",
+  "version": "0.2.0",
+  "description": "Control panel for the fireSeqSearch server: what it is doing, what is wrong, and a button to regenerate the Topic page.",
   "main": "index.html",
   "author": "Zhenbo Li",
   "license": "MIT",

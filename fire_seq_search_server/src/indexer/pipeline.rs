@@ -11,7 +11,7 @@ use crate::indexer::chunker::chunk_note;
 use crate::indexer::store::{Store, CHUNKER_VERSION};
 use crate::indexer::summarizer::is_summarizable;
 use crate::indexer::{IndexerError, IndexerHandle};
-use crate::llm_backend::LlmBackend;
+use crate::llm_backend::{clip, LlmBackend};
 use crate::note_intake::{preprocess, NotebookSoftware};
 
 pub struct Indexer {
@@ -65,6 +65,8 @@ impl Indexer {
             let mut s = self.handle.status.write().await;
             s.in_flight = true;
             s.indexed_notes = 0;
+            s.failed_notes = 0;
+            s.error = None;
         }
 
         let entries = self.walk_notebook()?;
@@ -78,6 +80,9 @@ impl Indexer {
             fs_paths.insert(rel_path.clone());
             if let Err(e) = self.process_note(rel_path, *mtime, abs_path).await {
                 error!("Error processing {}: {}", rel_path, e);
+                let mut s = self.handle.status.write().await;
+                s.failed_notes += 1;
+                s.error = Some(clip(&format!("{rel_path}: {e}"), 300));
             }
             self.handle.status.write().await.indexed_notes += 1;
         }
@@ -243,6 +248,9 @@ impl Indexer {
         loop {
             if let Err(e) = self.scan_once().await {
                 error!("Indexer scan failed: {}", e);
+                let mut s = self.handle.status.write().await;
+                s.in_flight = false;
+                s.error = Some(clip(&e.to_string(), 300));
             }
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(600)) => {},

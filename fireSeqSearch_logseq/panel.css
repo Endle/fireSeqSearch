@@ -1,0 +1,63 @@
+/* The colours are Logseq's own: index.js copies them from the current theme.
+   The values here are its default light theme, in case it can't. */
+:root {
+  --back: #fff;
+  --raised: #f7f7f7;
+  --text: #433f38;
+  --strong: #161e2e;
+  --line: #ccc;
+  --link: #106ba3;
+  --ok: #2f9e5b;
+  --busy: #2b7fc4;
+  --warn: #c77f12;
+  --bad: #d14343;
+}
+* { box-sizing: border-box; margin: 0; }
+[hidden] { display: none !important; }
+html, body { height: 100%; }
+body {
+  display: flex;
+  flex-direction: column;
+  background: var(--back);
+  color: var(--text);
+  border-left: 1px solid var(--line);
+  font: 14px/1.45 Inter, system-ui, sans-serif;
+  overflow-wrap: anywhere;
+}
+header { display: flex; align-items: center; gap: 12px; padding: 12px 8px 12px 16px; border-bottom: 1px solid var(--line); }
+h1 { font-size: 15px; font-weight: 600; color: var(--strong); }
+header p { flex: 1; }
+main, #problems { padding: 0 16px; }
+main { flex: 1; overflow-y: auto; }
+section { padding: 12px 0 12px 92px; border-bottom: 1px solid var(--line); }
+section:last-child { border-bottom: 0; }
+h2 { float: left; width: 92px; margin-left: -92px; font-size: 13px; font-weight: 600; color: var(--strong); line-height: 20px; }
+section > p:empty, ul:empty { display: none; }
+.minor { font-size: 12.5px; opacity: .85; }
+ul { list-style: none; padding: 0; }
+li { margin-top: 4px; }
+
+.dot::before { content: ''; display: inline-block; width: 8px; height: 8px; margin-right: 7px; border-radius: 50%; border: 1.5px solid var(--text); vertical-align: 1px; }
+.dot[data-state]::before { border: 0; background: var(--ok); }
+.dot[data-state=busy]::before { background: var(--busy); }
+.dot[data-state=warn]::before { background: var(--warn); }
+.dot[data-state=bad]::before { background: var(--bad); }
+
+progress { display: block; width: 100%; height: 5px; margin: 6px 0; appearance: none; border: 0; border-radius: 3px; overflow: hidden; }
+progress::-webkit-progress-bar { background: var(--line); }
+progress::-webkit-progress-value { background: var(--busy); }
+
+button { font: inherit; font-size: 13px; color: var(--link); background: var(--raised); border: 1px solid var(--line); border-radius: 5px; padding: 3px 10px; cursor: pointer; }
+button:hover:enabled { border-color: var(--link); }
+button:focus-visible { outline: 2px solid var(--link); outline-offset: 1px; }
+button:disabled { opacity: .5; cursor: default; }
+#close, #settings { border-color: transparent; background: none; }
+#close { color: inherit; }
+.actions { display: flex; gap: 8px; margin: 8px 0 2px; }
+.actions + .minor { margin-top: 8px; }
+.actions:not(:has(button:not([hidden]))) { display: none; }
+
+.problem { margin-top: 12px; padding: 10px 12px; background: var(--raised); border: 1px solid var(--line); border-left: 3px solid var(--bad); border-radius: 5px; }
+.command { display: flex; align-items: flex-start; gap: 8px; margin-top: 8px; }
+code { flex: 1; font: 12px/1.5 ui-monospace, monospace; user-select: all; }
+footer { margin-top: auto; padding: 6px 8px; }
