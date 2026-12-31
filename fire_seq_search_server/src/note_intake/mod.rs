@@ -11,7 +11,7 @@ use regex::Regex;
 pub mod logseq;
 pub mod obsidian;
 
-pub use logseq::{is_stub_unit, split_into_top_level_units};
+pub use logseq::{is_stub_unit, split_into_top_level_units, strip_macros};
 
 /// Which notebook app a vault belongs to. Drives dialect-specific behavior
 /// in this module and (via re-export) elsewhere in the crate.

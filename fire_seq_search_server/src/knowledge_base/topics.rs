@@ -17,28 +17,30 @@ use log::debug;
 use regex::Regex;
 
 use crate::indexer::pipeline::{walk_notebook_at, KB_NAMESPACE};
-use crate::note_intake::NotebookSoftware;
+use crate::note_intake::{strip_macros, NotebookSoftware};
 use crate::post_query::logseq_uri::parse_date_from_str;
 
 /// A label needs this many notes before the model gets to see it.
 const LABEL_MIN_NOTES: usize = 5;
-/// From this size a label can be a topic of its own.
+/// From this size a label is a candidate: it can be a topic of its own.
 const OWN_TOPIC_MIN_NOTES: usize = 10;
 /// Two topics of this size are never merged, whatever the model says: `Poker`
 /// isn't lost in `Games` just because both are games.
 const STANDS_ALONE_NOTES: usize = 20;
-/// Smaller topics are only named at the bottom of the page.
+/// Smaller topics are only named at the bottom of the page. Counted with the loose
+/// notes that were sorted into them.
 const PAGE_MIN_NOTES: usize = 15;
 /// Keeps the longest prompt inside the 16K context of the default chat backend.
 const MAX_LABELS: usize = 250;
 const MAX_EXCERPT_CHARS: usize = 6000;
 const ASSIGN_BATCH: usize = 20;
-/// Notes per question when they are sorted by their text, and how much of each.
-const SORT_BATCH: usize = 10;
+/// Notes are sorted by their text in parts of this size, so many per question. All
+/// of a long note is read: a diary day can turn to something else at the end.
 const SORT_CHARS: usize = 600;
+const SORT_BATCH: usize = 10;
 /// Shorter notes, such as a lone to-do, say too little to be sorted.
 const SORT_MIN_CHARS: usize = 40;
-const MAX_TOPICS_PER_NOTE: usize = 3;
+const MAX_TOPICS_PER_PART: usize = 3;
 /// Labels shown at once; the others are folded away under them.
 const LABELS_SHOWN: usize = 4;
 /// An inbox rather than a subject: `SlipBox/Travel` counts as `Travel`.
@@ -69,8 +71,8 @@ struct Note {
     year: Option<String>,
     /// What a `[[link]]` to this note says.
     title: String,
-    /// The start of its text, without the parts that every day has.
-    text: String,
+    /// Its text without what every day has, in parts of about `SORT_CHARS`.
+    parts: Vec<String>,
 }
 
 struct Label {
@@ -84,6 +86,8 @@ struct Label {
 
 pub struct Corpus {
     notes: Vec<Note>,
+    /// The label index: the links, tags and page titles the user wrote, with the
+    /// notes each is in, biggest first. No model is involved in it.
     labels: Vec<Label>,
 }
 
@@ -147,21 +151,38 @@ fn content_lines(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// The user's words on one line, as the model gets to see them.
-fn plain_text(lines: &[String]) -> String {
+/// The user's words, as the model gets to see them: a few lines joined into one
+/// for each part.
+fn text_parts(lines: &[String]) -> Vec<String> {
     lazy_static! {
         static ref NOISE: Regex =
             Regex::new(r"(?i)^(journal template|(\[\[|#)habit\b.{0,20}|quick capture)$").unwrap();
         static ref BLOCK_REF: Regex = Regex::new(r"\(\([0-9a-f]{8}-[0-9a-f-]+\)\)").unwrap();
         static ref URL: Regex = Regex::new(r"!?\[([^\[\]]*)\]\([^)]*\)").unwrap();
     }
-    let lines: Vec<String> = lines
-        .iter()
-        .filter(|l| !NOISE.is_match(l))
-        .map(|l| URL.replace_all(&BLOCK_REF.replace_all(l, ""), "$1").trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect();
-    lines.join(" / ")
+    let mut parts: Vec<String> = Vec::new();
+    let mut size = 0;
+    for line in lines.iter().filter(|l| !NOISE.is_match(l)) {
+        let line = URL.replace_all(&BLOCK_REF.replace_all(line, ""), "$1").trim().to_string();
+        let chars: Vec<char> = line.chars().collect();
+        // A line that is too long on its own is cut wherever the size is reached.
+        for piece in chars.chunks(SORT_CHARS) {
+            let text: String = piece.iter().collect();
+            match parts.last_mut() {
+                // A short rest says nothing by itself, so it may go over the size.
+                Some(last) if size + piece.len() <= SORT_CHARS || piece.len() < SORT_MIN_CHARS => {
+                    last.push_str(" / ");
+                    last.push_str(&text);
+                    size += piece.len() + 3;
+                }
+                _ => {
+                    parts.push(text);
+                    size = piece.len();
+                }
+            }
+        }
+    }
+    parts
 }
 
 impl Corpus {
@@ -187,7 +208,9 @@ impl Corpus {
             let year = day.and_then(|d| d.get(..4)).filter(|y| y.bytes().all(|b| b.is_ascii_digit()));
             let year = year.map(str::to_string);
             let is_page = day.is_none();
+            // `labels_in` still gets to see the `[[links]]` inside of macros.
             let lines = content_lines(&raw);
+            let words: Vec<String> = lines.iter().map(|l| strip_macros(l).trim_matches([' ', '-']).to_string()).collect();
             let stem = rel_path.rsplit('/').next().unwrap_or(&rel_path);
             let stem = stem.strip_suffix(".md").unwrap_or(stem);
             let date = if is_page { None } else { parse_date_from_str(stem) };
@@ -223,15 +246,14 @@ impl Corpus {
             };
 
             if is_page {
-                add(&title, &clip(&lines.join(" "), 400));
+                add(&title, &clip(&words.join(" "), 400));
             }
-            for line in &lines {
+            for (line, words) in lines.iter().zip(&words) {
                 for label in labels_in(line) {
-                    add(&label, line);
+                    add(&label, words);
                 }
             }
-            let text = clip(&plain_text(&lines), SORT_CHARS);
-            notes.push(Note { rel_path, year, title, text });
+            notes.push(Note { rel_path, year, title, parts: text_parts(&words) });
         }
 
         let mut labels: Vec<Label> = found
@@ -257,9 +279,14 @@ impl Corpus {
         self.notes_of(labels).len()
     }
 
+    /// The notes a topic leads to: through its labels, and the loose ones.
+    fn all_notes(&self, t: &Topic) -> BTreeSet<usize> {
+        self.notes_of(&t.labels).into_iter().chain(t.loose.iter().copied()).collect()
+    }
+
     /// Big enough for a section of its own on the page.
     fn is_listed(&self, t: &Topic) -> bool {
-        self.count(&t.labels) >= PAGE_MIN_NOTES
+        self.all_notes(t).len() >= PAGE_MIN_NOTES
     }
 
     /// `[[links]]` to notes, diary days first and the newest of them on top.
@@ -321,7 +348,7 @@ struct Topic {
     kind: Kind,
     labels: Vec<usize>,
     /// Notes without one of the labels, put here for what they say.
-    unlabelled: BTreeSet<usize>,
+    loose: BTreeSet<usize>,
 }
 
 pub struct TopicList {
@@ -329,7 +356,7 @@ pub struct TopicList {
     unplaced: Vec<usize>,
     bookkeeping: Vec<usize>,
     /// Notes with some text that the model found no topic for.
-    unsorted: BTreeSet<usize>,
+    unplaced_notes: BTreeSet<usize>,
 }
 
 /// `a => b` lines, without the bullets and quotes models like to add.
@@ -424,49 +451,63 @@ impl<A: Ask> Builder<'_, A> {
             .filter(|l| !topics.iter().any(|t| t.labels.contains(l)) && !bookkeeping.contains(l))
             .collect();
         topics.sort_by(|a, b| self.c.count(&b.labels).cmp(&self.c.count(&a.labels)).then_with(|| a.name.cmp(&b.name)));
-        let unsorted = self.sort_unlabelled(&mut topics).await?;
-        Ok(TopicList { topics, unplaced, bookkeeping, unsorted })
+        let unplaced_notes = self.sort_loose(&mut topics).await?;
+        Ok(TopicList { topics, unplaced, bookkeeping, unplaced_notes })
     }
 
-    /// Sorts the notes that no listed topic reaches through a label into the
-    /// topics, and returns the ones that fit nowhere.
-    async fn sort_unlabelled(&self, topics: &mut [Topic]) -> Result<BTreeSet<usize>, String> {
-        let listed: Vec<usize> = (0..topics.len()).filter(|&t| self.c.is_listed(&topics[t])).collect();
-        let reached: BTreeSet<usize> = listed.iter().flat_map(|&t| self.c.notes_of(&topics[t].labels)).collect();
-        let mut left: BTreeSet<usize> = (0..self.c.notes.len())
-            .filter(|n| !reached.contains(n) && self.c.notes[*n].text.chars().count() >= SORT_MIN_CHARS)
+    /// Sorts the loose notes, those that no listed topic reaches through a label, by
+    /// their text. Topics that are still too small for the page take part: `Health`
+    /// can have ten labelled notes and many more that only talk about it. Returns the
+    /// notes that end up in no listed topic.
+    async fn sort_loose(&self, topics: &mut [Topic]) -> Result<BTreeSet<usize>, String> {
+        let open: Vec<usize> =
+            (0..topics.len()).filter(|&t| self.c.count(&topics[t].labels) >= OWN_TOPIC_MIN_NOTES).collect();
+        let reached = |topics: &[Topic]| -> BTreeSet<usize> {
+            topics.iter().filter(|t| self.c.is_listed(t)).flat_map(|t| self.c.all_notes(t)).collect()
+        };
+        let by_label = reached(topics);
+        let mut loose: BTreeSet<usize> = (0..self.c.notes.len())
+            .filter(|n| !by_label.contains(n) && self.c.notes[*n].parts.iter().map(|p| p.chars().count()).sum::<usize>() >= SORT_MIN_CHARS)
             .collect();
-        if listed.is_empty() || left.is_empty() {
-            return Ok(left);
+        if open.is_empty() || loose.is_empty() {
+            return Ok(loose);
         }
-        let list: Vec<String> = listed.iter().map(|&t| format!("- {}: {}", topics[t].name, topics[t].about)).collect();
+        let list: Vec<String> = open.iter().map(|&t| format!("- {}: {}", topics[t].name, topics[t].about)).collect();
         let system = SORT.replace("{topics}", &list.join("\n"));
-        let mut unanswered = left.clone();
-        // The model sometimes skips a page or garbles a whole reply: ask again, once.
+        let mut unanswered: BTreeSet<(usize, usize)> =
+            loose.iter().flat_map(|&n| (0..self.c.notes[n].parts.len()).map(move |p| (n, p))).collect();
+        // The model sometimes skips a part or garbles a whole reply: ask again, once.
         for _ in 0..2 {
-            let todo: Vec<usize> = unanswered.iter().copied().collect();
+            let todo: Vec<(usize, usize)> = unanswered.iter().copied().collect();
             let batches: Vec<_> = todo.chunks(SORT_BATCH).collect();
             for (i, batch) in batches.iter().enumerate() {
-                (self.progress)("Sorting notes without a label", i, batches.len());
+                (self.progress)("Sorting loose notes", i, batches.len());
                 let pages: Vec<String> = batch
                     .iter()
                     .enumerate()
-                    .map(|(k, &n)| format!("{}. ({}) {}", k + 1, self.c.notes[n].title, self.c.notes[n].text))
+                    .map(|(k, &(n, p))| {
+                        let note = &self.c.notes[n];
+                        let part = if note.parts.len() > 1 { format!(", part {}", p + 1) } else { String::new() };
+                        format!("{}. ({}{part}) {}", k + 1, note.title, note.parts[p])
+                    })
                     .collect();
                 let reply = self.llm.ask(&system, &pages.join("\n\n"), 500).await?;
                 for (number, names) in numbered(&reply) {
-                    let Some(&n) = number.checked_sub(1).and_then(|k| batch.get(k)) else { continue };
-                    unanswered.remove(&n);
-                    for name in names.into_iter().take(MAX_TOPICS_PER_NOTE) {
-                        if let Some(&t) = listed.iter().find(|&&t| topics[t].name.to_lowercase() == name) {
-                            topics[t].unlabelled.insert(n);
-                            left.remove(&n);
+                    let Some(&(n, p)) = number.checked_sub(1).and_then(|k| batch.get(k)) else { continue };
+                    unanswered.remove(&(n, p));
+                    for name in names.into_iter().take(MAX_TOPICS_PER_PART) {
+                        if let Some(&t) = open.iter().find(|&&t| topics[t].name.to_lowercase() == name) {
+                            if !topics[t].labels.iter().any(|&l| self.c.labels[l].notes.contains(&n)) {
+                                topics[t].loose.insert(n);
+                            }
                         }
                     }
                 }
             }
         }
-        Ok(left)
+        let listed = reached(topics);
+        loose.retain(|n| !listed.contains(n));
+        Ok(loose)
     }
 
     /// Every label with enough notes is a candidate, unless its notes show that
@@ -479,7 +520,7 @@ impl<A: Ask> Builder<'_, A> {
         let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
         let mut bookkeeping = Vec::new();
         for (i, &l) in big.iter().enumerate() {
-            (self.progress)("Looking for subjects", i, big.len());
+            (self.progress)("Checking candidates", i, big.len());
             let known = ALWAYS_BOOKKEEPING.contains(&self.name(l).to_lowercase().as_str());
             if !known && self.is_subject(l).await? {
                 groups.push((self.name(l).to_string(), vec![l]));
@@ -588,7 +629,7 @@ impl<A: Ask> Builder<'_, A> {
             Kind::Record
         };
         let about = clip(field("ABOUT").unwrap_or_default().trim_end_matches('.'), 240);
-        Ok((Topic { name: name.to_string(), about, kind, labels: keep, unlabelled: BTreeSet::new() }, out))
+        Ok((Topic { name: name.to_string(), about, kind, labels: keep, loose: BTreeSet::new() }, out))
     }
 
     fn quote(&self, l: usize, n: usize) -> String {
@@ -740,6 +781,10 @@ impl<A: Ask> Builder<'_, A> {
 
 // ------------------------------------------------------------------- the page
 
+fn plural(n: usize, word: &str) -> String {
+    if n == 1 { word.to_string() } else { format!("{word}s") }
+}
+
 /// A block that Logseq shows closed, with one block inside.
 fn folded(indent: &str, title: &str, inside: &str) -> String {
     format!("{indent}- {title}\n{indent}  collapsed:: true\n{indent}\t- {inside}\n")
@@ -757,9 +802,9 @@ impl TopicList {
             .topics
             .iter()
             .filter(|t| c.is_listed(t))
-            .flat_map(|t| c.notes_of(&t.labels).into_iter().chain(t.unlabelled.iter().copied()))
+            .flat_map(|t| c.all_notes(t))
             .collect();
-        let with_text = |n: &usize| !c.notes[*n].text.is_empty();
+        let with_text = |n: &usize| !c.notes[*n].parts.is_empty();
         (reached.iter().filter(|n| with_text(n)).count(), (0..c.notes.len()).filter(with_text).count())
     }
 
@@ -774,10 +819,10 @@ impl TopicList {
         ] {
             let mut heading = Some(title);
             for t in self.topics.iter().filter(|t| t.kind == kind) {
-                let notes = c.notes_of(&t.labels);
-                if notes.len() < PAGE_MIN_NOTES {
+                if !c.is_listed(t) {
                     continue;
                 }
+                let notes = c.notes_of(&t.labels);
                 if let Some(h) = heading.take() {
                     o += &format!("- ## {h}\n");
                 }
@@ -803,22 +848,22 @@ impl TopicList {
                     o += &format!("\t\t- Page: [[{KB_NAMESPACE}/{}]]\n", t.name);
                 }
                 if !more.is_empty() {
-                    o += &folded("\t\t", &format!("{} more labels", more.len()), &more.join(" "));
+                    o += &folded("\t\t", &format!("{} more {}", more.len(), plural(more.len(), "label")), &more.join(" "));
                 }
-                if !t.unlabelled.is_empty() {
-                    o += &folded("\t\t", &format!("{} more notes without a label", t.unlabelled.len()), &c.links(&t.unlabelled));
+                if !t.loose.is_empty() {
+                    o += &folded("\t\t", &format!("{} loose {}", t.loose.len(), plural(t.loose.len(), "note")), &c.links(&t.loose));
                 }
             }
         }
-        let small = self.topics.iter().map(|t| (&t.name, c.count(&t.labels))).filter(|t| t.1 < PAGE_MIN_NOTES);
+        let small = self.topics.iter().filter(|t| !c.is_listed(t)).map(|t| (&t.name, c.count(&t.labels)));
         let unplaced = self.unplaced.iter().map(|&l| (&c.labels[l].name, c.labels[l].notes.len()));
         let mut seen = HashSet::new();
         let rest: Vec<String> =
             small.chain(unplaced).filter(|t| seen.insert(t.0)).map(|(n, k)| format!("[[{n}]] ({k})")).collect();
         let ignored: Vec<&str> = self.bookkeeping.iter().map(|&l| c.labels[l].name.as_str()).collect();
         let (reached, all) = self.reach(c);
-        let short = all - reached - self.unsorted.len();
-        if !rest.is_empty() || !ignored.is_empty() || !self.unsorted.is_empty() || short > 0 {
+        let short = all - reached - self.unplaced_notes.len();
+        if !rest.is_empty() || !ignored.is_empty() || !self.unplaced_notes.is_empty() || short > 0 {
             o += "- ## Not used yet\n";
         }
         if !rest.is_empty() {
@@ -827,11 +872,11 @@ impl TopicList {
         if !ignored.is_empty() {
             o += &format!("\t- Ignored as bookkeeping: {}\n", ignored.join(", "));
         }
-        if !self.unsorted.is_empty() {
-            o += &folded("\t", &format!("{} notes fit no topic", self.unsorted.len()), &c.links(&self.unsorted));
+        if !self.unplaced_notes.is_empty() {
+            o += &folded("\t", &format!("Loose notes that fit no listed topic: {}", self.unplaced_notes.len()), &c.links(&self.unplaced_notes));
         }
         if short > 0 {
-            o += &format!("\t- {short} notes are too short to sort\n");
+            o += &format!("\t- Too short to sort: {short} {}\n", plural(short, "note"));
         }
         o
     }
@@ -865,7 +910,7 @@ Output one line per item and nothing else, in the form: item => page"#;
 
 const DOUBLES: &str = r#"Some of these pages may be about exactly the same subject, for example the same person, animal or place under two names. List only such pairs, one per line, in the form: page A + page B. If there are none, output: none. Do not pair pages that are merely related."#;
 
-const SORT: &str = r#"Each numbered text is one page from a person's private notes. Say under which topics its owner would look for something written on it.
+const SORT: &str = r#"Each numbered text is a page, or part of a page, from a person's private notes. Say under which topics its owner would look for something written on it.
 Topics:
 {topics}
 
@@ -891,7 +936,7 @@ pub const PROMPTS: [Prompt; 8] = [
     Prompt { step: "Describe a topic", when: "Once for each topic. Sent with up to 6,000 characters from its notes.", text: DESCRIBE },
     Prompt { step: "Place what is left over", when: "Once, if some labels did not belong to their topic.", text: PLACE },
     Prompt { step: "Find doubles", when: "Once, with the descriptions of all topics.", text: DOUBLES },
-    Prompt { step: "Sort notes without a label", when: "For the notes no topic reaches, 10 at a time. Sent with the first 600 characters of each.", text: SORT },
+    Prompt { step: "Sort loose notes", when: "For the notes no topic reaches through a label, 10 at a time. Long notes are sent in parts of 600 characters.", text: SORT },
 ];
 
 #[cfg(test)]
@@ -1044,6 +1089,77 @@ mod tests {
     }
 
     #[test]
+    fn long_notes_are_split_and_nothing_is_lost() {
+        let line = |c: char, n: usize| c.to_string().repeat(n);
+        assert_eq!(text_parts(&[]), Vec::<String>::new());
+        assert_eq!(text_parts(&["Journal Template".into(), "[[Habit/WakeUp]] ✔️".into(), "买菜".into()]), ["买菜"]);
+        // 400 + 300 don't fit together, 300 + 200 do; 1300 is cut, its short rest isn't left alone.
+        let parts = text_parts(&[line('一', 400), line('b', 300), line('c', 200), line('d', 1230)]);
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[1], format!("{} / {}", line('b', 300), line('c', 200)));
+        assert_eq!(parts[2..], [line('d', 600), format!("{} / {}", line('d', 600), line('d', 30))]);
+    }
+
+    #[tokio::test]
+    async fn a_topic_at_the_end_of_a_long_note_is_found() {
+        struct Reader;
+        impl Ask for Reader {
+            async fn ask(&self, system: &str, user: &str, n: u32) -> Result<String, String> {
+                if !system.starts_with("Each numbered") {
+                    return Script::default().ask(system, user, n).await;
+                }
+                let topic = |t: &str| if t.contains("kettle") { "Tea" } else if t.contains("boss") { "Games" } else { "None" };
+                Ok(user.split("\n\n").enumerate().map(|(i, t)| format!("{} => {}\n", i + 1, topic(t))).collect())
+            }
+        }
+        let long = format!("- the last boss is hard\n- {}\n- a new kettle\n- {}\n", "x".repeat(590), "y".repeat(590));
+        let mut files: Vec<_> = (0..20).map(|i| journal(i, &format!("- [[Games]] played level {i} tonight and liked it\n"))).collect();
+        files.extend((20..36).map(|i| journal(i, &format!("- #Tea brewed batch {i} a little too long again\n"))));
+        files.push(journal(40, &long));
+        let c = Corpus::from_notes(files);
+        let p = build(&c, &Reader, &|_, _, _| {}).await.unwrap().render(&c, |_| false);
+        assert_eq!(p.matches(&format!("- 1 loose note\n\t\t  collapsed:: true\n\t\t\t- [[{}]]\n", c.notes[36].title)).count(), 2, "{p}");
+    }
+
+    #[tokio::test]
+    async fn loose_notes_can_bring_a_small_topic_onto_the_page() {
+        struct Reader;
+        impl Ask for Reader {
+            async fn ask(&self, system: &str, user: &str, n: u32) -> Result<String, String> {
+                if !system.starts_with("Each numbered") {
+                    return Script { merge: "", ..Script::default() }.ask(system, user, n).await;
+                }
+                assert!(system.contains("- Health: "), "{system}");
+                Ok(user.split("\n\n").enumerate().map(|(i, t)| format!("{} => {}\n", i + 1, if t.contains("dentist") { "Health" } else { "None" })).collect())
+            }
+        }
+        // 20 notes about games, 10 with the label Health, and some that only talk about it.
+        let page = |talking: usize| async move {
+            let mut files: Vec<_> = (0..20).map(|i| journal(i, &format!("- [[Games]] played level {i} tonight and liked it\n"))).collect();
+            files.extend((20..30).map(|i| journal(i, &format!("- [[Health]] saw the dentist about tooth {i}, it went well\n"))));
+            files.extend((30..30 + talking).map(|i| journal(i, &format!("- called the dentist again about the bill of day {i}\n"))));
+            let c = Corpus::from_notes(files);
+            build(&c, &Reader, &|_, _, _| {}).await.unwrap().render(&c, |_| false)
+        };
+        let p = page(5).await;
+        assert!(p.contains("\t- **Health**\n") && p.contains("\t\t- 10 notes, ") && p.contains("\t\t- 5 loose notes\n"), "{p}");
+        assert!(!p.contains("Not used yet"), "{p}");
+        // Too few: the topic is only named, and its notes are listed as the rest.
+        let p = page(4).await;
+        assert!(!p.contains("**Health**") && p.contains("[[Health]] (10)"), "{p}");
+        assert!(p.contains("\t- Loose notes that fit no listed topic: 14\n"), "{p}");
+    }
+
+    #[test]
+    fn macros_are_not_shown_to_the_model_but_their_links_count() {
+        let files = (0..5).map(|i| journal(i, "- {{embed [[Tea]]}}\n- see {{zotero-imported-file ABC, \"x.pdf\"}} and [[Tea]] for the whole story\n"));
+        let c = Corpus::from_notes(files);
+        assert_eq!((c.labels[0].name.as_str(), c.labels[0].notes.len()), ("Tea", 5));
+        assert_eq!(c.notes[0].parts, ["see  and [[Tea]] for the whole story"]);
+        assert!(c.labels[0].excerpts.iter().all(|e| !e.1.contains("{{")));
+    }
+
+    #[test]
     fn numbered_replies_are_read_in_all_their_forms() {
         let topics = |s: &str| s.split('|').map(str::to_string).collect::<Vec<_>>();
         let reply = "Here you go:\n1 => Tea; Games\n**2.** (Jan 5th, 2025) => Tea\n- 3. Go; `Tea`.\n4: None\n\nTea; Games";
@@ -1060,10 +1176,10 @@ mod tests {
         let title = |i: usize| c.notes[i].title.clone();
         // Note 1 of both batches and of the second round, the newest day first.
         let links = format!("[[{}]] [[{}]] [[{}]]", title(46), title(39), title(36));
-        let expected = format!("\t\t- 3 more notes without a label\n\t\t  collapsed:: true\n\t\t\t- {links}\n");
+        let expected = format!("\t\t- 3 loose notes\n\t\t  collapsed:: true\n\t\t\t- {links}\n");
         assert_eq!(p.matches(&expected).count(), 2, "{p}");
         assert_eq!(title(36), "Feb 9th, 2025");
-        assert!(p.contains("\t- 12 notes fit no topic\n\t  collapsed:: true\n") && !p.contains("Astronomy"), "{p}");
+        assert!(p.contains("\t- Loose notes that fit no listed topic: 12\n\t  collapsed:: true\n") && !p.contains("Astronomy"), "{p}");
         assert_eq!(list.reach(&c), (39, 51));
         // Two batches, then one with the 9 notes that got no answer.
         let asked = s.asked.lock().unwrap().iter().filter(|u| u.starts_with("1. (")).count();

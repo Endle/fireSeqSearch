@@ -83,11 +83,12 @@ programs, so when the server or the chat model is down, the panel shows a comman
 to copy. You can set your own in the plugin's settings.
 
 The server can write a page into your graph, `fireSeqSearchKnowledgeBase/Topic`:
-the subjects your notes are about, with counts and links to start from. Notes that
-mention a subject without a link or tag are listed under it as well. It never
-changes your own pages, and generated pages are never searched or used as sources.
+the subjects your notes are about, with counts and links to start from. "Loose notes",
+which talk about a subject without a link or tag for it, are listed under it as well.
+It never changes your own pages, and generated pages are never searched or used as
+sources.
 
-**Regenerate** in the panel writes it. That takes several minutes, and you can close
+**Regenerate** in the panel writes it. That can take ten minutes or more, and you can close
 the panel meanwhile. It **replaces the whole page, including your edits**. The
 previous text is saved next to the server's database, in
 `~/.cache/fire_seq_search/<notebook>.kb_backup/`. **Prompts**

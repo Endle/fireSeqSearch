@@ -4,11 +4,12 @@
 //!
 //! Adding a new Logseq macro or grammar rule goes here.
 
+use std::borrow::Cow;
+
 use regex::Regex;
 
-/// Strip Logseq-specific syntax. Called by `note_intake::preprocess` after the
-/// shared (frontmatter + image-embed) pass.
-pub fn strip(input: &str) -> String {
+/// Remove `{{macros}}`.
+pub fn strip_macros(input: &str) -> Cow<'_, str> {
     lazy_static! {
         // Logseq render-time macros: `{{embed ((uuid))}}`, `{{embed [[Page]]}}`,
         // `{{video url}}`, `{{youtube url}}`, `{{query …}}`, `{{renderer …}}`,
@@ -19,6 +20,14 @@ pub fn strip(input: &str) -> String {
         // extractable narrative content, so strip the whole macro.
         static ref MACRO_CALL: Regex =
             Regex::new(r"\{\{[a-z][a-z-]*(?:\s+[^}]*)?\}\}").unwrap();
+    }
+    MACRO_CALL.replace_all(input, "")
+}
+
+/// Strip Logseq-specific syntax. Called by `note_intake::preprocess` after the
+/// shared (frontmatter + image-embed) pass.
+pub fn strip(input: &str) -> String {
+    lazy_static! {
         // Bare block reference: `((8-4-4-4-12-hex))`. Logseq inserts these
         // when you alias another block. Same problem as the {{embed}} form
         // (no extractable text) without the macro wrapper. Strict UUID shape
@@ -59,7 +68,7 @@ pub fn strip(input: &str) -> String {
     // `- `, which is_stub_unit then drops. Downstream passes (ADV_QUERY,
     // PROP_LINE, TASK_TIMESTAMP) don't overlap with macros, but the ordering
     // is cleaner: noise before structural rewriting.
-    let s = MACRO_CALL.replace_all(input, "");
+    let s = strip_macros(input);
     let s = BLOCK_REF.replace_all(&s, "");
     let s = ADV_QUERY.replace_all(&s, "");
     let s = PROP_LINE.replace_all(&s, "");

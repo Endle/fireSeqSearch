@@ -127,16 +127,26 @@ as an entry point to them. Search itself needs no chat model.
 - **Generate = force regenerate.** The page is replaced, hand edits included. The
   old text is first copied next to the database (`<db>.kb_backup/`). A failed job
   leaves the page alone.
-- **Code counts, the model judges.** Every label with ≥10 notes is a topic
-  candidate; the model only says whether its notes are a subject (a "no" takes two,
-  on different excerpts, because it costs a whole topic), and merges and describes.
+- **Names.** *Label*: a link, tag or page title, sub-pages counted under it. *Label
+  index*: all labels with their notes, made by code alone. *Candidate*: a label with
+  ≥10 notes. *Topic*: an accepted candidate plus the labels filed under it; *listed*
+  with ≥15 notes. *Loose note*: no listed topic reaches it through a label.
+- **Code counts, the model judges.** Every candidate is asked about; the model only
+  says whether its notes are a subject (a "no" takes two, on different excerpts,
+  because it costs a whole topic), and merges and describes.
   Don't ask it for a list of topics: it echoes the labels, and what it skips is lost.
   Replies are matched back to known names; unplaced labels are listed on the page.
 - **Recall before precision.** `Topic` is an entry point: a missing note is worse
   than an extra one. Links and tags are right about nearly every note that has them,
-  but over a third of the notes with text have none that name a subject. So notes
-  that no topic reaches are sorted by their text (`sort_unlabelled`), and what fits
-  nowhere is listed too. `fsq-notes` on the page says how many notes it leads to.
+  but over a third of the notes with text have none that name a subject. So loose
+  notes are sorted by their text (`sort_loose`), all of it, in parts of 600
+  characters, and what fits nowhere is listed too. Topics too small to be listed take
+  part, and their loose notes count towards the 15. `fsq-notes` on the page says how
+  many notes it leads to.
+- **Tried and dropped** (2026-12-31, author's notebook): PageRank instead of counting
+  notes (diary days link out and nothing links back, so it lifts one-off labels); only
+  sorting notes that contain a label's name (loses 42% of them); frequent words as
+  extra candidates (65 of 235 accepted, no subject that wasn't there already).
 - **The panel shows the real prompts:** `topics::PROMPTS` holds the constants that
   are sent, and a test fails if a prompt is missing there.
 - **No CORS headers.** `/kb/generate` takes JSON only, so a website would need a

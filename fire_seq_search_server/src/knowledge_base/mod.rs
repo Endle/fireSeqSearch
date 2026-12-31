@@ -187,7 +187,7 @@ impl topics::Ask for ChatModel<'_> {
 async fn generate(app: Arc<AppState>, job: Arc<KbJob>, page: KbPage) -> Result<Written, String> {
     let notebook = PathBuf::from(&app.server_info.notebook_path);
     let software = app.server_info.software.clone();
-    job.progress("Collecting labels", 0, 1);
+    job.progress("Building the label index", 0, 1);
     let root = notebook.clone();
     let corpus = tokio::task::spawn_blocking(move || topics::Corpus::read(&root, &software))
         .await
