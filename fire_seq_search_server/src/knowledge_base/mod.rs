@@ -188,10 +188,15 @@ async fn generate(app: Arc<AppState>, job: Arc<KbJob>, page: KbPage) -> Result<W
     let text = format!(
         "fsq-generated:: true\nfsq-model:: {}\nfsq-updated:: {}\nfsq-topics:: {}\n\n{body}",
         app.backend.chat_model_name(),
-        jiff::Zoned::now().date(),
+        timestamp(&jiff::Zoned::now()),
         list.listed(&corpus),
     );
     replace_page(&notebook, page, &text, &job.backup_dir).map_err(|e| format!("could not write the page: {e}"))
+}
+
+/// Local time to the second, so two runs on one day can be told apart.
+fn timestamp(t: &jiff::Zoned) -> String {
+    t.strftime("%Y-%m-%d %H:%M:%S").to_string()
 }
 
 /// Where Logseq keeps the generated page `name`. `None` if the name can't be a
@@ -292,6 +297,12 @@ mod tests {
         assert_eq!((s.state, s.error.as_deref()), (KbState::Failed, Some("model went away")));
         assert!(job.claim(KbPage::Topic));
         assert!(job.status().error.is_none());
+    }
+
+    #[test]
+    fn timestamp_has_seconds_and_leading_zeros() {
+        let t: jiff::Zoned = "2026-01-02T03:04:05[UTC]".parse().unwrap();
+        assert_eq!(timestamp(&t), "2026-01-02 03:04:05");
     }
 
     #[test]

@@ -65,7 +65,7 @@ blake3 = "1"
 # than reusing blake3.)
 sha2 = "0.10"
 walkdir = "2"
-# Today's date in the user's time zone. Already in the tree through env_logger.
+# The date and time in the user's time zone. Already in the tree through env_logger.
 jiff = "0.2"
 
 [dev-dependencies]
