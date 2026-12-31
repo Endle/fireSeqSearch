@@ -7,12 +7,14 @@ use tokio::sync::mpsc;
 
 use crate::indexer::store::{Store, SUMMARY_IN_PROGRESS};
 use crate::indexer::IndexerHandle;
+use crate::knowledge_base::KbJob;
 use crate::llm_backend::{LlmBackend, Message};
 use crate::note_intake::{narrative_chars, preprocess, NotebookSoftware};
 
 const PAGE_BUDGET_CHARS: usize = 8000;
 const QUEUE_CAPACITY: usize = 256;
 const IDLE_POLL_SECS: u64 = 60;
+const PAUSE_POLL_SECS: u64 = 2;
 
 #[derive(Clone)]
 pub struct SummarizerHandle {
@@ -36,6 +38,7 @@ pub struct Summarizer {
     rx_high: mpsc::Receiver<i64>,
     handle: IndexerHandle,
     software: NotebookSoftware,
+    kb: Option<Arc<KbJob>>,
 }
 
 impl Summarizer {
@@ -45,9 +48,10 @@ impl Summarizer {
         notebook_path: PathBuf,
         handle: IndexerHandle,
         software: NotebookSoftware,
+        kb: Option<Arc<KbJob>>,
     ) -> SummarizerHandle {
         let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
-        let s = Self { store, backend, notebook_path, rx_high: rx, handle, software };
+        let s = Self { store, backend, notebook_path, rx_high: rx, handle, software, kb };
         tokio::spawn(async move { s.run().await });
         SummarizerHandle { queue_high: tx }
     }
@@ -78,6 +82,12 @@ impl Summarizer {
             // 1. High-priority first, non-blocking.
             if let Ok(note_id) = self.rx_high.try_recv() {
                 self.process(note_id).await;
+                continue;
+            }
+            // The backlog waits while a knowledge-base page is being generated:
+            // somebody is watching that one, and they share one chat backend.
+            if self.kb.as_ref().is_some_and(|kb| kb.is_running()) {
+                tokio::time::sleep(Duration::from_secs(PAUSE_POLL_SECS)).await;
                 continue;
             }
             // 2. Low-priority backlog.

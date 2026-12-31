@@ -19,6 +19,10 @@ glance.
 - `/server_info` — config + indexer/summarizer counts + crate version +
   capabilities. Addon hard-floors on `MIN_BACKEND_VERSION` and soft-gates UI
   on `capabilities`.
+- `POST /kb/generate` — body `{"page":"Topic"}` (the only page so far). Starts one
+  background job that force-regenerates the page: `202`, or `409` if one is
+  running. `GET /kb/status` — `{state, step, done, total, file, previous, error, …}`.
+  Logseq only; advertised as the `kb` capability.
 - `POST /highlight` — dormant; kept as scaffolding for a future "explain this
   card" action.
 
@@ -125,6 +129,22 @@ glance.
   chunks, leaving orphan rows whose hash-match fast-path then skipped
   re-embedding forever.
 
+### Knowledge base (LLM-written pages, `src/knowledge_base/`)
+
+- **The server only ever writes** `pages/fireSeqSearchKnowledgeBase…/<page>` in
+  the graph, and `KbPage` is an enum, so a request can't name a path.
+- **Generate = force regenerate.** The page is replaced, hand edits included. The
+  old text is first copied next to the database (`<db>.kb_backup/`). A failed job
+  leaves the page alone.
+- **Code counts, the model judges.** Every label with ≥10 notes is a topic
+  candidate; the model only says whether its notes are a subject, and merges and
+  describes. Don't ask it for a list of topics: it echoes the labels, and what it
+  skips is lost. Replies are matched back to known names; unplaced labels are
+  listed on the page.
+- **No CORS headers.** `/kb/generate` takes JSON only, so a website would need a
+  preflight that never succeeds. The Logseq plugin doesn't need CORS: it uses
+  `logseq.Request`, which runs in Logseq's main process.
+
 ## Don't propose these
 
 - **ANN indexing** (HNSW, faiss). Brute-force cosine over ~10K vectors beats
@@ -149,6 +169,9 @@ glance.
 - /ask: `fire_seq_search_server/src/http_client/ask.rs`
 - URI generation: `fire_seq_search_server/src/post_query/`
 - Browser extension: `fireSeqSearch_addon/main.js`
+- Knowledge base: `fire_seq_search_server/src/knowledge_base/`
+- Logseq plugin (button for the knowledge base): `fireSeqSearch_logseq/index.js`;
+  test with `node --test tests/logseq_plugin.test.js`
 
 ## Running
 

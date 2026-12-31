@@ -7,6 +7,7 @@ use log::{error, info};
 
 use fire_seq_search_server::http_client::{ask, endpoints};
 use fire_seq_search_server::indexer::{Indexer, IndexerHandle, Store};
+use fire_seq_search_server::knowledge_base;
 use fire_seq_search_server::llm_backend::{
     EndpointSource, LlmBackend, LlmBackendConfig, LlmError, LlmFlavour,
 };
@@ -247,6 +248,7 @@ async fn main() {
             std::process::exit(1);
         }
     }
+    let kb_backup_dir = db_path.with_extension("kb_backup");
     let store = match Store::open(&db_path) {
         Ok(s) => Arc::new(s),
         Err(e) => {
@@ -272,6 +274,9 @@ async fn main() {
     }
     tokio::spawn(indexer.run());
     engine.indexer = Some(indexer_handle.clone());
+    if knowledge_base::supported(&engine.server_info.software) {
+        engine.kb = Some(Arc::new(knowledge_base::KbJob::new(kb_backup_dir)));
+    }
 
     // Background summarizer: drains low-priority backlog (all rows with no
     // summary yet) and accepts high-priority promotions from /query.
@@ -281,6 +286,7 @@ async fn main() {
         notebook_path,
         indexer_handle,
         software,
+        engine.kb.clone(),
     );
     engine.summarizer = Some(summarizer_handle);
 
@@ -304,6 +310,8 @@ async fn main() {
         .route("/server_info", axum::routing::get(endpoints::get_server_info))
         .route("/reindex", axum::routing::post(endpoints::reindex))
         .route("/ask", axum::routing::post(ask::ask))
+        .route("/kb/generate", axum::routing::post(endpoints::kb_generate))
+        .route("/kb/status", axum::routing::get(endpoints::kb_status))
         .with_state(engine_arc.clone());
 
     let listener = tokio::net::TcpListener::bind(&engine_arc.server_info.host)
@@ -437,6 +445,10 @@ fn build_server_info(args: &Cli) -> ServerInformation {
     };
     let host: String = args.host.clone().unwrap_or_else(|| "127.0.0.1:3030".to_string());
     let software = args.notebook.into();
+    let mut capabilities = vec!["query".to_string(), "ask".to_string()];
+    if knowledge_base::supported(&software) {
+        capabilities.push("kb".to_string());
+    }
     ServerInformation {
         notebook_path: args.notebook_path.clone(),
         notebook_name,
@@ -451,7 +463,7 @@ fn build_server_info(args: &Cli) -> ServerInformation {
         // ever added, drop "ask" from `capabilities` accordingly — the addon
         // already gates on it.
         version: env!("CARGO_PKG_VERSION").to_string(),
-        capabilities: vec!["query".to_string(), "ask".to_string()],
+        capabilities,
     }
 }
 

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use log::{debug, error, info};
 
+use crate::knowledge_base::{self, KbPage, KbStatus};
 use crate::llm_backend::Message;
 use crate::app_state::AppState;
 use crate::config::ServerInformation;
@@ -73,6 +74,32 @@ pub async fn reindex(
         }
         None => StatusCode::SERVICE_UNAVAILABLE,
     }
+}
+
+#[derive(serde::Deserialize)]
+pub struct KbGenerateRequest {
+    pub page: KbPage,
+}
+
+/// `202` when the job was started, `409` when one is already running; both with
+/// the job's status. The body has to be sent as JSON: that makes a browser ask
+/// for permission first, which this server never grants, so no other website can
+/// start a job.
+pub async fn kb_generate(
+    State(engine_arc): State<Arc<AppState>>,
+    Json(req): Json<KbGenerateRequest>,
+) -> Result<(StatusCode, Json<KbStatus>), StatusCode> {
+    let job = engine_arc.kb.clone().ok_or(StatusCode::NOT_IMPLEMENTED)?;
+    let started = knowledge_base::start(engine_arc, job.clone(), req.page);
+    let code = if started { StatusCode::ACCEPTED } else { StatusCode::CONFLICT };
+    Ok((code, Json(job.status())))
+}
+
+pub async fn kb_status(
+    State(engine_arc): State<Arc<AppState>>,
+) -> Result<Json<KbStatus>, StatusCode> {
+    let job = engine_arc.kb.as_ref().ok_or(StatusCode::NOT_IMPLEMENTED)?;
+    Ok(Json(job.status()))
 }
 
 /// URL-decode the path-captured term and run the same CJK whitespace

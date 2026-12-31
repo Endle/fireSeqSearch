@@ -1,0 +1,14 @@
+{
+  "name": "logseq-fireseqsearch",
+  "version": "0.1.0",
+  "description": "Force regenerate the Topic page of your fireSeqSearch knowledge base.",
+  "main": "index.html",
+  "author": "Zhenbo Li",
+  "license": "MIT",
+  "repository": "https://github.com/Endle/fireSeqSearch",
+  "logseq": {
+    "id": "fireseqsearch",
+    "title": "fireSeqSearch",
+    "icon": "./icon.png"
+  }
+}

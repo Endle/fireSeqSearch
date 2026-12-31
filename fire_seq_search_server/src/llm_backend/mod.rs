@@ -128,6 +128,18 @@ struct ChatRequest<'a> {
     // Omitted entirely for non-llama-server flavours, which may 400 on the field.
     #[serde(skip_serializing_if = "Option::is_none")]
     chat_template_kwargs: Option<ChatTemplateKwargs>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+}
+
+/// Per-call settings. Dropped for the `openai` flavour, whose newer models
+/// reject both fields.
+#[derive(Clone, Copy, Default)]
+pub struct ChatOptions {
+    pub temperature: Option<f32>,
+    pub max_tokens: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -223,11 +235,25 @@ impl LlmBackend {
     }
 
     pub async fn chat(&self, messages: Vec<Message>) -> Result<String, LlmError> {
+        self.chat_with(messages, ChatOptions::default()).await
+    }
+
+    pub async fn chat_with(
+        &self,
+        messages: Vec<Message>,
+        options: ChatOptions,
+    ) -> Result<String, LlmError> {
+        let options = match self.chat.flavour {
+            LlmFlavour::OpenAi => ChatOptions::default(),
+            _ => options,
+        };
         let url = format!("{}/v1/chat/completions", self.chat.url);
         let req = ChatRequest {
             model: &self.chat_model_name,
             messages,
             chat_template_kwargs: self.chat_template_kwargs(),
+            temperature: options.temperature,
+            max_tokens: options.max_tokens,
         };
         let mut rb = self
             .client
@@ -353,6 +379,10 @@ impl LlmBackend {
         }
     }
 
+    pub fn chat_model_name(&self) -> &str {
+        &self.chat_model_name
+    }
+
     pub fn child_pids(&self) -> Vec<u32> {
         let mut pids = Vec::new();
         if let Some(c) = &self.embed.child {
@@ -451,6 +481,8 @@ mod tests {
             model: "default",
             messages: vec![],
             chat_template_kwargs: Some(NO_THINK),
+            temperature: None,
+            max_tokens: None,
         };
         let s = serde_json::to_string(&req).unwrap();
         assert!(s.contains(r#""chat_template_kwargs":{"enable_thinking":false}"#));
@@ -463,9 +495,12 @@ mod tests {
             model: "default",
             messages: vec![],
             chat_template_kwargs: None,
+            temperature: None,
+            max_tokens: None,
         };
         let s = serde_json::to_string(&req).unwrap();
         assert!(!s.contains("chat_template_kwargs"));
+        assert!(!s.contains("temperature") && !s.contains("max_tokens"));
     }
 
     #[test]

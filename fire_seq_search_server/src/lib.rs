@@ -2,6 +2,7 @@ pub mod app_state;
 pub mod config;
 pub mod http_client;
 pub mod indexer;
+pub mod knowledge_base;
 pub mod llm_backend;
 pub mod note_intake;
 pub mod post_query;

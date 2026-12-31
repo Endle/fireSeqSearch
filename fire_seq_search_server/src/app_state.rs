@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use crate::config::ServerInformation;
 use crate::indexer::{IndexerHandle, Store, SummarizerHandle};
+use crate::knowledge_base::KbJob;
 use crate::llm_backend::LlmBackend;
 
 pub struct AppState {
@@ -16,6 +17,8 @@ pub struct AppState {
     pub min_score: f32,
     pub indexer: Option<IndexerHandle>,
     pub summarizer: Option<SummarizerHandle>,
+    /// `None` when this notebook flavour has no generated pages.
+    pub kb: Option<Arc<KbJob>>,
 }
 
 impl AppState {
@@ -32,6 +35,7 @@ impl AppState {
             min_score,
             indexer: None,
             summarizer: None,
+            kb: None,
         }
     }
 }
