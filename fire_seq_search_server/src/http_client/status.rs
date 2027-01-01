@@ -1,6 +1,7 @@
 //! `GET /status`: everything a control panel shows, in one call. `/server_info`
 //! stays the small, stable answer the browser addon checks before a search.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -9,7 +10,7 @@ use axum::Json;
 
 use crate::app_state::AppState;
 use crate::indexer::IndexerStatus;
-use crate::knowledge_base::{page_info, KbPage, KbStatus, PageInfo};
+use crate::knowledge_base::{page_infos, KbPage, KbStatus, PageInfo};
 use crate::llm_backend::ModelStatus;
 
 #[derive(serde::Serialize)]
@@ -32,6 +33,10 @@ pub struct Models {
 #[derive(serde::Serialize)]
 pub struct KnowledgeBase {
     pub job: KbStatus,
+    /// The pages that wait for it.
+    pub queue: Vec<KbPage>,
+    /// Page → why it could not be written the last time.
+    pub failed: BTreeMap<String, String>,
     /// The pages that exist.
     pub pages: Vec<PageInfo>,
 }
@@ -44,7 +49,9 @@ pub async fn status(State(app): State<Arc<AppState>>) -> Json<StatusResponse> {
     };
     let kb = app.kb.as_ref().map(|job| KnowledgeBase {
         job: job.status(),
-        pages: page_info(Path::new(&app.server_info.notebook_path), &KbPage::Topic).into_iter().collect(),
+        queue: job.queue(),
+        failed: job.failed(),
+        pages: page_infos(Path::new(&app.server_info.notebook_path)),
     });
     Json(StatusResponse {
         version: app.server_info.version.clone(),

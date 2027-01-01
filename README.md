@@ -70,15 +70,15 @@ Firefox: <https://addons.mozilla.org/en-US/firefox/addon/fireseqsearch/>
 Search for something you've written about. Notebook hits appear alongside the
 engine's results.
 
-### 5. Control panel and Topic page (optional, Logseq only)
+### 5. Side panel and generated pages (optional, Logseq only)
 
-The panel shows inside Logseq what the server is doing and what is wrong: whether
-the models answer, how far indexing is, and what failed and why.
+The panel sits beside your notes in Logseq. It lists the topics your notes are about,
+searches as you type, and shows what the server is doing and what is wrong.
 
 To add it, turn on **Settings → Advanced → Developer mode**, then **Plugins → Load
 unpacked plugin** and choose the `fireSeqSearch_logseq` folder. Click the flame in
 the toolbar (you may have to pin it from the plugins menu), or run *fireSeqSearch:
-open or close the control panel* from the command palette. A plugin can't start
+open or close the panel* from the command palette. A plugin can't start
 programs, so when the server or the chat model is down, the panel shows a command
 to copy. You can set your own in the plugin's settings.
 
@@ -104,8 +104,14 @@ curl http://127.0.0.1:3030/kb/status
 # Start over: -d '{"page":"Topic","start_over":true}'
 ```
 
-Once `Topic` is written, each topic on it can get a **page of its own**. So far that
-works only by request, not from the panel:
+Click a topic in the panel to see its notes and what each says about it. Click a note to
+open it, or Shift-click to open it in Logseq's sidebar. **Back to …** at the bottom returns
+to the page you came from, with the cursor where it was.
+
+**Make page** writes a **page of its own** for a topic. You can ask for several, they are
+written one after the other. Once there is a page, Logseq shows it and the panel becomes its
+index. The panel says how many newer notes aren't on it yet, and **Regenerate** asks first if
+you have edited the page. Without the plugin:
 
 ```bash
 curl -X POST -H 'Content-Type: application/json' -d '{"page":"Poker"}' http://127.0.0.1:3030/kb/generate

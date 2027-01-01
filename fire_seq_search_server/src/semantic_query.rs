@@ -26,6 +26,14 @@ const RRF_K: f32 = 60.0;
 /// is dominated by any chunk that ranks well in the other list.
 const RANK_DEPTH: usize = 200;
 
+/// From this similarity on, the best match is probably about the question; below it
+/// we treat the source set as "loosely related" and switch to the low-confidence
+/// answer mode of `/ask`. Measured with bge-m3 on the author's notebook:
+/// 43 of 45 questions about the notes reach 0.54 and 41 reach 0.56, against 5 and 1
+/// of 24 questions about things that aren't in them. The fused `score` can't tell
+/// these apart: some note always ranks first.
+pub const CONFIDENT_SIMILARITY: f32 = 0.55;
+
 #[derive(serde::Serialize)]
 pub struct PageHit {
     pub title: String,
@@ -37,6 +45,8 @@ pub struct PageHit {
     /// for word. Unlike `score`, which only knows ranks, this says how good a match is.
     #[serde(skip)]
     pub similarity: f32,
+    /// Whether it is probably about the question, see `CONFIDENT_SIMILARITY`.
+    pub near: bool,
 }
 
 pub async fn semantic_query(
@@ -219,13 +229,16 @@ pub async fn semantic_query(
             preview(&chunk.text, 200),
         );
 
+        let similarity =
+            if lex_rank.contains_key(chunk_id) { 1.0 } else { similarity.get(chunk_id).copied().unwrap_or(0.0) };
         result.push(PageHit {
             title: note.page_title.clone(),
             logseq_uri,
             score: *score,
             top_snippet: truncate_chars(&snippet, SNIPPET_MAX_CHARS),
             chunk_id: *chunk_id,
-            similarity: if lex_rank.contains_key(chunk_id) { 1.0 } else { similarity.get(chunk_id).copied().unwrap_or(0.0) },
+            similarity,
+            near: similarity >= CONFIDENT_SIMILARITY,
         });
     }
 

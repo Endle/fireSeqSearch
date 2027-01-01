@@ -24,6 +24,8 @@ const LONG_SECTION: usize = 30;
 const MAX_ENTRIES_CHARS: usize = 9000;
 const LABELS_NAMED: usize = 8;
 const OTHER: &str = "Other";
+/// Heads the notes without an entry.
+pub(super) const NOTHING_FOUND: &str = "Nothing found in these notes";
 
 pub struct TopicPage {
     pub body: String,
@@ -194,7 +196,7 @@ impl<A: Ask> Writer<'_, A> {
             start += &format!("- Your pages: {}\n", self.c.links(&own));
         }
         if !silent.is_empty() {
-            body += &folded("", &format!("## Nothing found in these notes ({})", silent.len()), &self.c.links(&silent));
+            body += &folded("", &format!("## {NOTHING_FOUND} ({})", silent.len()), &self.c.links(&silent));
         }
         Ok(TopicPage { body: start + &body, entries: found.len(), reached: reached.len(), notes: notes.len() })
     }

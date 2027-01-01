@@ -2,12 +2,15 @@
 // to the fireSeqSearch server. The server does all of the work and is the only one
 // that writes.
 
-const TOPIC = 'fireSeqSearchKnowledgeBase/Topic'
+const GENERATED = 'fireSeqSearchKnowledgeBase/'
+const TOPIC = 'Topic' // the page with the topic list; the others are called like their topic
 const DEFAULT_SERVER = 'http://127.0.0.1:3030'
 const POLL_MS = 2000
 const ANSWER_MS = 6000 // the server itself waits up to 2 s for a model
+const SEARCH_MS = 20000 // a search can take 7 s while the computer is busy, and so can reading all notes
 const HEADER = '48px' // Logseq's title bar
 const WIDTH = '370px'
+const DRAWN_MS = 500 // until Logseq has drawn a page
 
 const wait = (ms) => new Promise((done) => setTimeout(done, ms))
 const lastPart = (path) => (path || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop()
@@ -16,6 +19,7 @@ const serverUrl = () => (logseq.settings?.serverUrl || DEFAULT_SERVER).trim().re
 // ---- What the panel says. No Logseq and no page in here, so it is easy to test.
 
 const number = (n) => n.toLocaleString('en')
+const sentence = (s) => s.charAt(0).toUpperCase() + s.slice(1).replace(/\.?$/, '.')
 const plural = (n, word) => `${number(n)} ${word}${n === 1 ? '' : 's'}`
 
 function duration(seconds) {
@@ -45,7 +49,6 @@ function modelProblem(kind, model, command) {
 function describe(status, { graph, server, serverCommand, modelCommand, now }) {
   if (status === 'down') {
     return {
-      headline: ['bad', 'Not running'],
       problems: [{
         text: `The server does not answer at ${server}. Start it, or correct the address in the settings.`,
         command: serverCommand || `fire_seq_search_server --notebook-path "${graph?.path || '/path/to/your/graph'}"`,
@@ -53,7 +56,7 @@ function describe(status, { graph, server, serverCommand, modelCommand, now }) {
     }
   }
   if (status === 'old') {
-    return { headline: ['bad', 'Too old'], problems: [{ text: 'This server is too old for the control panel. Please update it.' }] }
+    return { problems: [{ text: 'This server is too old for the panel. Please update it.' }] }
   }
 
   const { models: { chat, embed }, indexer, kb } = status
@@ -67,9 +70,6 @@ function describe(status, { graph, server, serverCommand, modelCommand, now }) {
   const view = { problems, wrongGraph }
   view.server = `Version ${status.version}, up ${duration(now - status.started_at)}`
   view.notebook = status.notebook_path
-  const model = (what, m) => [{ up: 'ok', down: 'bad' }[m.state], `${what}: ${m.name}${m.state === 'unknown' ? ' (not used yet)' : ''}`]
-  view.chat = model('Chat', chat)
-  view.embed = model('Embedding', embed)
 
   const scanning = indexer?.in_flight
   if (indexer) {
@@ -82,10 +82,10 @@ function describe(status, { graph, server, serverCommand, modelCommand, now }) {
       : `The last scan failed. ${indexer.error}`
   }
 
-  const running = kb?.job.state === 'running'
   if (kb) {
     const { job } = kb
-    const page = kb.pages.find((p) => p.page === 'Topic')
+    const running = job.state === 'running' && job.page === TOPIC
+    const page = kb.pages.find((p) => p.page === TOPIC)
     const written = page?.updated ? `Written ${page.updated}` : ''
     if (running) {
       view.topic = job.total > 1 ? `${job.step}, ${job.done + 1} of ${job.total}` : job.step
@@ -95,29 +95,40 @@ function describe(status, { graph, server, serverCommand, modelCommand, now }) {
       view.topic = !page ? 'Not written yet' : page.topics ? plural(page.topics, 'topic') + (page.notes ? `, leading to ${page.notes} notes` : '') : 'Written by hand or by an older version'
       view.topicMore = written
     }
-    view.topicError = job.state === 'failed' ? `The last run failed, and the page is unchanged. ${job.error}` : ''
+    view.topicError = kb.failed[TOPIC] ? `The last run failed, and the page is unchanged. ${sentence(kb.failed[TOPIC])}` : ''
     view.canRegenerate = !running && !wrongGraph && chat.state !== 'down'
     view.canOpen = Boolean(page) && !wrongGraph
   }
 
-  view.headline = problems.length ? ['warn', 'Needs attention']
-    : running ? ['busy', 'Writing Topic']
-    : scanning ? ['busy', 'Scanning notes']
-    : ['ok', 'Running']
   return view
 }
 
-// ---- Talking to the server and to Logseq.
+const SECTIONS = { Personal: 0, Record: 1, Reference: 2 }
+const NO_LONGER_LISTED = 3
+const toTopic = (t) => ({ ...t, kind: SECTIONS[t.kind] ?? NO_LONGER_LISTED })
+
+// The server names a hit after its file, `2026_12_31` or `Home___Garden`. The link has
+// the title Logseq knows.
+function toNote({ title, logseq_uri, top_snippet, near }) {
+  const day = /^(\d{4})_(\d\d)_(\d\d)$/.exec(title)
+  const lines = top_snippet.split('\n').map((l) => l.replace(/^\s*([-*] )?\s*/, '')).filter(Boolean)
+  return { title: new URL(logseq_uri).searchParams.get('page'), date: day && day.slice(1).join('-'), snippet: lines.join(' / '), near }
+}
+
+// ---- Talking to the server.
 
 let shown = false // the panel is open
-let running = false // a page was being generated when we last looked
+let running = null // the page that was being generated when we last looked
 let watching = false
 let panel // what fsqPanel() gave us
-let refused = {} // why the last click did nothing, in the words and place of describe()
+let shows = '' // the state of the pages and notes the panel was last told about
+let failed = {} // page → why its last run failed
+let refused = {} // why the last click did nothing: {place, text}
 
 // Logseq makes the request outside the page. `fetch` would be stopped by the
 // browser's cross-site rules, which the server relies on to keep websites out.
-async function call(path, body, returnType = 'json') {
+// Logseq also passes on refusals. Only those without an answer in them fail here.
+async function call(path, { body, returnType = 'json', limit = ANSWER_MS } = {}) {
   const request = logseq.Request._request({
     url: serverUrl() + path,
     method: body ? 'POST' : 'GET',
@@ -125,35 +136,44 @@ async function call(path, body, returnType = 'json') {
     data: body,
     returnType,
   })
-  return Promise.race([request, wait(ANSWER_MS).then(() => { throw new Error('no answer') })])
+  return Promise.race([request, wait(limit).then(() => { throw new Error('no answer') })])
 }
 
 async function getStatus() {
   try {
     const s = await call('/status')
-    if (s?.models) return s
+    if (s?.models && (!s.kb || s.kb.queue)) return s
   } catch (e) { /* told apart below */ }
   return call('/server_info').then(() => 'old', () => 'down')
 }
 
 // Logseq keeps the text of the block the cursor is in, and saves it over the new
 // page as soon as the cursor leaves. So no cursor in a page about to be replaced.
-async function leaveTopic() {
+async function leave(name) {
   const uuid = await logseq.Editor.checkEditing()
   const block = uuid && (await logseq.Editor.getBlock(uuid))
   const page = block && (await logseq.Editor.getPage(block.page.id))
-  if (page?.name === TOPIC.toLowerCase()) await logseq.Editor.exitEditingMode()
+  if (page?.name === (GENERATED + name).toLowerCase()) await logseq.Editor.exitEditingMode()
+}
+
+// Says how a run ended, for when the panel is closed.
+function announce(page, job) {
+  const error = failed[page] || (job.state === 'idle' ? 'the server was restarted' : '')
+  if (!error) logseq.UI.showMsg(`fireSeqSearch: ${page} is ready.`, 'success')
+  else logseq.UI.showMsg(`fireSeqSearch: ${page} was not written. ${sentence(error)} Nothing was changed.`, 'error')
 }
 
 async function refresh() {
   const [status, graph] = await Promise.all([getStatus(), logseq.App.getCurrentGraph()])
-  const job = status.kb?.job
-  if (running && job && job.state !== 'running' && !shown) {
-    if (job.state === 'done') logseq.UI.showMsg('fireSeqSearch: Topic is ready.', 'success')
-    else logseq.UI.showMsg(`fireSeqSearch: Topic was not regenerated: ${job.error || 'the server was restarted'}. Your page is unchanged.`, 'error')
+  const kb = status.kb
+  if (kb) { // without an answer, keep looking
+    const now = kb.job.state === 'running' ? kb.job.page : null
+    failed = kb.failed
+    if (running && running !== now && !shown) announce(running, kb.job)
+    running = now
   }
-  if (job) running = job.state === 'running' // without an answer, keep looking
-  if (running) await leaveTopic().catch(() => {})
+  if (running) await leave(running).catch(() => {})
+  await rememberCursor().catch(() => {})
   const view = describe(status, {
     graph,
     server: serverUrl(),
@@ -161,7 +181,15 @@ async function refresh() {
     modelCommand: logseq.settings?.modelCommand?.trim(),
     now: Date.now() / 1000,
   })
-  panel.server(status, { ...view, ...refused })
+  if (refused.place in PLACES) view[refused.place] = refused.text
+  panel.server(status, view)
+
+  // A page was written or edited, or there may be new notes.
+  const state = JSON.stringify([kb?.pages, kb?.failed, status.indexer?.last_scan_at, refused])
+  if (kb && shows !== state) {
+    if (shows) panel.refresh().catch(() => {}) // the first time, it asks by itself
+    shows = state
+  }
 }
 
 // Looks only while somebody is watching or a page is being generated.
@@ -178,31 +206,121 @@ async function watch() {
   }
 }
 
-// `place` is where the panel shows that it was refused: `topicError` or `notesError`.
+const PLACES = { topicError: true, notesError: true }
+
+// `place` is where the panel shows that it was refused: one of PLACES, or a topic.
 async function ask(place, what, path, body, returnType) {
   refused = {}
   try {
-    await call(path, body, returnType)
+    await call(path, { body, returnType })
   } catch (e) {
-    refused = { [place]: `The server did not accept the request to ${what}.` }
+    refused = { place, text: `The server did not accept the request to ${what}.` }
   }
   return watch()
 }
 
+async function generate(page, startOver) {
+  await leave(page).catch(() => {})
+  const body = startOver ? { page, start_over: true } : { page }
+  if (page !== TOPIC) return ask(page, 'write it', '/kb/generate', body)
+  return ask('topicError', startOver ? 'start over' : 'regenerate Topic', '/kb/generate', body)
+}
+
 // What the panel can ask the server for. The top of panel.js says what it expects.
+let lastTopic = null
 const source = {
-  topics: () => null, // the server doesn't send the list yet
-  makeTopics: () => ask('topicError', 'regenerate Topic', '/kb/generate', { page: 'Topic' }),
-  startOver: () => ask('topicError', 'start over', '/kb/generate', { page: 'Topic', start_over: true }),
-  openTopicPage: () => ({ title: TOPIC, links: [] }),
+  topics: async () => (await call('/kb/topics', { limit: SEARCH_MS }))?.map(toTopic),
+  async topic(name) {
+    try {
+      lastTopic = await call(`/kb/topics/${encodeURIComponent(name)}`, { limit: SEARCH_MS })
+    } catch (e) {
+      if (lastTopic?.name !== name) lastTopic = { name, notes: 0, list: [], page: null, empty: 'The server did not send the notes of this topic.' }
+    }
+    const why = refused.place === name ? refused.text : failed[name] && sentence(failed[name])
+    return { ...lastTopic, failed: why }
+  },
+  makePage: (name) => generate(name),
+  makeTopics: () => generate(TOPIC),
+  startOver: () => generate(TOPIC, true),
+  async openTopicPage() {
+    const topics = (await source.topics().catch(() => null)) || []
+    return { title: GENERATED + TOPIC, links: topics.flatMap((t) => [t.name, GENERATED + t.name]) }
+  },
+  async search(text) {
+    const hits = await call(`/query/${encodeURIComponent(text)}`, { limit: SEARCH_MS })
+    // The server also sends an empty list if the search itself failed.
+    if (!hits.length && (await call('/status')).models.embed.state === 'down') throw new Error('no search model')
+    return hits.map(toNote)
+  },
   scan: () => ask('notesError', 'scan the notes', '/reindex', {}, 'text'),
-  prompts: () => call('/kb/prompts').then((pages) => pages.find((p) => p.page === 'Topic').prompts).catch(() => null),
+  async prompts() {
+    const pages = await call('/kb/prompts').catch(() => null)
+    return pages && pages.flatMap(({ page, prompts }) => prompts.map((p) => (page === TOPIC ? p : { ...p, step: `${page}: ${p.step}` })))
+  },
   retry: refresh,
+}
+
+// ---- Where the user is in Logseq, and the way back.
+
+let here = null // what the panel was last told
+let opening = 0
+const cursors = {} // page → {block, pos} of the cursor
+const knownAs = {} // the name Logseq has for a page → the title the panel asked for
+
+async function today() {
+  const d = new Date()
+  const day = d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate()
+  const found = await logseq.DB.datascriptQuery(`[:find (pull ?p [*]) :where [?p :block/journal-day ${day}]]`)
+  return found?.[0]?.[0]?.['original-name'] || 'Journals'
+}
+
+// `route` is there when it isn't a page: the journals, all pages, the graph.
+async function whereAmI(template) {
+  const it = await logseq.Editor.getCurrentPage() // a block, if only that one is shown
+  const page = it?.page ? await logseq.Editor.getPage(it.page.id) : it
+  const name = page?.originalName || page?.name
+  if (name) return { page: knownAs[name] || name }
+  const route = (template || '').replace(/^\//, '') || 'home'
+  if (['home', 'all-journals'].includes(route)) return { page: await today(), route }
+  return { page: sentence(route.replace(/-/g, ' ')).slice(0, -1), route }
+}
+
+async function follow(template) {
+  const now = await whereAmI(template)
+  if (now.page !== here?.page ) delete cursors[now.page] // a new visit
+  here = now
+  panel.follow(here)
+}
+
+// Logseq takes the cursor out of a block when the user clicks somewhere else.
+async function rememberCursor() {
+  const block = await logseq.Editor.checkEditing()
+  const at = block && (await logseq.Editor.getEditingCursorPosition())
+  if (block && here) cursors[here.page] = { block, pos: at?.pos }
 }
 
 // What the panel can ask Logseq for.
 const host = {
-  open: openPage,
+  async open(title, { sidebar } = {}) {
+    const turn = ++opening
+    await rememberCursor().catch(() => {})
+    const page = await findPage(title)
+    if (turn !== opening) return // something else was clicked meanwhile
+    if (!page) return logseq.UI.showMsg(`fireSeqSearch: Logseq has no page “${title}” yet.`, 'warning')
+    if (sidebar) return logseq.Editor.openInRightSidebar(page.uuid)
+    const name = page.originalName || page.name
+    knownAs[name] = title
+    logseq.App.pushState('page', { name })
+  },
+  async back(place) {
+    opening++
+    const cursor = cursors[place.page]
+    if (place.route) logseq.App.pushState(place.route)
+    else logseq.App.pushState('page', { name: place.page })
+    if (!cursor) return
+    await wait(DRAWN_MS)
+    logseq.Editor.editBlock(cursor.block, { pos: cursor.pos })
+  },
   close: hidePanel,
   settings: () => logseq.showSettingsUI(),
   remember: (folded) => logseq.updateSettings({ folded }),
@@ -210,11 +328,13 @@ const host = {
 
 // Logseq needs a moment to notice a page that wasn't there before; opening it
 // too early would create an empty one.
-async function openPage(title) {
+async function findPage(title) {
   for (let i = 0; i < 15; i++) {
-    if (await logseq.Editor.getPage(title)) return logseq.App.pushState('page', { name: title })
+    const page = await logseq.Editor.getPage(title)
+    if (page) return page
     await wait(1000)
   }
+  return null
 }
 
 async function useTheme() {
@@ -288,12 +408,15 @@ async function main() {
   logseq.provideModel({ togglePanel })
   logseq.App.registerUIItem('toolbar', {
     key: 'fireseqsearch-panel',
-    template: '<a class="button" data-on-click="togglePanel" title="fireSeqSearch control panel"><i class="ti ti-flame"></i></a>',
+    template: '<a class="button" data-on-click="togglePanel" title="fireSeqSearch"><i class="ti ti-flame"></i></a>',
   })
-  logseq.App.registerCommandPalette({ key: 'fireseqsearch-panel', label: 'fireSeqSearch: open or close the control panel' }, togglePanel)
+  logseq.App.registerCommandPalette({ key: 'fireseqsearch-panel', label: 'fireSeqSearch: open or close the panel' }, togglePanel)
   logseq.App.onThemeModeChanged(() => wait(300).then(useTheme)) // the new colours aren't in place yet
 
   panel = fsqPanel(document.getElementById('panel'), { source, host: { ...host, folded: logseq.settings?.folded } })
+
+  logseq.App.onRouteChanged(({ template }) => follow(template))
+  await follow()
 
   // Logseq was reloaded while a page was being generated: say when it is ready.
   await refresh()

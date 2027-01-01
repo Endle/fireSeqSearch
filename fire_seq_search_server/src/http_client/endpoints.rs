@@ -1,7 +1,8 @@
 use std::sync::Arc;
 use log::{debug, error, info};
 
-use crate::knowledge_base::{self, KbStatus};
+use crate::knowledge_base::view::{TopicRow, TopicView};
+use crate::knowledge_base::{self, Claim, KbJob, KbStatus};
 use crate::llm_backend::Message;
 use crate::app_state::AppState;
 use crate::config::ServerInformation;
@@ -69,18 +70,20 @@ pub struct KbGenerateRequest {
     pub start_over: bool,
 }
 
-/// `202` when the job was started, `409` when one is already running; both with
-/// the job's status. `404` if there is no such topic. The body has to be sent as JSON: that makes a browser ask
-/// for permission first, which this server never grants, so no other website can
-/// start a job.
+/// `202` when the job was started or has to wait for another one, `409` when this page is
+/// already being written or waiting; both with the status of the running job. `404` if
+/// there is no such topic. The body has to be sent as JSON: that makes a browser ask for
+/// permission first, which this server never grants, so no other website can start a job.
 pub async fn kb_generate(
     State(engine_arc): State<Arc<AppState>>,
     Json(req): Json<KbGenerateRequest>,
 ) -> Result<(StatusCode, Json<KbStatus>), StatusCode> {
     let job = engine_arc.kb.clone().ok_or(StatusCode::NOT_IMPLEMENTED)?;
     let page = job.find(&req.page, engine_arc.backend.chat_model_label()).ok_or(StatusCode::NOT_FOUND)?;
-    let started = knowledge_base::start(engine_arc, job.clone(), page, req.start_over);
-    let code = if started { StatusCode::ACCEPTED } else { StatusCode::CONFLICT };
+    let code = match knowledge_base::start(engine_arc, job.clone(), page, req.start_over) {
+        Claim::Started | Claim::Queued => StatusCode::ACCEPTED,
+        Claim::Double => StatusCode::CONFLICT,
+    };
     Ok((code, Json(job.status())))
 }
 
@@ -89,6 +92,34 @@ pub async fn kb_status(
 ) -> Result<Json<KbStatus>, StatusCode> {
     let job = engine_arc.kb.as_ref().ok_or(StatusCode::NOT_IMPLEMENTED)?;
     Ok(Json(job.status()))
+}
+
+/// The topics with their number of notes, and whether they have a page. `null` if there
+/// is no `Topic` page yet.
+pub async fn kb_topics(State(app): State<Arc<AppState>>) -> Result<Json<Option<Vec<TopicRow>>>, StatusCode> {
+    look(app, |app, job| knowledge_base::topics(app, job)).await.map(Json)
+}
+
+/// The notes of a topic with what they say about it, and its page if it has one.
+pub async fn kb_topic(
+    Path(name): Path<String>,
+    State(app): State<Arc<AppState>>,
+) -> Result<Json<TopicView>, StatusCode> {
+    let found = look(app, move |app, job| knowledge_base::topic(app, job, &name)).await?;
+    found.map(Json).ok_or(StatusCode::NOT_FOUND)
+}
+
+/// Runs something that reads the notes, away from the other requests.
+async fn look<T: Send + 'static>(
+    app: Arc<AppState>,
+    f: impl FnOnce(&AppState, &KbJob) -> Result<T, String> + Send + 'static,
+) -> Result<T, StatusCode> {
+    let job = app.kb.clone().ok_or(StatusCode::NOT_IMPLEMENTED)?;
+    let found = tokio::task::spawn_blocking(move || f(&app, &job)).await.map_err(|e| e.to_string());
+    found.and_then(|r| r).map_err(|e| {
+        error!("knowledge base: {e}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
 }
 
 #[derive(serde::Serialize)]

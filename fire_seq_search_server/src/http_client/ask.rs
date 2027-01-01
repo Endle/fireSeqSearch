@@ -34,7 +34,7 @@ use serde_json::{json, Value};
 
 use crate::app_state::AppState;
 use crate::llm_backend::Message;
-use crate::semantic_query::semantic_query;
+use crate::semantic_query::{CONFIDENT_SIMILARITY, semantic_query};
 
 #[derive(Deserialize)]
 pub struct AskRequest {
@@ -52,14 +52,6 @@ const MAX_QUESTION_CHARS: usize = 4000;
 /// Per-source excerpt cap (~600 tokens at chars/4) — matches the chunker's
 /// `CAP_TOKENS`, so a single packed chunk fits without truncation.
 const EXCERPT_BUDGET_CHARS: usize = 2400;
-
-/// From this similarity on, the best match is probably about the question; below it
-/// we treat the source set as "loosely related" and switch to the low-confidence
-/// answer mode (see module docs). Measured with bge-m3 on the author's notebook:
-/// 43 of 45 questions about the notes reach 0.54 and 41 reach 0.56, against 5 and 1
-/// of 24 questions about things that aren't in them. The fused `score` can't tell
-/// these apart: some note always ranks first.
-const CONFIDENT_SIMILARITY: f32 = 0.55;
 
 const NO_NOTES_MSG: &str = "I don't have any notes covering that.";
 

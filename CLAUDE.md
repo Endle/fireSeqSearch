@@ -20,12 +20,18 @@ as an entry point to them. Search itself needs no chat model.
 - `GET /status` — everything the Logseq control panel shows, in one call: both
   models (`up`/`down`/`unknown`), indexer, knowledge base. Advertised as the `status` capability. `/server_info`
   stays the small, stable answer for the addon.
+- `/query` hits also carry `near`: `false` for a weak match. A search that fails is still
+  `[]` with `200`, as the addon expects.
 - `POST /kb/generate` — body `{"page":"Topic"}`, or the name of a topic on that page
   for a page of its own (`404` if there is no such topic), with
-  `"start_over":true` to forget the model's earlier answers about it. Starts one
-  background job that force-regenerates the page: `202`, or `409` if one is
-  running. `GET /kb/status` — `{state, step, done, total, file, previous, error, …}`.
+  `"start_over":true` to forget the model's earlier answers about it. Starts a
+  background job that force-regenerates the page, or queues it behind the running one:
+  `202`, or `409` if this page is already being written or waiting. `GET /kb/status` — `{state, step, done, total, file, previous, error, …}`.
   `GET /kb/prompts` — the prompts of each page, read-only, for the panel.
+  `GET /kb/topics` — the topics with their number of notes, `null` without a `Topic` page;
+  `GET /kb/topics/:name` — the notes of a topic with what they say about it, and its page
+  as sections and entries. Both are worked out from the notes as they are now
+  (`view.rs`), without asking the model.
   Logseq only; advertised as the `kb` capability.
 - `POST /highlight` — dormant; kept as scaffolding for a future "explain this
   card" action.
@@ -132,6 +138,14 @@ as an entry point to them. Search itself needs no chat model.
 - **Generate = force regenerate.** The page is replaced, hand edits included. The
   old text is first copied next to the database (`<db>.kb_backup/`). A failed job
   leaves the page alone.
+- **The page is the only store of its entries.** The panel reads them back from the
+  Markdown (`view::sections`), so hand edits show up in it. It reads the prototype's form
+  (Food, Games, Travel) too; those have `fixed`, and the panel has no Regenerate there.
+- **What the user edited** is told from a copy of each page as it was written
+  (`<db>.kb_written/`). Folding a block is not an edit. `fresh` is the number of notes that
+  came to the topic after that.
+- **A queue, not parallel jobs:** there is one chat model. Queue and failures are in memory
+  only, so a restart drops them, and the plugin then says that the page was not written.
 - **The model is asked once** (`memory.rs`, `<db>.kb_memory.json`). Two runs over the
   same notes gave half of the loose notes other topics and swapped a whole topic. So
   topics, left-out labels and sorted texts are remembered, and a run asks only about
@@ -183,7 +197,7 @@ as an entry point to them. Search itself needs no chat model.
   extra candidates (65 of 235 accepted, no subject that wasn't there already).
 - **The panel shows the real prompts:** `topics::PROMPTS` holds the constants that
   are sent, and a test fails if a prompt is missing there. `entries::PROMPTS` is served
-  too, but the panel doesn't show it yet.
+  and shown too.
 - **No CORS headers.** `/kb/generate` takes JSON only, so a website would need a
   preflight that never succeeds. The Logseq plugin doesn't need CORS: it uses
   `logseq.Request`, which runs in Logseq's main process.
@@ -217,7 +231,9 @@ as an entry point to them. Search itself needs no chat model.
 - Logseq plugin (side panel): `fireSeqSearch_logseq/`. `panel.js` and `panel.css` draw
   it and come from the author's design: don't redraw them. They know nothing of
   Logseq or the server; `index.js` connects them (`source`, `host`), and its `describe()`
-  turns `/status` into words and is pure. Plain JS, no build step. Test with
+  turns `/status` into words and is pure.
+  Logseq's `Request` doesn't reject on an error status, only if the reply is not JSON, so an
+  endpoint for the plugin should refuse without a JSON body. Plain JS, no build step. Test with
   `node --test tests/logseq_plugin.test.js`
 
 ## Running

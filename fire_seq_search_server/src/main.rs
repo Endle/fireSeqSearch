@@ -247,8 +247,6 @@ async fn main() {
             std::process::exit(1);
         }
     }
-    let kb_backup_dir = db_path.with_extension("kb_backup");
-    let kb_memory_file = db_path.with_extension("kb_memory.json");
     let store = match Store::open(&db_path) {
         Ok(s) => Arc::new(s),
         Err(e) => {
@@ -275,7 +273,7 @@ async fn main() {
     tokio::spawn(indexer.run());
     engine.indexer = Some(indexer_handle.clone());
     if knowledge_base::supported(&engine.server_info.software) {
-        engine.kb = Some(Arc::new(knowledge_base::KbJob::new(kb_backup_dir, kb_memory_file)));
+        engine.kb = Some(Arc::new(knowledge_base::KbJob::new(&db_path)));
     }
 
     let engine_arc = Arc::new(engine);
@@ -302,6 +300,8 @@ async fn main() {
         .route("/kb/generate", axum::routing::post(endpoints::kb_generate))
         .route("/kb/status", axum::routing::get(endpoints::kb_status))
         .route("/kb/prompts", axum::routing::get(endpoints::kb_prompts))
+        .route("/kb/topics", axum::routing::get(endpoints::kb_topics))
+        .route("/kb/topics/:name", axum::routing::get(endpoints::kb_topic))
         .with_state(engine_arc.clone());
 
     let listener = tokio::net::TcpListener::bind(&engine_arc.server_info.host)

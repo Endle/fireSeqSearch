@@ -4,12 +4,15 @@
 
    source  talks to the server. Every method may return a promise.
      topics()          -> [{name, kind, notes, page}] or null if there is no topic list yet
-                          kind is 0, 1 or 2: the three sections of the Topic page. page: true if a page was generated
+                          kind is 0, 1 or 2: the three sections of the Topic page, or 3: no longer listed there, but it has a page
+                          page: true if a page was generated. notes can be null for kind 3
      topic(name)       -> {name, notes, list:[note], page: null or
                            {title, written:'2026-09-20', fresh: 3, edited: 4, sections:[{name, entries:[{text, notes:[title]}]}]}}
                           list: pages first, the topic's own before others, then days, newest first
                           fresh: notes added since it was written. edited: lines changed by hand.
                           title: the page in Logseq. It opens when the topic is clicked
+                          fixed: why it can't be written again, if it can't
+                          failed (next to page): why the last run for it failed
      makePage(name)    writes the page, or writes it again. Leave it out while the server can't do that: no "Make page" buttons then
      search(text)      -> [note]
      prompts()         -> [{step, when, text}]
@@ -44,7 +47,8 @@
 'use strict';
 
 const SEARCH_PAUSE = 450;
-const KINDS = ['Experiences and opinions', 'Records', 'Study and reference'];
+const KINDS = ['Experiences and opinions', 'Records', 'Study and reference', 'No longer in the list'];
+const LONG_PAGE = 60;      // entries. A longer page opens with its sections folded
 const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -69,7 +73,7 @@ const byName = (a, b) => han(a.name) - han(b.name) || a.name.localeCompare(b.nam
 
 window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
   const S = {
-    view: 'home', trail: [], at: null, opened: null, seen: new Set(),
+    view: 'home', trail: [], at: null, opened: null, seen: new Set(), met: new Set(),
     via: null, q: '', hits: null, hitsFor: '', finding: false,
     topics: undefined, topic: null, walking: false, groups: new Set(), folded: new Set(host.folded || []), sure: false, hot: null,
     server: null, sv: null, prompts: null, open: new Set(),
@@ -82,10 +86,11 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
       <button class="fsq-up" data-act="up" aria-label="Back" title="Back (Esc)" hidden>${ICON.up}</button>
       <label class="fsq-field">${ICON.find}<input type="search" placeholder="Search notes and topics" aria-label="Search notes and topics" autocomplete="off" spellcheck="false"><button class="fsq-clear" data-act="clear" aria-label="Clear the search" hidden>${ICON.clear}</button></label>
       <button class="fsq-sign" data-act="server" hidden></button>
+      <button class="fsq-sign fsq-close" data-act="close" aria-label="Close" title="Close">${ICON.clear}</button>
     </div>
     <div class="fsq-main" style="display:contents"></div>`;
   const main = root.querySelector('.fsq-main'), input = root.querySelector('input');
-  const upBtn = root.querySelector('.fsq-up'), clearBtn = root.querySelector('.fsq-clear'), sign = root.querySelector('.fsq-sign');
+  const upBtn = root.querySelector('.fsq-up'), clearBtn = root.querySelector('.fsq-clear'), sign = root.querySelector('.fsq-sign'), closeBtn = root.querySelector('.fsq-close');
   const scroller = () => main.querySelector('.fsq-scroll');
 
   /* ---------- what the backend is doing ---------- */
@@ -151,7 +156,7 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
       : t.page ? `<span class="mk has">${ICON.page}page</span>`
       : !source.makePage ? '' : `<button class="mk btn" data-act="write" data-name="${k}" data-k="w-${k}" tabindex="-1"${chatDown() ? ' disabled title="The chat model isn’t connected"' : ''}>Make page</button>`;
     const said = mine ? ', its page is being written' : t.page ? ', has a page' : '';
-    return `<div class="fsq-row${S.hot === t.name ? ' hot' : ''}"><button class="go" data-act="topic" data-name="${k}" data-k="t-${k}" data-step tabindex="-1" title="${k}" aria-label="${k}, ${plural(t.notes, 'note')}${said}">${k}</button>${slot}<span class="ct">${num(t.notes)}</span></div>`;
+    return `<div class="fsq-row${S.hot === t.name ? ' hot' : ''}"><button class="go" data-act="topic" data-name="${k}" data-k="t-${k}" data-step tabindex="-1" title="${k}" aria-label="${k}${t.notes == null ? '' : ', ' + plural(t.notes, 'note')}${said}">${k}</button>${slot}<span class="ct">${t.notes == null ? '' : num(t.notes)}</span></div>`;
   }
 
   /* ---------- screens ---------- */
@@ -182,6 +187,7 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
         const hd = `<h3 class="fsq-h"><span class="${old ? 'stale' : ''}">${old ? `Still for “${esc(S.hitsFor)}”` : 'Notes'}</span><small aria-live="polite">${S.finding ? '<span class="fsq-look">Looking…</span>' : ''}</small></h3>`;
         const near = (S.hits || []).filter(n => n.near !== false), far = (S.hits || []).filter(n => n.near === false);
         notes = S.finding || !S.hits || S.hits.length ? hd + near.map((n, i) => noteRow(n, 'n' + i, true)).join('') + (far.length ? `<div class="fsq-far"><h3 class="fsq-h"><span class="stale">${near.length ? 'Further off' : 'Only loosely related'}</span></h3>${far.map((n, i) => noteRow(n, 'f' + i, true)).join('')}</div>` : '')
+          : S.lost ? `<div class="fsq-say"><p><b>The search didn’t answer.</b></p><p class="soft">The server may be busy or still starting. Press Enter to try again.</p></div>`
           : `<div class="fsq-say"><p><b>No note found for “${esc(q)}”.</b></p><p class="soft">The search goes by meaning, in Chinese and English. A few plain words about what happened work best.</p></div>`;
       }
       return `<div class="fsq-scroll">${tops.length ? count('Topics', 'notes') + tops.map(topicRow).join('') : ''}${notes}</div>${foot()}`;
@@ -218,7 +224,7 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
     if (m && isList(m)) return `<div class="fsq-lb"><p><b>${esc(m.step)}</b></p>${bar([m.done, m.total])}</div>`;
     if (queue().includes('Topic')) return `<div class="fsq-lb"><p><b>Waiting</b> for ${m ? esc(m.page) + ' to finish' : 'the chat model'}</p></div>`;
     if (failed) return `<div class="fsq-lb"><p>${esc(failed)}</p>${again('Try again')}</div>`;
-    return `<div class="fsq-lb"><p><button class="nm" data-act="openlist" data-k="openlist" title="Show the Topic page in Logseq">${plural(T.length, 'topic')}</button>${d ? `, made ${d === today() ? 'today at ' + t.slice(0, 5) : `${MONTHS[+d.slice(5, 7) - 1]} ${+d.slice(8)}, ${d.slice(0, 4)}`}` : ''}</p>${again('Regenerate')}</div>`;
+    return `<div class="fsq-lb"><p><button class="nm" data-act="openlist" data-k="openlist" title="Show the Topic page in Logseq">${plural(T.filter(t => t.kind !== 3).length, 'topic')}</button>${d ? `, made ${d === today() ? 'today at ' + t.slice(0, 5) : `${MONTHS[+d.slice(5, 7) - 1]} ${+d.slice(8)}, ${d.slice(0, 4)}`}` : ''}</p>${again('Regenerate')}</div>`;
   }
   const section = (title, id, k, n, inner) => { const shut = S.folded.has(id);
     return `<section><h3 class="fsq-sec"><button data-act="fold" data-id="${esc(id)}" data-k="${k}" data-step tabindex="-1" aria-expanded="${!shut}">${ICON.fold}<span>${esc(title)}</span><small>${n}</small></button></h3>${shut ? '' : inner()}</section>`; };
@@ -226,29 +232,31 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
   /* The page of a topic: is there one, how old is it, and the button. */
   function pageBar(T) {
     const P = T.page, m = job(), k = esc(T.name), fix = '<button class="link" data-act="server" data-k="fix">How to fix it</button>';
-    const write = label => !source.makePage ? '' : `<button class="btn${P ? '' : ' main'}" data-act="write" data-name="${k}" data-k="w-${k}"${chatDown() ? ' disabled' : ''}>${label}</button>`;
+    const write = label => !source.makePage || P && P.fixed ? '' : `<button class="btn${P ? '' : ' main'}" data-act="write" data-name="${k}" data-k="w-${k}"${chatDown() ? ' disabled' : ''}>${label}</button>`;
     if (m && m.page === T.name) return `<div class="fsq-pb"><p><b>Writing the page, ${steps(m)}</b></p>${bar([m.done, m.total])}<p class="soft">${P ? 'The old page stays until the new one is ready.' : 'You can read the notes meanwhile.'}</p></div>`;
     if (queue().includes(T.name)) return `<div class="fsq-pb"><p><b>Waiting to be written</b></p><p class="soft">${m ? isList(m) ? 'The chat model is making the topic list first.' : `The chat model is writing ${esc(m.page)} first.` : chatDown() ? 'It starts when the chat model is back.' : 'It starts in a moment.'}</p></div>`;
     if (T.failed) return `<div class="fsq-pb"><p><b>The page wasn’t written.</b> ${esc(T.failed)}</p><p class="soft">${P ? 'The old page is unchanged.' : 'Nothing was changed.'}</p><div class="two">${write('Try again')}</div></div>`;
     if (!P) return `<div class="fsq-pb row"><p>${ICON.page}No page yet</p>${write('Make page')}${chatDown() && source.makePage ? `<p class="in">The chat model isn’t connected. ${fix}</p>` : ''}</div>`;
     if (S.sure) return `<div class="fsq-pb"><p><b>Replace the ${plural(P.edited, 'line')} you edited?</b> The old text is saved outside the graph.</p><div class="two"><button class="btn main" data-act="replace" data-name="${k}" data-k="replace">Replace my edits</button><button class="btn" data-act="keep" data-k="keep">Keep them</button></div></div>`;
-    const when = P.written === today() ? 'today' : `${MONTHS[+P.written.slice(5, 7) - 1]} ${+P.written.slice(8)}, ${P.written.slice(0, 4)}`;
-    return `<div class="fsq-pb row made"><p>${ICON.page}<span>Written ${when}<br><b>${P.fresh ? plural(P.fresh, 'new note') + ' since' : 'Up to date'}</b>${P.edited ? `<br><small>You edited ${plural(P.edited, 'line')}</small>` : ''}</span></p>${write('Regenerate')}${chatDown() && source.makePage ? `<p class="in">The chat model isn’t connected. ${fix}</p>` : ''}</div>`;
+    const left = rest(T).length, when = P.written === today() ? 'today' : `${MONTHS[+P.written.slice(5, 7) - 1]} ${+P.written.slice(8)}, ${P.written.slice(0, 4)}`;
+    return `<div class="fsq-pb row made"><p>${ICON.page}<span>Written ${when}<br><b>${P.fresh ? plural(P.fresh, 'new note') + ' since' : 'Up to date'}</b>${P.edited ? `<br><small>You edited ${plural(P.edited, 'line')}</small>` : ''}${P.fixed ? `<br><small>${esc(P.fixed)}</small>` : ''}${left ? `<br><button class="link" data-act="rest" data-k="rest">${plural(left, 'note')} not on the page</button>` : ''}</span></p>${write('Regenerate')}${chatDown() && source.makePage && !P.fixed ? `<p class="in">The chat model isn’t connected. ${fix}</p>` : ''}</div>`;
   }
+
+  /* The notes of a topic that no entry of its page mentions. */
+  function rest(T) { const used = new Set(T.page.sections.flatMap(s => s.entries.flatMap(e => e.notes))); return T.list.filter(n => !used.has(n.title)); }
 
   /* With a page: its sections and entries, like the index of a book. */
   function index(T) {
-    const by = new Map(T.list.map(n => [n.title, n])), used = new Set();
+    const by = new Map(T.list.map(n => [n.title, n])), left = rest(T);
     const sec = (title, i, n, inner) => section(title, T.name + '|' + i, 's' + i, n, () => inner);
     const out = T.page.sections.map((s, i) => sec(s.name, i, s.entries.length, s.entries.map((e, j) => {
-      const N = e.notes.map(t => by.get(t)).filter(Boolean), k = `e${i}-${j}`, id = T.name + '|' + k; N.forEach(n => used.add(n.title));
+      const N = e.notes.map(t => by.get(t)).filter(Boolean), k = `e${i}-${j}`, id = T.name + '|' + k;
       if (!N.length) return `<div class="fsq-en gone" title="${esc(e.notes.join(', '))}: renamed or deleted since the page was written"><span class="tx">${esc(e.text)}</span><span class="wh">note not found</span></div>`;
       if (N.length === 1) return `<button class="fsq-en${cls(N[0].title, k)}" ${opens(N[0], k)} title="${esc(N[0].title)}"><span class="tx">${esc(e.text)}</span><span class="wh">${month(N[0].date)}</span></button>`;
       const open = S.groups.has(id), here = !open && N.some((n, x) => isNow(n.title, k + '-' + x)), all = N.every(n => S.seen.has(n.title));
       return `<button class="fsq-en many${here ? ' now' : ''}${all ? ' seen' : ''}" data-act="group" data-id="${esc(id)}" data-k="${k}" data-step tabindex="-1" aria-expanded="${open}"><span class="tx">${esc(e.text)}</span><span class="wh">${N.length} notes${ICON.fold}</span></button>${open ? N.map((n, x) => `<button class="fsq-en sub${cls(n.title, k + '-' + x)}" ${opens(n, k + '-' + x)}><span class="ti">${esc(n.title)}</span><span class="sn">${snippet(n.snippet)}</span></button>`).join('') : ''}`;
     }).join(''))).join('');
-    const rest = T.list.filter(n => !used.has(n.title));
-    return out + (rest.length ? sec('Not on the page', 'rest', rest.length, `<div class="fsq-far">${rest.map((n, i) => noteRow(n, 'r' + i)).join('')}</div>`) : '');
+    return out + (left.length ? sec('Not on the page', 'rest', left.length, `<div class="fsq-far">${left.map((n, i) => noteRow(n, 'r' + i)).join('')}</div>`) : '');
   }
 
   /* Without a page: the notes themselves, newest first. Pages without a date come first. */
@@ -293,7 +301,7 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
       const e = by(k) || (k === 'keep' || k === 'replace' ? S.topic && by('w-' + S.topic.name) : k.startsWith('w-') && by('t-' + name)) || root;
       if (e !== document.activeElement) e === root ? root.focus({ preventScroll: true }) : focus(e);
     }
-    upBtn.hidden = S.view === 'home';
+    upBtn.hidden = S.view === 'home'; closeBtn.hidden = S.view !== 'home';
     clearBtn.hidden = !input.value;
     drawSign();
     onview(S.view, S);
@@ -336,7 +344,7 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
   function clearFind() { input.value = S.q = ''; S.hits = null; S.hitsFor = ''; S.finding = false; findNo++; clearTimeout(findTimer); }
   async function refresh() {
     S.topics = await source.topics() || null;
-    if (S.topic) { const T = await source.topic(S.topic.name); if (S.topic && T && T.name === S.topic.name) { if ((T.page && T.page.written) !== (S.topic.page && S.topic.page.written)) S.spot = null; S.topic = T; } }
+    if (S.topic) { const T = await source.topic(S.topic.name); if (S.topic && T && T.name === S.topic.name) { if ((T.page && T.page.written) !== (S.topic.page && S.topic.page.written)) S.spot = null; S.topic = T; foldLong(T); } }
     render();
   }
   function openNote(title, sidebar, k) {
@@ -351,8 +359,13 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
   async function openTopic(name, sidebar) {
     S.topic = null; S.walking = false; S.spot = null; go('topic');
     const T = await source.topic(name); if (S.view !== 'topic') return;
-    S.topic = T; if (T.page) showPage(sidebar, { top: true }); else render({ top: true });
+    S.topic = T; foldLong(T); if (T.page) showPage(sidebar, { top: true }); else render({ top: true });
     const e = main.querySelector('.fsq-scroll [data-step]'); if (e) focus(e);
+  }
+  /* The first time a long page is opened, its sections are the overview. */
+  function foldLong(T) {
+    if (!T.page || S.met.has(T.name) || T.page.sections.reduce((n, s) => n + s.entries.length, 0) <= LONG_PAGE) return;
+    S.met.add(T.name); [...T.page.sections.keys(), 'rest'].forEach(i => S.folded.add(T.name + '|' + i));
   }
   /* Logseq shows the page of the topic, and the panel stays beside it as the index. */
   function showPage(sidebar, o) {
@@ -368,7 +381,7 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
   function write(name) { S.sure = false; Promise.resolve(source.makePage && source.makePage(name)).then(() => render()); }
 
   const act = {
-    up, server() { S.view === 'server' ? up() : go('server'); },
+    up, close() { host.close && host.close(); }, server() { S.view === 'server' ? up() : go('server'); },
     clear() { clearFind(); if (S.view === 'find') S.view = S.trail.pop() || 'home'; input.focus(); render(); },
     topic(b, e) { openTopic(b.dataset.name, e.shiftKey); },
     open(b, e) { openNote(b.dataset.t, e.shiftKey, b.dataset.k); },
@@ -377,6 +390,7 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
     write(b) { const T = S.view === 'topic' && S.topic; if (T && T.page && T.page.edited) { S.sure = true; render(); const e = main.querySelector('[data-k=keep]'); if (e) e.focus(); } else write(b.dataset.name); },
     replace(b) { write(b.dataset.name); }, keep() { S.sure = false; render(); },
     openpage(b, e) { showPage(e.shiftKey); },
+    rest() { S.folded.delete(S.topic.name + '|rest'); render(); const e = [...main.querySelectorAll('.fsq-sec button')].pop(), sc = scroller(); if (e) { focus(e); sc.scrollTop = e.closest('section').offsetTop; } },
     async openlist() { openPage(source.openTopicPage && await source.openTopicPage()); },
     return() { const p = S.at; S.opened = null; render(); if (host.back) host.back(p); },
     scan() { source.scan && source.scan(); }, make() { source.makeTopics && source.makeTopics(); }, over() { source.startOver && source.startOver(); },
@@ -407,7 +421,7 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
   async function find() {
     clearTimeout(findTimer); const no = ++findNo, q = S.q.trim(); if (!q || searchDown()) { S.finding = false; return render(); }
     S.finding = true; render();
-    let r = []; try { r = await source.search(q); } catch (e) { r = []; }
+    let r = []; S.lost = false; try { r = await source.search(q); } catch (e) { if (no === findNo) S.lost = true; }
     if (no !== findNo) return; S.spot = null; S.hits = r; S.hitsFor = q; S.finding = false; render({ top: true });
   }
 

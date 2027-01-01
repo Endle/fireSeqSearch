@@ -20,28 +20,33 @@ function status(change = () => {}) {
       embed: { name: 'bge-m3', address: 'localhost:8082', managed: true, state: 'up', error: null },
     },
     indexer: { total_notes: 2640, indexed_notes: 2640, indexed_chunks: 9, in_flight: false, last_scan_at: NOW - 60, failed_notes: 0, error: null },
-    kb: { job: { state: 'idle', step: '', done: 0, total: 0, error: null }, pages: [{ page: 'Topic', updated: '2026-12-31 10:07:21', topics: 35 }] },
+    kb: { job: { state: 'idle', page: null, step: '', done: 0, total: 0, error: null }, queue: [], failed: {}, pages: [{ page: 'Topic', updated: '2026-12-31 10:07:21', topics: 35 }] },
   }
   change(s)
   return s
 }
+const busy = (page, more = {}) => status((s) => { Object.assign(s.kb.job, { state: 'running', page, step: 'Reading notes', started_at: NOW - 75, ...more }) })
 const down = (model) => Object.assign(model, { state: 'down', error: 'nothing is running at this address' })
 
 // `answers` maps a path to a list of replies; the last one repeats, an Error is thrown.
 async function start(answers = {}, { graph = '/home/me/logseq', editing = null, settings = {} } = {}) {
-  const seen = { calls: [], messages: [], opened: [], left: 0, hidden: 0, saved: {} }
+  const seen = { calls: [], messages: [], opened: [], left: 0, hidden: 0, saved: {}, here: [], refreshed: 0, side: [], edited: [], editing, page: null }
   const next = (list) => (list.length > 1 ? list.shift() : list[0])
   const timers = []
   const nothing = () => {}
   const context = vm.createContext({
-    console,
+    console, URL,
     // Only runs out when a test says so, except the limit on a request, which never does.
     setTimeout: (f, ms) => { if (ms < 6000) timers.push(f) },
     document: { getElementById: (id) => id, documentElement: { style: { setProperty: nothing } } },
     // Only remembers what it is told and given.
     fsqPanel: (element, { source, host }) => {
       Object.assign(seen, { element, source, host })
-      return { server: (status, view) => Object.assign(seen, { status, view }) }
+      return {
+        server: (status, view) => Object.assign(seen, { status, view }),
+        follow: (place) => seen.here.push(place),
+        refresh: async () => { seen.refreshed += 1 },
+      }
     },
     logseq: {
       settings: { serverUrl: `${SERVER}/ `, ...settings },
@@ -52,13 +57,19 @@ async function start(answers = {}, { graph = '/home/me/logseq', editing = null, 
       UI: { showMsg: (text) => seen.messages.push(text), resolveThemeCssPropsVals: async () => ({}) },
       Editor: {
         // The block being edited has its page's name as its id.
-        checkEditing: async () => editing, getBlock: async (id) => ({ page: { id } }), getPage: async (id) => ({ name: id.toLowerCase() }),
+        checkEditing: async () => seen.editing, getBlock: async (id) => ({ page: { id } }),
+        getPage: async (id) => (id === 'Gone' ? null : { name: id.toLowerCase(), originalName: id === 'contents' ? 'Contents' : id, uuid: `id of ${id}` }),
+        getCurrentPage: async () => seen.page,
+        openInRightSidebar: (uuid) => seen.side.push(uuid), editBlock: (uuid, { pos }) => seen.edited.push(`${uuid}:${pos}`),
+        getEditingCursorPosition: async () => ({ pos: 4 }),
         exitEditingMode: async () => { seen.left += 1 },
       },
       App: {
         getCurrentGraph: async () => ({ path: graph }), getUserConfigs: async () => ({}), onThemeModeChanged: nothing,
-        registerUIItem: nothing, registerCommandPalette: nothing, pushState: (_, p) => seen.opened.push(p.name),
+        registerUIItem: nothing, registerCommandPalette: nothing, pushState: (route, p) => seen.opened.push(p ? p.name : `/${route}`),
+        onRouteChanged: (f) => { seen.go = async (page, template = '/page/:name') => { seen.page = page; await f({ template }) } },
       },
+      DB: { datascriptQuery: async () => [[{ 'original-name': 'Dec 31st, 2026' }]] },
       Request: {
         _request: async (r) => {
           seen.calls.push(r)
@@ -76,7 +87,7 @@ async function start(answers = {}, { graph = '/home/me/logseq', editing = null, 
     seen, settle,
     later: async () => { for (const f of timers.splice(0)) f(); await settle() },
     // What a click in the panel does.
-    press: async (method) => { seen.source[method](); await settle() },
+    press: async (method, ...args) => { seen.source[method](...args); await settle() },
     posts: () => seen.calls.filter((c) => c.method === 'POST').map((c) => [c.url.replace(SERVER, ''), JSON.stringify(c.data)]),
     describe: (s, options) => JSON.parse(JSON.stringify(context.describe(s, { graph: { path: graph }, server: SERVER, now: NOW, ...options }))),
   }
@@ -85,7 +96,6 @@ async function start(answers = {}, { graph = '/home/me/logseq', editing = null, 
 test('a healthy server: no problems, plain numbers', async () => {
   const v = (await start()).describe(status())
   assert.deepEqual(v.problems, [])
-  assert.deepEqual(v.headline, ['ok', 'Running'])
   assert.equal(v.server, 'Version 1.0.1, up 12 min')
   assert.equal(v.notes, '2,640 notes indexed')
   assert.deepEqual([v.topic, v.topicMore], ['35 topics', 'Written 2026-12-31 10:07:21'])
@@ -117,33 +127,39 @@ test('Topic is not regenerated for another graph, without a model, or twice', as
   assert.deepEqual([other.wrongGraph, p.describe(status()).wrongGraph], [true, false])
   assert.deepEqual([other.canRegenerate, other.canOpen], [false, false])
   assert.equal(p.describe(status((s) => down(s.models.chat))).canRegenerate, false)
-  const running = p.describe(status((s) => { s.kb.job = { state: 'running', step: 'Reading notes', done: 2, total: 17, started_at: NOW - 75 } }))
+  const running = p.describe(busy('Topic', { done: 2, total: 17 }))
   assert.deepEqual([running.topic, running.topicBar, running.topicMore, running.canRegenerate], ['Reading notes, 3 of 17', [2, 17], 'Running for 1 min', false])
+  // Another page is being written: the list is as it was, and can be queued.
+  const other_page = p.describe(busy('Food'))
+  assert.deepEqual([other_page.topic, other_page.topicBar, other_page.canRegenerate], ['35 topics', undefined, true])
 })
 
 test('failures say why', async () => {
   const v = (await start()).describe(status((s) => {
     Object.assign(s.indexer, { failed_notes: 1, error: 'pages/a.md: broken' })
-    Object.assign(s.kb.job, { state: 'failed', error: 'the chat model did not answer' })
+    s.kb.failed = { Topic: 'the chat model did not answer', Food: 'no notes' }
   }))
   assert.match(v.notesError, /1 note could not be indexed.*broken/)
-  assert.match(v.topicError, /unchanged.*did not answer/)
+  assert.match(v.topicError, /unchanged\. The chat model did not answer\.$/)
 })
 
 test('the panel asks the server for the right thing', async () => {
   const p = await start({ '/status': [status()], '/reindex': [''], '/kb/generate': [{ state: 'running' }] })
   for (const method of ['scan', 'makeTopics', 'startOver']) await p.press(method)
+  await p.press('makePage', '信用卡')
   assert.deepEqual(p.posts(), [
     ['/reindex', '{}'],
     ['/kb/generate', '{"page":"Topic"}'],
     ['/kb/generate', '{"page":"Topic","start_over":true}'],
+    ['/kb/generate', '{"page":"信用卡"}'],
   ])
   assert.ok(p.seen.calls.every((c) => c.headers['Content-Type'] === 'application/json'))
   assert.ok(!p.seen.view.topicError && !p.seen.view.notesError)
 })
 
 test('a refused request is shown where it was made, until the next one', async () => {
-  const p = await start({ '/status': [status()], '/reindex': [new Error('500'), ''] })
+  const topic = { name: 'Food', notes: 3, list: [], page: null }
+  const p = await start({ '/status': [status()], '/reindex': [new Error('500'), ''], '/kb/topics/Food': [topic] })
   p.seen.togglePanel()
   await p.settle()
   await p.press('scan')
@@ -152,24 +168,106 @@ test('a refused request is shown where it was made, until the next one', async (
   await p.press('makeTopics')
   assert.match(p.seen.view.topicError, /did not accept the request to regenerate Topic/)
   assert.ok(!p.seen.view.notesError)
+  const before = p.seen.refreshed
+  await p.press('makePage', 'Food')
+  assert.ok(!p.seen.view.topicError && p.seen.refreshed > before)
+  assert.match((await p.seen.source.topic('Food')).failed, /did not accept the request to write it/)
   await p.press('scan')
   assert.ok(!p.seen.view.topicError && !p.seen.view.notesError)
+  assert.equal((await p.seen.source.topic('Food')).failed, undefined)
 })
 
-test('the panel opens pages in Logseq, and its folded sections are kept', async () => {
+test('topics, their notes and hits are handed on in the form the panel wants', async () => {
+  const p = await start({
+    '/status': [status((s) => { s.kb.failed = { '信用卡': 'the chat model did not answer' } })],
+    '/kb/topics': [[
+      { name: 'Food', kind: 'Personal', notes: 9, page: true }, { name: 'Visa', kind: 'Record', notes: 3, page: false },
+      { name: 'Nix', kind: 'Reference', notes: 2, page: false }, { name: 'Old', kind: null, notes: null, page: true },
+    ], null],
+    [`/kb/topics/${encodeURIComponent('信用卡')}`]: [{ name: '信用卡', notes: 1, list: [], page: null }, new Error('404')],
+    [`/query/${encodeURIComponent('a/b 茶?')}`]: [[
+      { title: '2026_11_07', logseq_uri: 'logseq://graph/logseq?page=Nov%207th%2C%202026', top_snippet: 'tea', score: 0.1, near: true },
+      { title: 'Home___T%26T', logseq_uri: 'logseq://graph/logseq?page=Home%2FT%26T+Supermarket', top_snippet: '- oolong\n\n\t- *very* good - 2 - 3\n\t  price:: 4', score: 0.1, near: false },
+    ]],
+  })
+  const plain = (x) => JSON.parse(JSON.stringify(x))
+  assert.deepEqual(plain(await p.seen.source.topics()).map((t) => [t.name, t.kind]), [['Food', 0], ['Visa', 1], ['Nix', 2], ['Old', 3]])
+  assert.ok(!(await p.seen.source.topics()), 'no list yet')
+  const topic = await p.seen.source.topic('信用卡')
+  assert.deepEqual([topic.notes, topic.failed], [1, 'The chat model did not answer.'])
+  assert.equal((await p.seen.source.topic('信用卡')).notes, 1, 'no answer: what was there before')
+  assert.match((await p.seen.source.topic('Tea')).empty, /did not send/)
+  assert.deepEqual(plain(await p.seen.source.search('a/b 茶?')), [
+    { title: 'Nov 7th, 2026', date: '2026-11-07', snippet: 'tea', near: true },
+    { title: 'Home/T&T Supermarket', date: null, snippet: 'oolong / *very* good - 2 - 3 / price:: 4', near: false },
+  ])
+})
+
+test('a search that failed is not the same as no notes', async () => {
+  const query = { '/query/tea': [[]] }
+  const p = await start({ '/status': [status()], ...query })
+  assert.equal((await p.seen.source.search('tea')).length, 0)
+  const q = await start({ '/status': [down('embed')], ...query })
+  await assert.rejects(q.seen.source.search('tea'))
+})
+
+test('the panel looks again when a page or the notes have changed, and only then', async () => {
+  const edited = status((s) => { s.kb.pages[0].changed_at = 5 })
+  const p = await start({ '/status': [status(), status(), status(), edited, edited] })
+  p.seen.togglePanel()
+  await p.settle()
+  await p.later()
+  assert.equal(p.seen.refreshed, 0)
+  await p.later()
+  await p.later()
+  assert.equal(p.seen.refreshed, 1)
+})
+
+test('pages open in Logseq or its sidebar, and the folded sections are kept', async () => {
   const p = await start({ '/status': [status()] }, { settings: { folded: ['home|Records'] } })
   assert.equal(p.seen.element, 'panel')
   assert.deepEqual(p.seen.host.folded, ['home|Records'])
   p.seen.host.remember([])
   assert.equal(p.seen.saved.folded.length, 0)
-  p.seen.host.open(p.seen.source.openTopicPage().title)
+  await p.seen.host.open((await p.seen.source.openTopicPage()).title)
+  await p.seen.host.open('Coffee', { sidebar: true })
+  assert.deepEqual([p.seen.opened, p.seen.side], [['fireSeqSearchKnowledgeBase/Topic'], ['id of Coffee']])
+  // Logseq doesn't know a page yet, and the next click comes before it does.
+  p.seen.host.open('Gone')
   await p.settle()
-  assert.deepEqual(p.seen.opened, ['fireSeqSearchKnowledgeBase/Topic'])
+  await p.seen.host.open('Tea')
+  await p.later()
+  assert.deepEqual(p.seen.opened.slice(1), ['Tea'])
+  assert.deepEqual(p.seen.messages, [])
 })
 
-test('it only polls while open, or until a running page is ready', async () => {
-  const busy = status((s) => { s.kb.job.state = 'running' })
-  const p = await start({ '/status': [status(), status(), busy, busy, status((s) => { s.kb.job.state = 'done' })] })
+test('the panel knows where the user is, and brings them back with their cursor', async () => {
+  const p = await start({ '/status': [status()] })
+  const last = () => p.seen.here.at(-1)
+  assert.deepEqual([last().page, last().route], ['Dec 31st, 2026', 'home'])
+  p.seen.editing = 'block 7'
+  await p.seen.host.open('contents')
+  p.seen.editing = false
+  await p.seen.go({ name: 'contents', originalName: 'Contents' })
+  assert.equal(last().page, 'contents', 'the name the panel asked for')
+  const home = p.seen.here[0]
+  const back = p.seen.host.back(home)
+  await p.settle()
+  await p.later()
+  await back
+  assert.deepEqual([p.seen.opened, p.seen.edited], [['Contents', '/home'], ['block 7:4']])
+
+  await p.seen.go({ uuid: 'b', page: { id: 'Coffee' } }) // zoomed into a block
+  assert.equal(last().page, 'Coffee')
+  await p.seen.go(null, '/all-pages')
+  assert.deepEqual([last().page, last().route], ['All pages', 'all-pages'])
+  await p.seen.host.back({ page: 'Coffee' })
+  assert.deepEqual([p.seen.opened.at(-1), p.seen.edited.length], ['Coffee', 1])
+})
+
+test('it only polls while open, or until the running pages are ready', async () => {
+  const then = (change) => status((s) => { s.kb.job.state = 'done'; change?.(s) })
+  const p = await start({ '/status': [status(), status(), busy('Topic'), busy('Topic'), busy('Food'), busy('Tea'), then((s) => { s.kb.failed = { Tea: 'no notes' } })] })
   const asked = () => p.seen.calls.length
   await p.later()
   assert.equal(asked(), 1, 'closed: one look at the start')
@@ -181,36 +279,49 @@ test('it only polls while open, or until a running page is ready', async () => {
   assert.equal(p.seen.hidden, 1)
   await p.later()
   assert.deepEqual(p.seen.messages, [])
-  await p.later()
-  assert.deepEqual(p.seen.messages, ['fireSeqSearch: Topic is ready.'])
+  for (let i = 0; i < 3; i++) await p.later()
+  assert.deepEqual(p.seen.messages, [
+    'fireSeqSearch: Topic is ready.',
+    'fireSeqSearch: Food is ready.',
+    'fireSeqSearch: Tea was not written. No notes. Nothing was changed.',
+  ])
   const before = asked()
   await p.later()
   await p.later()
   assert.equal(asked(), before)
 })
 
-test('the cursor leaves Topic while it is regenerated, and only then', async () => {
-  const idle = { '/status': [status()] }
-  const busy = { '/status': [status((s) => { s.kb.job.state = 'running' })] }
-  const left = async (answers, editing) => (await start(answers, { editing })).seen.left > 0
-  assert.equal(await left(busy, 'fireSeqSearchKnowledgeBase/Topic'), true)
-  assert.equal(await left(busy, 'Coffee'), false)
-  assert.equal(await left(busy, null), false)
-  assert.equal(await left(idle, 'fireSeqSearchKnowledgeBase/Topic'), false)
+test('the cursor leaves a page that is being written, and no other', async () => {
+  const left = async (answers, editing) => (await start({ '/status': [answers] }, { editing })).seen.left > 0
+  assert.equal(await left(busy('Topic'), 'fireSeqSearchKnowledgeBase/Topic'), true)
+  assert.equal(await left(busy('Food'), 'fireSeqSearchKnowledgeBase/Food'), true)
+  assert.equal(await left(busy('Food'), 'fireSeqSearchKnowledgeBase/Topic'), false)
+  assert.equal(await left(busy('Topic'), 'Coffee'), false)
+  assert.equal(await left(busy('Topic'), null), false)
+  assert.equal(await left(status(), 'fireSeqSearchKnowledgeBase/Topic'), false)
+  // A short run can be over before the next look, so also before asking for one.
+  const p = await start({ '/status': [status()], '/kb/generate': [{}] }, { editing: 'fireSeqSearchKnowledgeBase/Food' })
+  await p.press('makePage', 'Food')
+  assert.equal(p.seen.left, 1)
 })
 
 test('the prompts are the server\'s own, and only read', async () => {
   const prompts = [{ step: 'Is it a subject?', when: 'Once for each label.', text: 'Answer <b>yes</b> or no.' }]
-  const p = await start({ '/status': [status()], '/kb/prompts': [[{ page: 'Topic', prompts }], new Error('404')] })
+  const p = await start({ '/status': [status()], '/kb/prompts': [[{ page: 'Topic', prompts }, { page: 'Page of a topic', prompts }], new Error('404')] })
   assert.ok(!p.seen.calls.some((c) => c.url.endsWith('/kb/prompts')))
-  assert.deepEqual(await p.seen.source.prompts(), prompts)
+  const shown = JSON.parse(JSON.stringify(await p.seen.source.prompts()))
+  assert.deepEqual(shown, [prompts[0], { ...prompts[0], step: 'Page of a topic: Is it a subject?' }])
   assert.equal(await p.seen.source.prompts(), null)
   assert.deepEqual(p.posts(), [])
 })
 
 test('an old server is told apart from none', async () => {
   const old = await start({ '/server_info': [{ version: '1.0.1' }] })
-  assert.deepEqual([old.seen.status, old.seen.view.headline[1]], ['old', 'Too old'])
+  assert.equal(old.seen.status, 'old')
+  assert.match(old.seen.view.problems[0].text, /too old/)
+  const early = await start({ '/status': [status((s) => { delete s.kb.queue })], '/server_info': [{}] })
+  assert.equal(early.seen.status, 'old')
   const none = await start()
-  assert.deepEqual([none.seen.status, none.seen.view.headline[1]], ['down', 'Not running'])
+  assert.equal(none.seen.status, 'down')
+  assert.match(none.seen.view.problems[0].text, /does not answer/)
 })

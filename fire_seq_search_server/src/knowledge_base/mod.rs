@@ -2,7 +2,8 @@
 //! the `fireSeqSearchKnowledgeBase/` namespace: `Topic`, the list of topics, and a
 //! page for each topic somebody asks for.
 //!
-//! `POST /kb/generate` starts one background job, `GET /kb/status` follows it.
+//! `POST /kb/generate` starts a background job, or queues it if one is running;
+//! `GET /kb/status` follows it. `GET /kb/topics` is what there is, see `view`.
 //! Generating always replaces the page, hand edits included — that is what the
 //! button is for — but the previous text is copied out of the graph first, and
 //! a job that fails leaves the page as it was.
@@ -10,7 +11,10 @@
 pub mod entries;
 pub mod memory;
 pub mod topics;
+pub mod view;
 
+use std::collections::{BTreeMap, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -19,8 +23,9 @@ use log::{error, info, warn};
 use regex::Regex;
 
 use self::memory::Memory;
+use self::view::{PageText, Snapshot, TopicRow, TopicView};
 use crate::app_state::AppState;
-use crate::indexer::pipeline::KB_NAMESPACE;
+use crate::indexer::pipeline::{walk_notebook_at, KB_NAMESPACE};
 use crate::llm_backend::{ChatOptions, LlmBackend, Message};
 use crate::note_intake::NotebookSoftware;
 
@@ -85,14 +90,51 @@ pub struct PageInfo {
     pub entries: Option<usize>,
     /// How many notes it leads to, like `1950 of 2159`.
     pub notes: Option<String>,
+    /// When the file was last changed, by the server or by hand.
+    pub changed_at: u64,
+}
+
+#[derive(Default)]
+struct Jobs {
+    status: KbStatus,
+    /// Waiting for their turn, each with its `start_over`.
+    queue: VecDeque<(KbPage, bool)>,
+    /// Why the last run for a page failed, until the next one.
+    failed: BTreeMap<String, String>,
+}
+
+impl Jobs {
+    fn run(&mut self, page: &KbPage) {
+        self.failed.remove(page.name());
+        self.status = KbStatus {
+            state: KbState::Running,
+            page: Some(page.clone()),
+            step: "Starting".to_string(),
+            started_at: Some(now()),
+            ..Default::default()
+        };
+    }
 }
 
 pub struct KbJob {
-    status: Mutex<KbStatus>,
+    jobs: Mutex<Jobs>,
     /// Replaced pages end up here. Outside the graph, so Logseq doesn't show them.
     backup_dir: PathBuf,
+    /// The pages as they were written, to tell what the user changed since.
+    written_dir: PathBuf,
     /// What the model answered before, see `Memory`.
     memory_file: PathBuf,
+    /// The latest `snapshot`, with the state of the files it was made from.
+    seen: Mutex<Option<(u64, Arc<Snapshot>)>>,
+}
+
+/// What a request to generate a page led to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Claim {
+    Started,
+    Queued,
+    /// The page is being written or waiting already.
+    Double,
 }
 
 struct Written {
@@ -105,12 +147,29 @@ fn now() -> u64 {
 }
 
 impl KbJob {
-    pub fn new(backup_dir: PathBuf, memory_file: PathBuf) -> Self {
-        Self { status: Mutex::new(KbStatus::default()), backup_dir, memory_file }
+    /// Keeps its files next to the database.
+    pub fn new(db: &Path) -> Self {
+        Self {
+            jobs: Mutex::default(),
+            backup_dir: db.with_extension("kb_backup"),
+            written_dir: db.with_extension("kb_written"),
+            memory_file: db.with_extension("kb_memory.json"),
+            seen: Mutex::default(),
+        }
     }
 
     pub fn status(&self) -> KbStatus {
-        self.status.lock().unwrap().clone()
+        self.jobs.lock().unwrap().status.clone()
+    }
+
+    /// The pages that wait, in order.
+    pub fn queue(&self) -> Vec<KbPage> {
+        self.jobs.lock().unwrap().queue.iter().map(|(page, _)| page.clone()).collect()
+    }
+
+    /// Page → why its last run failed.
+    pub fn failed(&self) -> BTreeMap<String, String> {
+        self.jobs.lock().unwrap().failed.clone()
     }
 
     /// The page a request asks for. `None` if it is neither `Topic` nor a topic that
@@ -122,24 +181,23 @@ impl KbJob {
         Memory::load(&self.memory_file, model).topic(name).map(|t| KbPage::Of(t.to_string()))
     }
 
-    /// Claims the only slot. `false` if a job is already running.
-    fn claim(&self, page: &KbPage) -> bool {
-        let mut s = self.status.lock().unwrap();
-        if s.state == KbState::Running {
-            return false;
+    /// Takes the only slot, or a place in the queue.
+    fn claim(&self, page: &KbPage, start_over: bool) -> Claim {
+        let mut jobs = self.jobs.lock().unwrap();
+        if jobs.status.state != KbState::Running {
+            jobs.run(page);
+            return Claim::Started;
         }
-        *s = KbStatus {
-            state: KbState::Running,
-            page: Some(page.clone()),
-            step: "Starting".to_string(),
-            started_at: Some(now()),
-            ..Default::default()
-        };
-        true
+        if jobs.status.page.as_ref() == Some(page) || jobs.queue.iter().any(|(p, _)| p == page) {
+            return Claim::Double;
+        }
+        jobs.failed.remove(page.name());
+        jobs.queue.push_back((page.clone(), start_over));
+        Claim::Queued
     }
 
     fn progress(&self, step: &str, done: usize, total: usize) {
-        let mut s = self.status.lock().unwrap();
+        let s = &mut self.jobs.lock().unwrap().status;
         if s.step != step {
             info!("knowledge base: {step}");
         }
@@ -148,8 +206,10 @@ impl KbJob {
         s.total = total;
     }
 
-    fn finish(&self, result: Result<Written, String>) {
-        let mut s = self.status.lock().unwrap();
+    /// Ends the running job, and hands the slot to the next one in the queue.
+    fn finish(&self, result: Result<Written, String>) -> Option<(KbPage, bool)> {
+        let jobs = &mut *self.jobs.lock().unwrap();
+        let s = &mut jobs.status;
         s.finished_at = Some(now());
         match result {
             Ok(w) => {
@@ -162,25 +222,94 @@ impl KbJob {
             Err(e) => {
                 error!("knowledge base: {e}");
                 s.state = KbState::Failed;
+                if let Some(page) = &s.page {
+                    jobs.failed.insert(page.name().to_string(), e.clone());
+                }
                 s.error = Some(e);
             }
         }
+        let next = jobs.queue.pop_front()?;
+        jobs.run(&next.0);
+        Some(next)
+    }
+
+    /// The topics with their notes and pages, as things are now. Blocks for as long as
+    /// it takes to read all notes, unless nothing has changed since the last time.
+    fn snapshot(&self, notebook: &Path, software: &NotebookSoftware, model: &str) -> Result<Arc<Snapshot>, String> {
+        let mut files = walk_notebook_at(notebook, software).map_err(|e| e.to_string())?;
+        files.sort();
+        let mut state = DefaultHasher::new();
+        (files, changed_at(&self.memory_file), model).hash(&mut state);
+        let state = state.finish();
+        let mut seen = self.seen.lock().unwrap();
+        if let Some((_, snapshot)) = seen.as_ref().filter(|(then, _)| *then == state) {
+            return Ok(snapshot.clone());
+        }
+        let corpus = topics::Corpus::read(notebook, software)?;
+        let snapshot = Arc::new(Snapshot::new(corpus, &Memory::load(&self.memory_file, model)));
+        *seen = Some((state, snapshot.clone()));
+        Ok(snapshot)
+    }
+
+    fn written_file(&self, name: &str) -> PathBuf {
+        self.written_dir.join(format!("{}.md", file_stem(name)))
     }
 }
 
-/// Starts generating `page` in the background. `false` if a job is running. With
-/// `start_over`, the model is asked everything again.
-pub fn start(app: Arc<AppState>, job: Arc<KbJob>, page: KbPage, start_over: bool) -> bool {
-    if !job.claim(&page) {
-        return false;
+/// When a file was changed, in nanoseconds: the panel asks for a page right after a run.
+fn changed_at(path: &Path) -> Option<u128> {
+    let time = std::fs::metadata(path).ok()?.modified().ok()?;
+    Some(time.duration_since(UNIX_EPOCH).ok()?.as_nanos())
+}
+
+/// The topic list for the panel (blocking). `None` if there is no `Topic` page yet.
+pub fn topics(app: &AppState, job: &KbJob) -> Result<Option<Vec<TopicRow>>, String> {
+    let notebook = Path::new(&app.server_info.notebook_path);
+    if !page_file(notebook, KbPage::Topic.name()).is_some_and(|p| p.exists()) {
+        return Ok(None);
     }
-    tokio::spawn(async move {
-        // A task of its own, so that a panic ends as `failed` and not as a job
-        // that looks busy until the server is restarted.
-        let work = tokio::spawn(generate(app, job.clone(), page, start_over));
-        job.finish(work.await.unwrap_or_else(|e| Err(format!("the job crashed: {e}"))));
+    let seen = job.snapshot(notebook, &app.server_info.software, app.backend.chat_model_label())?;
+    let list = seen.topics(&topic_pages(notebook));
+    Ok(list.iter().any(|t| t.notes.is_some()).then_some(list))
+}
+
+/// One topic with its notes and its page (blocking). `None` if there is neither.
+pub fn topic(app: &AppState, job: &KbJob, name: &str) -> Result<Option<TopicView>, String> {
+    let notebook = Path::new(&app.server_info.notebook_path);
+    let seen = job.snapshot(notebook, &app.server_info.software, app.backend.chat_model_label())?;
+    let page = page_file(notebook, name).filter(|_| name != KbPage::Topic.name()).and_then(|path| {
+        let text = std::fs::read_to_string(&path).ok()?;
+        let written = property(&text, "fsq-updated").and_then(|t| t.get(..10)).map(str::to_string);
+        let changed = || {
+            let time = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;
+            Some(jiff::Zoned::try_from(time).ok()?.strftime("%Y-%m-%d").to_string())
+        };
+        Some(PageText {
+            written: written.or_else(changed)?,
+            original: std::fs::read_to_string(job.written_file(name)).ok(),
+            ours: property(&text, ENTRIES).is_some(),
+            text,
+        })
     });
-    true
+    Ok(seen.topic(name, page))
+}
+
+/// Generates `page` in the background, after those that are running or waiting. With
+/// `start_over`, the model is asked everything again.
+pub fn start(app: Arc<AppState>, job: Arc<KbJob>, page: KbPage, start_over: bool) -> Claim {
+    let claim = job.claim(&page, start_over);
+    if claim == Claim::Started {
+        tokio::spawn(async move {
+            let mut next = Some((page, start_over));
+            while let Some((page, start_over)) = next {
+                // A task of its own, so that a panic ends as `failed` and not as a job
+                // that looks busy until the server is restarted.
+                let work = tokio::spawn(generate(app.clone(), job.clone(), page, start_over));
+                next = job.finish(work.await.unwrap_or_else(|e| Err(format!("the job crashed: {e}"))));
+            }
+        });
+    }
+    claim
 }
 
 struct ChatModel<'a>(&'a LlmBackend);
@@ -248,6 +377,11 @@ async fn generate(app: Arc<AppState>, job: Arc<KbJob>, page: KbPage, start_over:
     let now = timestamp(&jiff::Zoned::now());
     let text = format!("fsq-generated:: true\nfsq-model:: {model}\nfsq-updated:: {now}\n{properties}\n\n{body}");
     let written = replace_page(&notebook, &page, &text, &job.backup_dir).map_err(|e| format!("could not write the page: {e}"))?;
+    let copy = job.written_file(page.name());
+    if let Err(e) = std::fs::create_dir_all(&job.written_dir).and_then(|_| std::fs::write(&copy, &text)) {
+        warn!("knowledge base: later edits of {} can't be noticed, {} was not saved: {e}", page.name(), copy.display());
+        let _ = std::fs::remove_file(&copy); // an older copy would make the new text look like edits
+    }
     if let Err(e) = memory.save(&job.memory_file) {
         warn!("knowledge base: the next run has to start over, {} was not saved: {e}", job.memory_file.display());
     }
@@ -276,18 +410,37 @@ fn timestamp(t: &jiff::Zoned) -> String {
 }
 
 /// Where Logseq keeps the generated page `name`. `None` if the name can't be a
-/// plain file name. New graphs write the `/` of a namespace as `___`, older ones
-/// as `%2F`; the wrong one would show up as a second page.
+/// plain file name.
 fn page_file(notebook: &Path, name: &str) -> Option<PathBuf> {
-    lazy_static! {
-        static ref TRIPLE: Regex = Regex::new(r"(?m)^[^;\n]*:file/name-format\s+:triple-lowbar").unwrap();
-    }
     if name.contains(['/', '\\', '\0']) || name.is_empty() {
         return None;
     }
+    Some(notebook.join("pages").join(format!("{}{}.md", file_prefix(notebook), file_stem(name))))
+}
+
+/// New graphs write the `/` of a namespace as `___`, older ones as `%2F`; the wrong
+/// one would show up as a second page.
+fn file_prefix(notebook: &Path) -> String {
+    lazy_static! {
+        static ref TRIPLE: Regex = Regex::new(r"(?m)^[^;\n]*:file/name-format\s+:triple-lowbar").unwrap();
+    }
     let config = std::fs::read_to_string(notebook.join("logseq/config.edn")).unwrap_or_default();
-    let separator = if TRIPLE.is_match(&config) { "___" } else { "%2F" };
-    Some(notebook.join("pages").join(format!("{KB_NAMESPACE}{separator}{}.md", file_stem(name))))
+    format!("{KB_NAMESPACE}{}", if TRIPLE.is_match(&config) { "___" } else { "%2F" })
+}
+
+/// The topics that have a generated page, in order.
+fn topic_pages(notebook: &Path) -> Vec<String> {
+    let prefix = file_prefix(notebook);
+    let name = |file: std::fs::DirEntry| {
+        let file = file.file_name().into_string().ok()?;
+        let stem = file.strip_prefix(&prefix)?.strip_suffix(".md")?;
+        let name = urlencoding::decode(&stem.replace("___", "/")).ok()?.into_owned();
+        (!name.contains('/') && name != KbPage::Topic.name()).then_some(name)
+    };
+    let mut names: Vec<String> =
+        std::fs::read_dir(notebook.join("pages")).into_iter().flatten().flatten().filter_map(name).collect();
+    names.sort();
+    names
 }
 
 /// Logseq percent-encodes what some file systems don't allow in a name.
@@ -301,15 +454,23 @@ fn property<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     text.lines().take_while(|l| l.contains("::")).find_map(|l| l.strip_prefix(name)?.strip_prefix("::")).map(str::trim)
 }
 
+/// All generated pages that exist, `Topic` first.
+pub fn page_infos(notebook: &Path) -> Vec<PageInfo> {
+    let pages = [KbPage::Topic].into_iter().chain(topic_pages(notebook).into_iter().map(KbPage::Of));
+    pages.filter_map(|page| page_info(notebook, &page)).collect()
+}
+
 /// `None` if the page doesn't exist.
-pub fn page_info(notebook: &Path, page: &KbPage) -> Option<PageInfo> {
-    let text = std::fs::read_to_string(page_file(notebook, page.name())?).ok()?;
+fn page_info(notebook: &Path, page: &KbPage) -> Option<PageInfo> {
+    let path = page_file(notebook, page.name())?;
+    let text = std::fs::read_to_string(&path).ok()?;
     Some(PageInfo {
         page: page.clone(),
         updated: property(&text, "fsq-updated").map(str::to_string),
         topics: property(&text, "fsq-topics").and_then(|n| n.parse().ok()),
         entries: property(&text, ENTRIES).and_then(|n| n.parse().ok()),
         notes: property(&text, "fsq-notes").map(str::to_string),
+        changed_at: (changed_at(&path)? / 1_000_000) as u64,
     })
 }
 
@@ -385,16 +546,28 @@ mod tests {
     }
 
     #[test]
-    fn one_job_at_a_time_and_a_failure_frees_the_slot() {
-        let job = KbJob::new(PathBuf::new(), PathBuf::new());
-        assert!(job.claim(&KbPage::Topic));
-        assert!(!job.claim(&KbPage::Topic));
-        assert_eq!(job.status().state, KbState::Running);
-        job.finish(Err("model went away".to_string()));
+    fn one_job_at_a_time_and_the_others_wait() {
+        let job = KbJob::new(Path::new("notes.sqlite"));
+        let [tea, pets] = ["Tea", "Pets"].map(|t| KbPage::Of(t.to_string()));
+        let written = || Ok(Written { file: String::new(), previous: None });
+        assert_eq!(job.claim(&KbPage::Topic, false), Claim::Started);
+        assert_eq!(job.claim(&KbPage::Topic, true), Claim::Double);
+        assert_eq!((job.claim(&tea, true), job.claim(&pets, false), job.claim(&tea, false)), (Claim::Queued, Claim::Queued, Claim::Double));
+        assert_eq!(job.queue(), [tea.clone(), pets.clone()]);
+
+        // A failure doesn't hold up the others, and is remembered.
+        assert_eq!(job.finish(Err("model went away".to_string())), Some((tea.clone(), true)));
+        assert_eq!((job.status().state, job.status().page), (KbState::Running, Some(tea)));
+        assert_eq!(job.failed(), BTreeMap::from([("Topic".to_string(), "model went away".to_string())]));
+        assert_eq!(job.finish(written()), Some((pets, false)));
+        assert_eq!(job.finish(Err("again".to_string())), None);
         let s = job.status();
-        assert_eq!((s.state, s.error.as_deref()), (KbState::Failed, Some("model went away")));
-        assert!(job.claim(&KbPage::Topic));
-        assert!(job.status().error.is_none());
+        assert_eq!((s.state, s.error.as_deref()), (KbState::Failed, Some("again")));
+
+        assert_eq!(job.claim(&KbPage::Topic, false), Claim::Started);
+        assert!(job.status().error.is_none() && !job.failed().contains_key("Topic"));
+        assert_eq!(job.finish(written()), None);
+        assert_eq!(job.status().state, KbState::Done);
     }
 
     #[test]
@@ -416,13 +589,13 @@ mod tests {
     #[test]
     fn requests_can_only_name_topics_the_server_found() {
         let d = tempfile::tempdir().unwrap();
-        let file = d.path().join("memory.json");
+        let file = d.path().join("notes.kb_memory.json");
         std::fs::write(
             &file,
             r#"{"model":"m","topics":[{"name":"Games","about":"","kind":"Personal","labels":["Games"],"described_at":20}],"left":[],"lists":{},"texts":{}}"#,
         )
         .unwrap();
-        let job = KbJob::new(PathBuf::new(), file);
+        let job = KbJob::new(&d.path().join("notes.sqlite"));
         assert_eq!(job.find("Topic", "m"), Some(KbPage::Topic));
         assert_eq!(job.find("games", "m"), Some(KbPage::Of("Games".to_string())));
         for unknown in ["Tea", "../x", ""] {
@@ -443,6 +616,24 @@ mod tests {
         assert!(check_replaceable(g.path(), "Food").is_ok());
         assert_eq!(page_info(g.path(), &page).unwrap().entries, Some(5));
         assert!(check_replaceable(g.path(), "a/b").is_err());
+    }
+
+    #[test]
+    fn the_pages_of_topics_are_found_by_their_file_names() {
+        for config in ["{:file/name-format :triple-lowbar}", ""] {
+            let g = graph(config);
+            assert!(topic_pages(g.path()).is_empty());
+            for page in [KbPage::Topic, KbPage::Of("C#: why?".to_string()), KbPage::Of("信用卡".to_string())] {
+                replace_page(g.path(), &page, "fsq-updated:: 2026-01-02\n", &g.path().join("b")).unwrap();
+            }
+            for other in ["Food.md", "fireSeqSearchKnowledgeBase___Food___old.md", "fireSeqSearchKnowledgeBase.md"] {
+                std::fs::write(g.path().join("pages").join(other), "").unwrap();
+            }
+            assert_eq!(topic_pages(g.path()), ["C#: why?", "信用卡"]);
+            let infos = page_infos(g.path());
+            assert_eq!((infos.len(), &infos[0].page), (3, &KbPage::Topic));
+            assert!(infos.iter().all(|i| i.changed_at > 0));
+        }
     }
 
     #[test]

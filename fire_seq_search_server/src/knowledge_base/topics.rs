@@ -417,7 +417,7 @@ impl Corpus {
     }
 
     /// Big enough for a section of its own on the page.
-    fn is_listed(&self, t: &Topic) -> bool {
+    pub(super) fn is_listed(&self, t: &Topic) -> bool {
         self.all_notes(t).len() >= PAGE_MIN_NOTES
     }
 
@@ -426,6 +426,107 @@ impl Corpus {
         let (days, pages): (Vec<usize>, Vec<usize>) = notes.iter().partition(|&&n| self.notes[n].year.is_some());
         let link = |n: usize| format!("[[{}]]", self.notes[n].title);
         days.into_iter().rev().chain(pages).map(link).collect::<Vec<_>>().join(" ")
+    }
+
+    /// The topics in `memory` whose labels are still in use, without the notes that
+    /// are there by their text.
+    fn known_topics(&self, memory: &Memory) -> Vec<Topic> {
+        let at: HashMap<String, usize> =
+            self.labels.iter().enumerate().map(|(i, l)| (l.name.to_lowercase(), i)).collect();
+        let mut topics: Vec<Topic> = Vec::new();
+        for k in &memory.topics {
+            let labels: Vec<usize> = k
+                .labels
+                .iter()
+                .filter_map(|l| at.get(&l.to_lowercase()).copied())
+                .filter(|&l| !keeps_order(&self.labels[l].name))
+                .collect();
+            if !labels.is_empty() {
+                topics.push(Topic {
+                    name: k.name.clone(),
+                    about: k.about.clone(),
+                    kind: k.kind,
+                    labels,
+                    by_text: BTreeMap::new(),
+                    described_at: k.described_at,
+                });
+            }
+        }
+        topics
+    }
+
+    fn reached(&self, topics: &[Topic]) -> BTreeSet<usize> {
+        topics.iter().filter(|t| self.is_listed(t)).flat_map(|t| self.all_notes(t)).collect()
+    }
+
+    /// Which texts are sorted into which topics, see `Builder::sort_by_text`.
+    fn unsorted(&self, topics: &[Topic]) -> Unsorted {
+        let open = (0..topics.len()).filter(|&t| self.count(&topics[t].labels) >= OWN_TOPIC_MIN_NOTES).collect();
+        let enough = |parts: &[String]| parts.iter().map(|p| p.chars().count()).sum::<usize>() >= SORT_MIN_CHARS;
+        let by_label = self.reached(topics);
+        let listed_labels: HashSet<String> =
+            topics.iter().filter(|t| self.is_listed(t)).flat_map(|t| self.lowercase_labels(t)).collect();
+        let (mut loose, mut loose_texts, mut day_texts) = (BTreeSet::new(), Vec::new(), Vec::new());
+        for (n, note) in self.notes.iter().enumerate() {
+            if !by_label.contains(&n) {
+                if enough(&note.parts) {
+                    loose.insert(n);
+                    loose_texts.extend(note.parts.iter().map(|p| (n, p.clone())));
+                }
+            } else if note.year.is_some() {
+                let under_label = labelled(&note.lines, &listed_labels);
+                let rest = note.lines.iter().enumerate().filter(|(i, l)| !under_label.contains(i) && !l.words.is_empty());
+                let rest = text_parts(&rest.map(|(_, l)| l.words.clone()).collect::<Vec<_>>(), DAY_CHARS);
+                if enough(&rest) {
+                    day_texts.extend(rest.into_iter().map(|p| (n, p)));
+                }
+            }
+        }
+        Unsorted { open, loose, loose_texts, day_texts }
+    }
+
+    /// Adds the notes to those of the `open` topics that `memory` has their texts under.
+    fn place<'a>(
+        &self,
+        topics: &mut [Topic],
+        open: &[usize],
+        texts: impl Iterator<Item = &'a (usize, String)>,
+        memory: &Memory,
+    ) {
+        for (n, text) in texts {
+            let Some(sorted) = memory.texts.get(&text_key(&self.notes[*n].title, text)) else { continue };
+            for &t in open {
+                let topic = &mut topics[t];
+                if sorted.topics.contains(&topic.name) && !topic.labels.iter().any(|&l| self.labels[l].notes.contains(n)) {
+                    topic.by_text.entry(*n).or_default().push(text.clone());
+                }
+            }
+        }
+    }
+
+    /// The topics as they are remembered, with the notes they have now. Nothing is
+    /// asked: new labels and new texts without a label are missing until the next run.
+    pub(super) fn recall(&self, memory: &Memory) -> Vec<Topic> {
+        let mut topics = self.known_topics(memory);
+        let texts = self.unsorted(&topics);
+        self.place(&mut topics, &texts.open, texts.loose_texts.iter().chain(&texts.day_texts), memory);
+        topics
+    }
+
+    /// The day of a diary note as `2026-12-31`. `None` for a page.
+    pub(super) fn date(&self, n: usize) -> Option<String> {
+        let note = &self.notes[n];
+        note.year.as_ref()?;
+        Some(note.rel_path.strip_prefix("journals/")?.strip_suffix(".md")?.replace('_', "-"))
+    }
+
+    /// The user's words in a note, from the start.
+    pub(super) fn start_of(&self, n: usize) -> &str {
+        self.notes[n].parts.first().map_or("", String::as_str)
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.notes.len()
     }
 
     fn days(&self, notes: &BTreeSet<usize>) -> usize {
@@ -477,12 +578,23 @@ pub(super) enum Kind {
 pub(super) struct Topic {
     pub(super) name: String,
     pub(super) about: String,
-    kind: Kind,
+    pub(super) kind: Kind,
     labels: Vec<usize>,
     /// Notes without one of the labels, with the texts that put them here.
     by_text: BTreeMap<usize, Vec<String>>,
     /// How many labelled notes it had when it was described.
     described_at: usize,
+}
+
+/// What the chat model sorts by its text.
+struct Unsorted {
+    /// The topics it can choose from, by their position.
+    open: Vec<usize>,
+    /// The notes that no listed topic reaches through a label.
+    loose: BTreeSet<usize>,
+    /// `(note, text)`
+    loose_texts: Vec<(usize, String)>,
+    day_texts: Vec<(usize, String)>,
 }
 
 pub struct TopicList {
@@ -528,6 +640,10 @@ fn position(topics: &[Topic], name: &str) -> Option<usize> {
     topics.iter().position(|t| t.name.to_lowercase() == k)
 }
 
+fn keeps_order(label: &str) -> bool {
+    ALWAYS_BOOKKEEPING.contains(&label.to_lowercase().as_str())
+}
+
 struct Builder<'a, A: Ask> {
     c: &'a Corpus,
     llm: &'a A,
@@ -548,10 +664,6 @@ pub async fn build<A: Ask>(
 }
 
 impl<A: Ask> Builder<'_, A> {
-    fn keeps_order(&self, l: usize) -> bool {
-        ALWAYS_BOOKKEEPING.contains(&self.name(l).to_lowercase().as_str())
-    }
-
     fn name(&self, l: usize) -> &str {
         &self.c.labels[l].name
     }
@@ -615,27 +727,7 @@ impl<A: Ask> Builder<'_, A> {
 
     /// The remembered topics, with the labels that are new or have grown a lot.
     async fn update(&self, memory: &Memory) -> Result<(Vec<Topic>, Vec<usize>), String> {
-        let at: HashMap<String, usize> =
-            self.c.labels.iter().enumerate().map(|(i, l)| (l.name.to_lowercase(), i)).collect();
-        let mut topics: Vec<Topic> = Vec::new();
-        for k in &memory.topics {
-            let labels: Vec<usize> = k
-                .labels
-                .iter()
-                .filter_map(|l| at.get(&l.to_lowercase()).copied())
-                .filter(|&l| !self.keeps_order(l))
-                .collect();
-            if !labels.is_empty() {
-                topics.push(Topic {
-                    name: k.name.clone(),
-                    about: k.about.clone(),
-                    kind: k.kind,
-                    labels,
-                    by_text: BTreeMap::new(),
-                    described_at: k.described_at,
-                });
-            }
-        }
+        let mut topics = self.c.known_topics(memory);
         let left: HashMap<String, &LeftLabel> = memory.left.iter().map(|l| (l.name.to_lowercase(), l)).collect();
         let (mut bookkeeping, mut open) = (Vec::new(), Vec::new());
         for l in (0..self.c.labels.len()).filter(|l| !topics.iter().any(|t| t.labels.contains(l))) {
@@ -718,31 +810,7 @@ impl<A: Ask> Builder<'_, A> {
     ///
     /// Returns the notes that end up in no listed topic.
     async fn sort_by_text(&self, topics: &mut [Topic], memory: &mut Memory) -> Result<BTreeSet<usize>, String> {
-        let open: Vec<usize> =
-            (0..topics.len()).filter(|&t| self.c.count(&topics[t].labels) >= OWN_TOPIC_MIN_NOTES).collect();
-        let reached = |topics: &[Topic]| -> BTreeSet<usize> {
-            topics.iter().filter(|t| self.c.is_listed(t)).flat_map(|t| self.c.all_notes(t)).collect()
-        };
-        let enough = |parts: &[String]| parts.iter().map(|p| p.chars().count()).sum::<usize>() >= SORT_MIN_CHARS;
-        let by_label = reached(topics);
-        let listed_labels: HashSet<String> =
-            topics.iter().filter(|t| self.c.is_listed(t)).flat_map(|t| self.c.lowercase_labels(t)).collect();
-        let (mut loose, mut loose_texts, mut day_texts) = (BTreeSet::new(), Vec::new(), Vec::new());
-        for (n, note) in self.c.notes.iter().enumerate() {
-            if !by_label.contains(&n) {
-                if enough(&note.parts) {
-                    loose.insert(n);
-                    loose_texts.extend(note.parts.iter().map(|p| (n, p.clone())));
-                }
-            } else if note.year.is_some() {
-                let under_label = labelled(&note.lines, &listed_labels);
-                let rest = note.lines.iter().enumerate().filter(|(i, l)| !under_label.contains(i) && !l.words.is_empty());
-                let rest = text_parts(&rest.map(|(_, l)| l.words.clone()).collect::<Vec<_>>(), DAY_CHARS);
-                if enough(&rest) {
-                    day_texts.extend(rest.into_iter().map(|p| (n, p)));
-                }
-            }
-        }
+        let Unsorted { open, mut loose, loose_texts, day_texts } = self.c.unsorted(topics);
         if open.is_empty() {
             return Ok(loose);
         }
@@ -754,20 +822,12 @@ impl<A: Ask> Builder<'_, A> {
             self.sort_texts(step, &prompt.replace("{topics}", &list.join("\n")), texts, &names, memory).await?;
         }
 
-        let key = |n: usize, text: &str| text_key(&self.c.notes[n].title, text);
-        for (n, text) in loose_texts.into_iter().chain(day_texts.iter().cloned()) {
-            let Some(sorted) = memory.texts.get(&key(n, &text)) else { continue };
-            for &t in &open {
-                let topic = &mut topics[t];
-                if sorted.topics.contains(&topic.name) && !topic.labels.iter().any(|&l| self.c.labels[l].notes.contains(&n)) {
-                    topic.by_text.entry(n).or_default().push(text.clone());
-                }
-            }
-        }
+        self.c.place(topics, &open, loose_texts.iter().chain(&day_texts), memory);
+        let key = |n: usize, text: &str| text_key(self.c.title(n), text);
         // Also what is not asked about now: a label can come and go.
         let all = self.c.notes.iter().enumerate().flat_map(|(n, note)| note.parts.iter().map(move |p| (n, p)));
         memory.keep_only(&all.chain(day_texts.iter().map(|(n, p)| (*n, p))).map(|(n, p)| key(n, p)).collect());
-        let listed = reached(topics);
+        let listed = self.c.reached(topics);
         loose.retain(|n| !listed.contains(n));
         Ok(loose)
     }
@@ -848,7 +908,7 @@ impl<A: Ask> Builder<'_, A> {
         let mut subjects = Vec::new();
         for (i, &l) in big.iter().enumerate() {
             (self.progress)("Checking candidates", i, big.len());
-            let known = self.keeps_order(l);
+            let known = keeps_order(self.name(l));
             if !known && self.is_subject(l).await? {
                 subjects.push(l);
             } else if known || self.c.labels[l].notes.len() >= STANDS_ALONE_NOTES {
