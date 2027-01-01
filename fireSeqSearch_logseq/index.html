@@ -6,57 +6,10 @@
     <link rel="stylesheet" href="./panel.css" />
     <!-- @logseq/libs 0.0.17, unchanged -->
     <script src="./lib/lsplugin.user.js"></script>
+    <script src="./panel.js" defer></script>
     <script src="./index.js" defer></script>
   </head>
   <body>
-    <header>
-      <h1>fireSeqSearch</h1>
-      <p id="headline" class="dot" role="status"></p>
-      <button id="close" title="Close (Esc)" aria-label="Close">✕</button>
-    </header>
-
-    <div id="problems" role="alert"></div>
-
-    <main id="rows" hidden>
-      <section>
-        <h2>Server</h2>
-        <p id="server"></p>
-        <p id="notebook" class="minor"></p>
-      </section>
-      <section>
-        <h2>Models</h2>
-        <p id="chat" class="dot"></p>
-        <p id="embed" class="dot"></p>
-      </section>
-      <section>
-        <h2>Notes</h2>
-        <p id="notes"></p>
-        <progress id="notes-bar" hidden></progress>
-        <p id="notes-more" class="minor"></p>
-        <p id="notes-error" class="minor"></p>
-        <div class="actions"><button id="scan">Scan now</button></div>
-      </section>
-      <section id="topic-row">
-        <h2>Topic page</h2>
-        <p id="topic"></p>
-        <progress id="topic-bar" hidden></progress>
-        <p id="topic-more" class="minor"></p>
-        <p id="topic-error" class="minor"></p>
-        <div class="actions"><button id="regenerate">Regenerate</button><button id="open">Open page</button></div>
-        <p class="minor">Regenerating replaces the page, your edits included. The old text is saved outside the graph. Only new and changed notes are read.</p>
-        <details id="prompts">
-          <summary>Prompts</summary>
-          <p id="prompts-note" class="minor"></p>
-          <ol id="prompts-list"></ol>
-        </details>
-        <details>
-          <summary>Start over</summary>
-          <p class="minor">Forgets what the chat model answered before and asks everything again. That can take 15 minutes, and the topics may come out differently.</p>
-          <div class="actions"><button id="start-over">Start over</button></div>
-        </details>
-      </section>
-    </main>
-
-    <footer><button id="settings">Settings</button></footer>
+    <div id="panel"></div>
   </body>
 </html>

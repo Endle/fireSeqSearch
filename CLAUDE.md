@@ -214,8 +214,10 @@ as an entry point to them. Search itself needs no chat model.
 - Browser extension: `fireSeqSearch_addon/main.js`
 - Knowledge base: `fire_seq_search_server/src/knowledge_base/`
 - `/status`: `fire_seq_search_server/src/http_client/status.rs`
-- Logseq plugin (control panel): `fireSeqSearch_logseq/`. `describe()` in `index.js`
-  turns `/status` into words and is pure; plain JS, no build step. Test with
+- Logseq plugin (side panel): `fireSeqSearch_logseq/`. `panel.js` and `panel.css` draw
+  it and come from the author's design: don't redraw them. They know nothing of
+  Logseq or the server; `index.js` connects them (`source`, `host`), and its `describe()`
+  turns `/status` into words and is pure. Plain JS, no build step. Test with
   `node --test tests/logseq_plugin.test.js`
 
 ## Running

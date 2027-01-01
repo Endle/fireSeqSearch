@@ -1,7 +1,6 @@
-// A control panel for the fireSeqSearch server, docked to the right side of
-// Logseq. It shows what `GET /status` says and has a button for each thing the
-// server can be asked to do. The server does all of the work and is the only
-// one that writes.
+// Connects the panel (panel.js), docked to the right side of Logseq, to Logseq and
+// to the fireSeqSearch server. The server does all of the work and is the only one
+// that writes.
 
 const TOPIC = 'fireSeqSearchKnowledgeBase/Topic'
 const DEFAULT_SERVER = 'http://127.0.0.1:3030'
@@ -10,7 +9,6 @@ const ANSWER_MS = 6000 // the server itself waits up to 2 s for a model
 const HEADER = '48px' // Logseq's title bar
 const WIDTH = '370px'
 
-const $ = (id) => document.getElementById(id)
 const wait = (ms) => new Promise((done) => setTimeout(done, ms))
 const lastPart = (path) => (path || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop()
 const serverUrl = () => (logseq.settings?.serverUrl || DEFAULT_SERVER).trim().replace(/\/+$/, '')
@@ -66,7 +64,7 @@ function describe(status, { graph, server, serverCommand, modelCommand, now }) {
   if (chat.state === 'down') problems.push(modelProblem('chat', chat, modelCommand))
   if (embed.state === 'down') problems.push(modelProblem('embed', embed))
 
-  const view = { problems }
+  const view = { problems, wrongGraph }
   view.server = `Version ${status.version}, up ${duration(now - status.started_at)}`
   view.notebook = status.notebook_path
   const model = (what, m) => [{ up: 'ok', down: 'bad' }[m.state], `${what}: ${m.name}${m.state === 'unknown' ? ' (not used yet)' : ''}`]
@@ -109,78 +107,13 @@ function describe(status, { graph, server, serverCommand, modelCommand, now }) {
   return view
 }
 
-// ---- Drawing. The elements are never replaced, only filled: a click has to land
-// on the same button it started on, even if an update comes in between.
-
-function text(id, value) {
-  const [state, words] = Array.isArray(value) ? value : [undefined, value ?? '']
-  const el = $(id)
-  if (el.textContent !== words) el.textContent = words
-  if (state) el.dataset.state = state
-  else delete el.dataset.state
-}
-
-function bar(id, value) {
-  $(id).hidden = !value
-  if (value) [$(id).value, $(id).max] = value
-}
-
-// Rebuilds a list, but only if it changed.
-function list(id, items, build) {
-  const key = JSON.stringify(items)
-  if ($(id).dataset.key === key) return
-  $(id).dataset.key = key
-  $(id).replaceChildren(...items.map(build))
-}
-
-function element(tag, className, ...children) {
-  const el = document.createElement(tag)
-  el.className = className
-  el.append(...children)
-  return el
-}
-
-function problemBox({ text, command }) {
-  const box = element('div', 'problem', element('p', '', text))
-  if (command) {
-    const code = element('code', '', command)
-    const copy = element('button', '', 'Copy')
-    copy.addEventListener('click', async () => {
-      getSelection().selectAllChildren(code)
-      if (!document.execCommand('copy')) return void (copy.textContent = 'Press Ctrl+C')
-      getSelection().removeAllRanges()
-      copy.textContent = 'Copied'
-      await wait(2000)
-      copy.textContent = 'Copy'
-    })
-    box.append(element('div', 'command', code, copy))
-  }
-  return box
-}
-
-function draw(view) {
-  text('headline', view.headline)
-  list('problems', complaint ? [{ text: complaint }, ...view.problems] : view.problems, problemBox)
-  $('rows').hidden = !view.server
-  if (!view.server) return
-  for (const id of ['server', 'notebook', 'chat', 'embed', 'notes', 'topic']) text(id, view[id])
-  text('notes-more', view.notesMore)
-  text('notes-error', view.notesError)
-  bar('notes-bar', view.notesBar)
-  $('topic-row').hidden = !view.topic
-  text('topic-more', view.topicMore)
-  text('topic-error', view.topicError)
-  bar('topic-bar', view.topicBar)
-  $('regenerate').disabled = $('start-over').disabled = !view.canRegenerate
-  $('open').disabled = !view.canOpen
-}
-
 // ---- Talking to the server and to Logseq.
 
 let shown = false // the panel is open
 let running = false // a page was being generated when we last looked
 let watching = false
-let complaint = '' // why the last click did nothing
+let panel // what fsqPanel() gave us
+let refused = {} // why the last click did nothing, in the words and place of describe()
 
 // Logseq makes the request outside the page. `fetch` would be stopped by the
 // browser's cross-site rules, which the server relies on to keep websites out.
@@ -221,26 +154,14 @@ async function refresh() {
   }
   if (job) running = job.state === 'running' // without an answer, keep looking
   if (running) await leaveTopic().catch(() => {})
-  draw(describe(status, {
+  const view = describe(status, {
     graph,
     server: serverUrl(),
     serverCommand: logseq.settings?.serverCommand?.trim(),
     modelCommand: logseq.settings?.modelCommand?.trim(),
     now: Date.now() / 1000,
-  }))
-}
-
-// Read-only, and asked for each time the list is opened: a newer server may have
-// other prompts.
-async function showPrompts() {
-  if (!$('prompts').open) return
-  const pages = await call('/kb/prompts').catch(() => null)
-  const prompts = Array.isArray(pages) ? pages.find((p) => p.page === 'Topic')?.prompts : null
-  text('prompts-note', prompts
-    ? 'What the chat model is told, in the order it is used. Words in {braces} are filled in each time. They can only be read here.'
-    : 'The server did not send its prompts. It may be down, or too old for this.')
-  list('prompts-list', prompts || [], ({ step, when, text: words }) => element('li', '',
-    element('details', '', element('summary', '', step), element('p', 'minor', when), element('pre', '', words))))
+  })
+  panel.server(status, { ...view, ...refused })
 }
 
 // Looks only while somebody is watching or a page is being generated.
@@ -257,21 +178,41 @@ async function watch() {
   }
 }
 
-async function ask(what, path, body, returnType) {
-  complaint = ''
+// `place` is where the panel shows that it was refused: `topicError` or `notesError`.
+async function ask(place, what, path, body, returnType) {
+  refused = {}
   try {
     await call(path, body, returnType)
   } catch (e) {
-    complaint = `The server did not accept the request to ${what}.`
+    refused = { [place]: `The server did not accept the request to ${what}.` }
   }
   return watch()
 }
 
+// What the panel can ask the server for. The top of panel.js says what it expects.
+const source = {
+  topics: () => null, // the server doesn't send the list yet
+  makeTopics: () => ask('topicError', 'regenerate Topic', '/kb/generate', { page: 'Topic' }),
+  startOver: () => ask('topicError', 'start over', '/kb/generate', { page: 'Topic', start_over: true }),
+  openTopicPage: () => ({ title: TOPIC, links: [] }),
+  scan: () => ask('notesError', 'scan the notes', '/reindex', {}, 'text'),
+  prompts: () => call('/kb/prompts').then((pages) => pages.find((p) => p.page === 'Topic').prompts).catch(() => null),
+  retry: refresh,
+}
+
+// What the panel can ask Logseq for.
+const host = {
+  open: openPage,
+  close: hidePanel,
+  settings: () => logseq.showSettingsUI(),
+  remember: (folded) => logseq.updateSettings({ folded }),
+}
+
 // Logseq needs a moment to notice a page that wasn't there before; opening it
 // too early would create an empty one.
-async function openTopic() {
+async function openPage(title) {
   for (let i = 0; i < 15; i++) {
-    if (await logseq.Editor.getPage(TOPIC)) return logseq.App.pushState('page', { name: TOPIC })
+    if (await logseq.Editor.getPage(title)) return logseq.App.pushState('page', { name: title })
     await wait(1000)
   }
 }
@@ -306,7 +247,7 @@ function makeRoom(yes) {
 
 function showPanel() {
   shown = true
-  complaint = ''
+  refused = {}
   makeRoom(true)
   logseq.showMainUI({ autoFocus: false })
   useTheme()
@@ -352,14 +293,7 @@ async function main() {
   logseq.App.registerCommandPalette({ key: 'fireseqsearch-panel', label: 'fireSeqSearch: open or close the control panel' }, togglePanel)
   logseq.App.onThemeModeChanged(() => wait(300).then(useTheme)) // the new colours aren't in place yet
 
-  $('close').addEventListener('click', hidePanel)
-  document.addEventListener('keydown', (e) => e.key === 'Escape' && hidePanel())
-  $('settings').addEventListener('click', () => logseq.showSettingsUI())
-  $('scan').addEventListener('click', () => ask('scan the notes', '/reindex', {}, 'text'))
-  $('regenerate').addEventListener('click', () => ask('regenerate Topic', '/kb/generate', { page: 'Topic' }))
-  $('start-over').addEventListener('click', () => ask('start over', '/kb/generate', { page: 'Topic', start_over: true }))
-  $('open').addEventListener('click', openTopic)
-  $('prompts').addEventListener('toggle', showPrompts)
+  panel = fsqPanel(document.getElementById('panel'), { source, host: { ...host, folded: logseq.settings?.folded } })
 
   // Logseq was reloaded while a page was being generated: say when it is ready.
   await refresh()

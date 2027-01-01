@@ -83,19 +83,20 @@ programs, so when the server or the chat model is down, the panel shows a comman
 to copy. You can set your own in the plugin's settings.
 
 The server can write a page into your graph, `fireSeqSearchKnowledgeBase/Topic`:
-the subjects your notes are about, with counts and links to start from. "Loose notes",
-which talk about a subject without a link or tag for it, are listed under it as well.
+the subjects your notes are about, with counts and links to start from. Notes that talk
+about a subject without a link or tag for it are listed under it as well.
 It never changes your own pages, and generated pages are never searched or used as
 sources.
 
-**Regenerate** in the panel writes it. The first time can take 15 minutes, and you can
-close the panel meanwhile. Later runs only ask the model about new and changed notes.
-It **replaces the whole page, including your edits**. The previous text is saved next
-to the server's database, in `~/.cache/fire_seq_search/<notebook>.kb_backup/`.
+**Make topic list** in the panel writes it, and **Regenerate** writes it again. The
+first time can take 15 minutes, and you can close the panel meanwhile. Later runs only
+ask the model about new and changed notes. It **replaces the whole page, including your
+edits**. The previous text is saved next to the server's database, in
+`~/.cache/fire_seq_search/<notebook>.kb_backup/`.
 
-**Start over** forgets the model's earlier answers and asks everything again, for when
-the topics are not to your liking. **Prompts** shows what the model is told. Without
-the plugin:
+A click on the two lines about the models shows the rest. **Start over** forgets the
+model's earlier answers and asks everything again, for when the topics are not to your
+liking. **Prompts** shows what the model is told. Without the plugin:
 
 ```bash
 curl -X POST -H 'Content-Type: application/json' -d '{"page":"Topic"}' http://127.0.0.1:3030/kb/generate
