@@ -366,7 +366,7 @@ impl<A: Ask> Writer<'_, A> {
         // "规模比2小很多" says little by itself. The title of its note tells more, even if it
         // is only a date: the entries of one day often belong together.
         let from = |e: &str| {
-            let title: String = found[e].last().map_or("", |n| self.c.title(*n)).chars().take(MAX_TITLE_CHARS).collect();
+            let title: String = found[e].last().map_or("", |n| self.c.subject(*n)).chars().take(MAX_TITLE_CHARS).collect();
             format!("{e} (from \"{title}\")")
         };
         if !entries.is_empty() && (!usable(&s) || 2 * entries.len() >= 3 * s.named_at) {

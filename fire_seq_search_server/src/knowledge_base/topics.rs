@@ -413,6 +413,16 @@ impl Corpus {
         self.notes[n].year.is_some()
     }
 
+    /// The title without the website an article was clipped from: "Why … - 知乎" is not
+    /// about that website, but was filed with the notes about it.
+    pub(super) fn subject(&self, n: usize) -> &str {
+        let title = self.title(n);
+        match title.rsplit_once(" - ") {
+            Some((subject, site)) if self.is_clipped(n) && site.chars().count() <= 20 => subject,
+            _ => title,
+        }
+    }
+
     pub(super) fn title(&self, n: usize) -> &str {
         &self.notes[n].title
     }
@@ -1654,6 +1664,14 @@ mod tests {
         assert_eq!(run(23, &yes).await, (false, 0)); // still counted from the 12
         assert_eq!(run(24, &yes).await, (true, 3));
         assert_eq!(run(26, &no).await, (true, 0));
+    }
+
+    #[test]
+    fn the_subject_of_an_article_is_not_its_website() {
+        let clip = "---\nsource: https://example.org/a\n---\n- text\n";
+        let files = [("pages/Dogs at work - why not - 知乎.md", clip), ("pages/Dogs - Berlin.md", "- my own\n"), ("pages/Dogs.md", clip)];
+        let c = Corpus::from_notes(files.map(|(f, t)| (f.to_string(), t.to_string())));
+        assert_eq!([0, 1, 2].map(|n| c.subject(n)), ["Dogs at work - why not", "Dogs - Berlin", "Dogs"]);
     }
 
     #[test]

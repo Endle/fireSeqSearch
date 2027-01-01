@@ -155,6 +155,7 @@ as an entry point to them. Search itself needs no chat model.
   website, was taken for small talk and got films, news and an article about 996. Of 77
   wrong ones (the same question again), titles alone left 60, explanations alone 56, the
   stricter question alone 47, all three 21. Names the model explains itself left about 10.
+  The title of a clipped article goes without its website (`subject`).
 - **No long lists of bare links.** `Topic` used to link every note found by its text:
   2,253 links, so half of all diary days had it among their linked references, each time
   with the whole block of a hundred dates. Now `Topic` and the topic pages only give the
