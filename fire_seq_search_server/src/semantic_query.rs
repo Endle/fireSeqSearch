@@ -146,7 +146,7 @@ pub async fn semantic_query(
     // For each candidate chunk: RRF score = 1/(k + dense_rank) + 1/(k + lex_rank),
     // with absent ranks contributing 0. Then per note, take the chunk with
     // the highest RRF as the display anchor.
-    let candidate_chunks: std::collections::HashSet<i64> =
+    let candidate_chunks: std::collections::BTreeSet<i64> =
         dense_rank.keys().chain(lex_rank.keys()).copied().collect();
     let mut note_best_chunk: HashMap<i64, (f32, i64)> = HashMap::new();
     for cid in &candidate_chunks {
@@ -186,7 +186,11 @@ pub async fn semantic_query(
     if note_hits.is_empty() {
         return Ok(vec![]);
     }
-    note_hits.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    // Equal scores are common: the same rank, one in each list. The closer one goes first.
+    let closeness = |chunk_id: &i64| similarity.get(chunk_id).copied().unwrap_or(0.0);
+    note_hits.sort_by(|a, b| {
+        b.0.total_cmp(&a.0).then_with(|| closeness(&b.2).total_cmp(&closeness(&a.2))).then(a.1.cmp(&b.1))
+    });
     note_hits.truncate(10);
 
     let note_ids: Vec<i64> = note_hits.iter().map(|(_, note_id, _)| *note_id).collect();
