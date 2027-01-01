@@ -21,8 +21,11 @@ const MAX_ENTRIES_PER_PAGE: usize = 3;
 const MAX_ENTRIES_PER_DAY: usize = 6;
 const FILE_BATCH: usize = 25;
 const MAX_SECTIONS: usize = 8;
-const NAMING_TRIES: usize = 3;
+/// For an answer that can't be used.
+const TRIES: usize = 3;
 const MAX_NAME_CHARS: usize = 50;
+/// Twelve long words.
+const MAX_ENTRY_CHARS: usize = 110;
 /// A longer section is divided once more.
 const LONG_SECTION: usize = 30;
 /// Enough to name the sections; more entries than this are sampled.
@@ -95,7 +98,13 @@ fn plain(entry: &str, topic: &str) -> Option<String> {
     }
     s = trim(&TASK.replace(&s, ""));
     s = WS.replace_all(&s, " ").into_owned();
-    (!s.is_empty() && s.to_lowercase() != "none").then_some(s)
+    (!s.is_empty() && !says_none(&s)).then_some(s)
+}
+
+/// "None", also with the reason in front: "BookReview, not BlogDraft → None".
+fn says_none(entry: &str) -> bool {
+    let e = entry.to_lowercase();
+    e == "none" || ["→ none", "-> none", "=> none"].iter().any(|n| e.ends_with(n))
 }
 
 /// `3 => a; b` lines as `(2, "a; b")`. Models also write `**3.** a; b`, or repeat the
@@ -140,6 +149,12 @@ fn usable(names: &[String]) -> bool {
     names.len() > 1 && !names.iter().any(|n| n.contains("**") || n.ends_with([',', '，', '、']))
 }
 
+/// The same for the entries of one note: "The user wants me to condense these entries …".
+fn usable_entries(entries: &[String]) -> bool {
+    let is_entry = |e: &String| e.chars().count() <= MAX_ENTRY_CHARS && !e.ends_with([':', '：']);
+    !entries.is_empty() && entries.iter().all(is_entry)
+}
+
 /// Evenly spread, so that the names fit the end of a long list as well.
 fn sample(entries: &[&str]) -> String {
     let size: usize = entries.iter().map(|e| e.chars().count() + 1).sum();
@@ -171,7 +186,7 @@ impl<A: Ask> Writer<'_, A> {
         for p in &passages {
             for e in [&known.entries, &known.mentions].into_iter().filter_map(|m| m.get(&p.key)).flatten() {
                 let entries = said.entry(p.note).or_default();
-                if !entries.contains(&e.as_str()) {
+                if !entries.contains(&e.as_str()) && !says_none(e) {
                     entries.push(e);
                 }
             }
@@ -292,7 +307,7 @@ impl<A: Ask> Writer<'_, A> {
             .filter(|(n, entries)| entries.len() > limit(**n).0)
             .map(|(n, entries)| (*n, entries.as_slice(), key(*n, entries)))
             .collect();
-        known.retain(|k, _| many.iter().any(|m| m.2 == *k));
+        known.retain(|k, e| many.iter().any(|m| m.2 == *k && usable_entries(e)));
         let todo: Vec<_> = many.iter().filter(|m| !known.contains_key(&m.2)).collect();
         for (i, (n, entries, key)) in todo.iter().enumerate() {
             (self.progress)("Combining the entries of long notes", i, todo.len());
@@ -302,15 +317,23 @@ impl<A: Ask> Writer<'_, A> {
                 .replace("{max}", &max.to_string())
                 .replace("{topic}", &self.t.name)
                 .replace("{title}", self.c.title(*n));
-            let reply = self.llm.ask(&system, &sample(entries), 60 + 40 * max as u32).await?;
-            let mut fewer: Vec<String> = Vec::new();
-            for e in reply.lines().filter_map(|l| plain(&without_number(l), &self.t.name)) {
-                if !fewer.contains(&e) && fewer.len() < max {
-                    fewer.push(e);
+            // The same question gets the same answer, so it is asked in another order.
+            let mut order = entries.to_vec();
+            for _ in 0..TRIES {
+                let reply = self.llm.ask(&system, &sample(&order), 60 + 40 * max as u32).await?;
+                let mut fewer: Vec<String> = Vec::new();
+                for e in reply.lines().filter_map(|l| plain(&without_number(l), &self.t.name)) {
+                    if !fewer.contains(&e) {
+                        fewer.push(e);
+                    }
                 }
-            }
-            if !fewer.is_empty() {
-                known.insert(key.clone(), fewer);
+                if usable_entries(&fewer) {
+                    fewer.truncate(max);
+                    known.insert(key.clone(), fewer);
+                    break;
+                }
+                debug!("no usable entries for {}: {reply:?}", self.c.title(*n));
+                order.rotate_left(entries.len() / TRIES);
             }
         }
         Ok(many.iter().filter_map(|(n, _, key)| Some((*n, known.get(key)?.clone()))).collect())
@@ -332,8 +355,8 @@ impl<A: Ask> Writer<'_, A> {
             s = Sections { named_at: entries.len(), ..Default::default() };
             // The same question gets the same answer, so it is asked in another order.
             let mut order = entries.to_vec();
-            for i in 0..NAMING_TRIES {
-                (self.progress)("Naming the sections", i, NAMING_TRIES);
+            for i in 0..TRIES {
+                (self.progress)("Naming the sections", i, TRIES);
                 let reply = self.llm.ask(&SECTIONS.replace("{topic}", &title), &sample(&order), 150).await?;
                 let mut names = section_names(&reply);
                 names.retain(|n| *n != self.t.name && n != within);
@@ -342,7 +365,7 @@ impl<A: Ask> Writer<'_, A> {
                     break;
                 }
                 debug!("no usable sections for {title}: {reply:?}");
-                order.rotate_left(entries.len() / NAMING_TRIES);
+                order.rotate_left(entries.len() / TRIES);
             }
         }
         s.filed.retain(|e, _| entries.contains(&e.as_str()));
@@ -492,7 +515,12 @@ mod tests {
             } else if system.starts_with(&COMBINE[..40]) {
                 assert!(!system.contains('{'), "{system}");
                 let max: usize = system.split("at most ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
-                if self.garbled { "- \n".into() } else { (0..=max).map(|i| format!("{}. Pet: part {i} of {}\n", i + 1, user.lines().count())).collect() }
+                let first = self.asked(COMBINE).iter().filter(|u| u.lines().count() == user.lines().count()).count() == 1;
+                if self.garbled {
+                    "- \n".into()
+                } else if self.loud && first {
+                    format!("The user wants me to replace these {} entries. Let me think about what the note is about, and which of them belong together.\n\nThinking:", user.lines().count())
+                } else { (0..=max).map(|i| format!("{}. Pet: part {i} of {}\n", i + 1, user.lines().count())).collect() }
             } else if system.starts_with(&SECTIONS[..40]) {
                 if self.loud && self.asked(SECTIONS).len() == 1 {
                     return Ok("The entries cover these major themes:\n\n*   **Growing up/time** - adult, turning thirty,".to_string());
@@ -533,6 +561,7 @@ mod tests {
         assert_eq!(p("price:: 72.17"), "price: 72.17");
         assert_eq!(p("Petrol: 30L, C# book"), "Petrol: 30L, C# book");
         assert_eq!((p("\"down\" learned at last"), p("\"down\"")), ("\"down\" learned at last".into(), "down".into()));
+        assert_eq!((p("BookReview, not Pet → None"), p("None of them fits")), ("".into(), "None of them fits".into()));
         assert_eq!((p("None"), p(" - "), p("Pet:")), ("".into(), "".into(), "Pet:".into()));
     }
 
@@ -662,6 +691,16 @@ mod tests {
         let again = Script::default();
         assert_eq!(page(&files, &again, &mut memory).await.body, first.body);
         assert!(again.asked.lock().unwrap().is_empty());
+
+        // Thinking out loud is no entry, neither now nor from an earlier version.
+        let s = Script { loud: true, ..Default::default() };
+        let mut other = Memory::default();
+        assert_eq!(page(&files, &s, &mut other).await.entries, first.entries);
+        assert_eq!(s.asked(COMBINE).len(), 6);
+        let kept = other.pages.get_mut("Pet").unwrap().combined.values_mut().next().unwrap();
+        kept[0] = "Thinking:".into();
+        let s = Script::default();
+        assert!(!page(&files, &s, &mut other).await.body.contains("Thinking") && s.asked(COMBINE).len() == 1);
 
         // The same text turns out to be an article.
         for f in files.iter_mut().filter(|f| f.0.ends_with("___diary.md")) {
