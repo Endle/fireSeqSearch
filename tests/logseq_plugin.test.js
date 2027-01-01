@@ -30,7 +30,7 @@ const down = (model) => Object.assign(model, { state: 'down', error: 'nothing is
 
 // `answers` maps a path to a list of replies; the last one repeats, an Error is thrown.
 async function start(answers = {}, { graph = '/home/me/logseq', editing = null, settings = {} } = {}) {
-  const seen = { calls: [], messages: [], opened: [], left: 0, hidden: 0, saved: {}, here: [], refreshed: 0, side: [], edited: [], editing, page: null }
+  const seen = { calls: [], messages: [], opened: [], left: 0, hidden: 0, saved: {}, here: [], refreshed: 0, side: [], page: null }
   const next = (list) => (list.length > 1 ? list.shift() : list[0])
   const timers = []
   const nothing = () => {}
@@ -57,19 +57,17 @@ async function start(answers = {}, { graph = '/home/me/logseq', editing = null, 
       UI: { showMsg: (text) => seen.messages.push(text), resolveThemeCssPropsVals: async () => ({}) },
       Editor: {
         // The block being edited has its page's name as its id.
-        checkEditing: async () => seen.editing, getBlock: async (id) => ({ page: { id } }),
+        checkEditing: async () => editing, getBlock: async (id) => ({ page: { id } }),
         getPage: async (id) => (id === 'Gone' ? null : { name: id.toLowerCase(), originalName: id === 'contents' ? 'Contents' : id, uuid: `id of ${id}` }),
         getCurrentPage: async () => seen.page,
-        openInRightSidebar: (uuid) => seen.side.push(uuid), editBlock: (uuid, { pos }) => seen.edited.push(`${uuid}:${pos}`),
-        getEditingCursorPosition: async () => ({ pos: 4 }),
+        openInRightSidebar: (uuid) => seen.side.push(uuid),
         exitEditingMode: async () => { seen.left += 1 },
       },
       App: {
         getCurrentGraph: async () => ({ path: graph }), getUserConfigs: async () => ({}), onThemeModeChanged: nothing,
-        registerUIItem: nothing, registerCommandPalette: nothing, pushState: (route, p) => seen.opened.push(p ? p.name : `/${route}`),
-        onRouteChanged: (f) => { seen.go = async (page, template = '/page/:name') => { seen.page = page; await f({ template }) } },
+        registerUIItem: nothing, registerCommandPalette: nothing, pushState: (_, p) => seen.opened.push(p.name),
+        onRouteChanged: (f) => { seen.go = async (page) => { seen.page = page; await f({}) } },
       },
-      DB: { datascriptQuery: async () => [[{ 'original-name': 'Dec 31st, 2026' }]] },
       Request: {
         _request: async (r) => {
           seen.calls.push(r)
@@ -241,28 +239,17 @@ test('pages open in Logseq or its sidebar, and the folded sections are kept', as
   assert.deepEqual(p.seen.messages, [])
 })
 
-test('the panel knows where the user is, and brings them back with their cursor', async () => {
+test('the panel knows which page the user is on', async () => {
   const p = await start({ '/status': [status()] })
-  const last = () => p.seen.here.at(-1)
-  assert.deepEqual([last().page, last().route], ['Dec 31st, 2026', 'home'])
-  p.seen.editing = 'block 7'
+  const last = () => p.seen.here.at(-1).page
+  assert.equal(last(), '', 'the journals are no page')
   await p.seen.host.open('contents')
-  p.seen.editing = false
   await p.seen.go({ name: 'contents', originalName: 'Contents' })
-  assert.equal(last().page, 'contents', 'the name the panel asked for')
-  const home = p.seen.here[0]
-  const back = p.seen.host.back(home)
-  await p.settle()
-  await p.later()
-  await back
-  assert.deepEqual([p.seen.opened, p.seen.edited], [['Contents', '/home'], ['block 7:4']])
-
+  assert.equal(last(), 'contents', 'the name the panel asked for')
   await p.seen.go({ uuid: 'b', page: { id: 'Coffee' } }) // zoomed into a block
-  assert.equal(last().page, 'Coffee')
-  await p.seen.go(null, '/all-pages')
-  assert.deepEqual([last().page, last().route], ['All pages', 'all-pages'])
-  await p.seen.host.back({ page: 'Coffee' })
-  assert.deepEqual([p.seen.opened.at(-1), p.seen.edited.length], ['Coffee', 1])
+  assert.equal(last(), 'Coffee')
+  await p.seen.go(null)
+  assert.equal(last(), '')
 })
 
 test('it only polls while open, or until the running pages are ready', async () => {

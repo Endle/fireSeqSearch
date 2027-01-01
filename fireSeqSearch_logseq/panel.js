@@ -16,7 +16,7 @@
      makePage(name)    writes the page, or writes it again. Leave it out while the server can't do that: no "Make page" buttons then
      search(text)      -> [note]
      prompts()         -> [{step, when, text}]
-     openTopicPage()   -> {title, links:[title]} of the page with the topic list
+     openTopicPage()   -> {title} of the page with the topic list
      makeTopics()      makes the topic list, or makes it again
      startOver()       the same, but forgets the earlier answers. Leave it out if the server has no memory: no button then
      scan(), retry()
@@ -31,14 +31,13 @@
 
    host    talks to Logseq.
      open(title, {sidebar})   show a note
-     back(place)              show the page the user was on
      settings(), close()
      folded, remember(list)   the folded sections of the first screen, to keep them after a restart
      Before a page is written again, take the cursor out of it, as leaveTopic() does for Topic. The page is
      usually open now, and Logseq would save the block under the cursor over the new text.
 
    Tell the panel what happens in Logseq:
-     panel.follow({page})          on every page change
+     panel.follow({page})          on every page change, '' if it is not a page
      panel.refresh()               when a generated page was edited, or notes were added
      panel.server(status, view)    after every poll. status is the answer of GET /status, or 'down' or 'old';
                                    view is describe(status, …) from index.js.
@@ -58,7 +57,6 @@ const ICON = {
   up: svg('<path d="M10 3 5 8l5 5"/>'),
   more: svg('<path d="m6 3 5 5-5 5"/>', 14),
   fold: svg('<path d="m4 6 4 4 4-4"/>', 12),
-  ret: svg('<path d="M6 3 2.5 6.5 6 10"/><path d="M2.5 6.5H10a3.5 3.5 0 0 1 0 7H7"/>'),
   clear: svg('<path d="m4 4 8 8M12 4l-8 8"/>', 13),
   page: svg('<path d="M4 1.8h5.2L12.5 5v9.2H4Z"/><path d="M6.3 7.5h3.9M6.3 10.4h3.9"/>', 14),
 };
@@ -73,7 +71,7 @@ const byName = (a, b) => han(a.name) - han(b.name) || a.name.localeCompare(b.nam
 
 window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
   const S = {
-    view: 'home', trail: [], at: null, opened: null, seen: new Set(), met: new Set(),
+    view: 'home', trail: [], opened: null, seen: new Set(), met: new Set(),
     via: null, q: '', hits: null, hitsFor: '', finding: false,
     topics: undefined, topic: null, walking: false, groups: new Set(), folded: new Set(host.folded || []), sure: false, hot: null,
     server: null, sv: null, prompts: null, open: new Set(),
@@ -175,7 +173,7 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
           return t.length ? section(title, id, 'h' + i, S.folded.has(id) ? plural(t.length, 'topic') + (p ? `, ${plural(p, 'page')}` : '') : 'notes', () => t.map(topicRow).join('')) : '';
         }).join('') + reach();
       }
-      return `${stateLines()}${T ? listBar(T) : ''}<div class="fsq-scroll fsq-home">${list}</div>${foot()}`;
+      return `${stateLines()}${T ? listBar(T) : ''}<div class="fsq-scroll fsq-home">${list}</div>`;
     },
 
     find() {
@@ -190,15 +188,15 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
           : S.lost ? `<div class="fsq-say"><p><b>The search didn’t answer.</b></p><p class="soft">The server may be busy or still starting. Press Enter to try again.</p></div>`
           : `<div class="fsq-say"><p><b>No note found for “${esc(q)}”.</b></p><p class="soft">The search goes by meaning, in Chinese and English. A few plain words about what happened work best.</p></div>`;
       }
-      return `<div class="fsq-scroll">${tops.length ? count('Topics', 'notes') + tops.map(topicRow).join('') : ''}${notes}</div>${foot()}`;
+      return `<div class="fsq-scroll">${tops.length ? count('Topics', 'notes') + tops.map(topicRow).join('') : ''}${notes}</div>`;
     },
 
     topic() {
-      const T = S.topic; if (!T) return '<div class="fsq-scroll"><div class="fsq-say soft">Opening…</div></div>' + foot();
+      const T = S.topic; if (!T) return '<div class="fsq-scroll"><div class="fsq-say soft">Opening…</div></div>';
       const P = T.page, L = T.list;
       const head = `<div class="fsq-tt"><div class="hd"><h2>${P ? `<button class="nm${P.title === S.opened ? ' here' : ''}" data-act="openpage" data-k="name" title="Show the page in Logseq">${esc(T.name)}</button>` : esc(T.name)}</h2><span class="sub">${plural(T.notes, 'note')}</span></div>${pageBar(T)}</div>`;
       const list = !L.length ? `<div class="fsq-say soft">${esc(T.empty || 'No notes in this topic.')}</div>` : P ? index(T) : byDate(L);
-      return `${head}<div class="fsq-scroll">${list}</div>${foot()}`;
+      return `${head}<div class="fsq-scroll">${list}</div>`;
     },
 
     server() {
@@ -213,7 +211,7 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
           <div class="two">${listMade() ? `<button class="btn" data-act="make" data-k="make"${off}>Regenerate</button>${source.startOver ? `<button class="btn" data-act="over" data-k="over"${off}>Start over</button>` : ''}` : `<button class="btn" data-act="make" data-k="make"${off}>Make topic list</button>`}<button class="btn" data-act="openlist" data-k="openlist"${v.canOpen ? '' : ' disabled'}>Open page</button></div>
           <p class="soft">${listMade() && source.startOver ? `Regenerate asks only about what changed. Start over forgets the earlier answers and takes ${takes()}. Both replace` : `Takes ${takes()}. It replaces`} the Topic page, your edits included. The old text is saved outside the graph.</p></section>
         <section><details data-d="all"${S.open.has('all') ? ' open' : ''}><summary data-k="d-all">Prompts</summary>${!S.prompts ? p('Opening…') : `<p class="soft">What the chat model is told, in the order it is used. They can only be read here.</p>${S.prompts.map((q, i) => `<details data-d="${i}"${S.open.has('' + i) ? ' open' : ''}><summary data-k="d-${i}">${esc(q.step)}</summary><p class="soft">${esc(q.when)}</p><pre>${esc(q.text)}</pre></details>`).join('')}`}</details></section>` : ''}
-        <section><h3>Server</h3><p>${esc(v.server)}</p>${p(v.notebook)}<button class="link" data-act="settings">Settings</button></section></div></div>${foot()}`;
+        <section><h3>Server</h3><p>${esc(v.server)}</p>${p(v.notebook)}<button class="link" data-act="settings">Settings</button></section></div></div>`;
     },
   };
 
@@ -265,7 +263,6 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
     return L.map((n, i) => { const g = n.date ? n.date.slice(0, 4) : 'Pages', h = g === last ? '' : `<h3 class="fsq-yr">${g}</h3>`; last = g; return h + noteRow(n, 'n' + i); }).join('');
   }
 
-  const foot = () => S.opened && S.at ? `<button class="fsq-back" data-act="return" data-k="ret">${ICON.ret}<span>Back to <b>${esc(S.at.page)}</b></span></button>` : '';
   const problem = p => `<div class="fsq-say box"><p>${esc(p.text)}</p>${p.command ? command(p.command) : ''}</div>`;
   const command = c => `<pre>${esc(c)}</pre><button class="btn" style="margin-top:0" data-act="copy" data-text="${esc(c)}">Copy command</button>`;
 
@@ -273,7 +270,7 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
   const blocked = () => typeof S.server === 'string' ? S.server : S.sv && S.sv.wrongGraph ? 'graph' : null;
   function blockedScreen() {
     const title = { down: 'Server not connected', old: 'The server is too old', graph: 'The server reads another notebook' }[blocked()], p = S.sv.problems[0];
-    return `<div class="fsq-scroll"><div class="fsq-say"><h2 class="st">${SIGN.bad}${title}</h2><p>${esc(p.text)}</p>${p.command ? `<p>Paste this into a terminal:</p>${command(p.command)}` : ''}<p class="soft">The panel keeps looking and continues by itself.</p><p><button class="link" data-act="retry">Look now</button><button class="link" style="margin-left:16px" data-act="settings">Settings</button></p></div></div>${foot()}`;
+    return `<div class="fsq-scroll"><div class="fsq-say"><h2 class="st">${SIGN.bad}${title}</h2><p>${esc(p.text)}</p>${p.command ? `<p>Paste this into a terminal:</p>${command(p.command)}` : ''}<p class="soft">The panel keeps looking and continues by itself.</p><p><button class="link" data-act="retry">Look now</button><button class="link" style="margin-left:16px" data-act="settings">Settings</button></p></div></div>`;
   }
 
   function reach() {          // fsq-notes on the Topic page, like "1890 of 2060"
@@ -325,17 +322,14 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
   }
 
   /* ---------- moving about ---------- */
-  /* The panel keeps the page the user came from while they read what the panel opened. That includes links
-     they click there: from a generated page to its notes, or from one note of a topic to another. */
+  /* The entries of the page that Logseq shows are marked. */
   function follow(t) {
-    if (S.opened && t.page === S.opened) return;
-    if (S.at && t.page === S.at.page) { if (S.opened) { S.opened = null; render(); } return; }
-    if (S.opened && S.via && S.via.has(t.page)) { S.opened = t.page; S.spot = null; S.seen.add(t.page); return render(); }
-    S.opened = null; S.via = null; S.at = t; render();
+    if (t.page === S.opened) return;
+    S.opened = t.page; S.spot = null; S.seen.add(t.page); render();
   }
   function go(v) { if (S.view !== v) { S.trail.push(S.view); S.view = v; } S.sure = false; render({ top: v !== 'home' }); }
   function up() {
-    if (S.view === 'home') return S.opened ? act.return() : host.close ? host.close() : host.back && host.back(S.at);
+    if (S.view === 'home') return act.close();
     if (S.view === 'find') clearFind();
     S.view = S.trail.pop() || 'home'; S.sure = false; if (S.view === 'find' && !S.q.trim()) S.view = 'home';
     const name = S.view === 'home' && S.topic && S.topic.name; render();
@@ -350,8 +344,8 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
   function openNote(title, sidebar, k) {
     S.seen.add(title);
     if (!sidebar) {
-      S.opened = S.at && S.at.page === title ? null : title; S.spot = k;
-      if (S.view === 'topic') { S.walking = true; S.via = new Set([...S.topic.list.map(n => n.title), ...(S.topic.page ? [S.topic.page.title] : [])]); }
+      S.opened = title; S.spot = k;
+      if (S.view === 'topic') S.walking = true;
     }
     render();
     if (host.open) host.open(title, { sidebar: !!sidebar, from: S.view });
@@ -370,11 +364,11 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
   /* Logseq shows the page of the topic, and the panel stays beside it as the index. */
   function showPage(sidebar, o) {
     const T = S.topic, t = T && T.page && T.page.title; if (!t) return;
-    openPage({ title: t, links: T.list.map(n => n.title) }, sidebar, o);
+    openPage({ title: t }, sidebar, o);
   }
   function openPage(p, sidebar, o) {
     if (!p) return;
-    if (!sidebar) { S.via = new Set([p.title, ...(p.links || [])]); S.opened = S.at && S.at.page === p.title ? null : p.title; }
+    if (!sidebar) S.opened = p.title;
     render(o);
     if (host.open) host.open(p.title, { sidebar: !!sidebar, from: 'page' });
   }
@@ -392,7 +386,6 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
     openpage(b, e) { showPage(e.shiftKey); },
     rest() { S.folded.delete(S.topic.name + '|rest'); render(); const e = [...main.querySelectorAll('.fsq-sec button')].pop(), sc = scroller(); if (e) { focus(e); sc.scrollTop = e.closest('section').offsetTop; } },
     async openlist() { openPage(source.openTopicPage && await source.openTopicPage()); },
-    return() { const p = S.at; S.opened = null; render(); if (host.back) host.back(p); },
     scan() { source.scan && source.scan(); }, make() { source.makeTopics && source.makeTopics(); }, over() { source.startOver && source.startOver(); },
     retry() { source.retry && source.retry(); }, settings() { host.settings && host.settings(); },
     copy(b) {                 // execCommand first: the clipboard API is not always allowed in a plugin's frame

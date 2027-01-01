@@ -105,8 +105,7 @@ curl http://127.0.0.1:3030/kb/status
 ```
 
 Click a topic in the panel to see its notes and what each says about it. Click a note to
-open it, or Shift-click to open it in Logseq's sidebar. **Back to …** at the bottom returns
-to the page you came from, with the cursor where it was.
+open it, or Shift-click to open it in Logseq's sidebar.
 
 **Make page** writes a **page of its own** for a topic. You can ask for several, they are
 written one after the other. Once there is a page, Logseq shows it and the panel becomes its

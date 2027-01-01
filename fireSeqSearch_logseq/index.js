@@ -10,7 +10,6 @@ const ANSWER_MS = 6000 // the server itself waits up to 2 s for a model
 const SEARCH_MS = 20000 // a search can take 7 s while the computer is busy, and so can reading all notes
 const HEADER = '48px' // Logseq's title bar
 const WIDTH = '370px'
-const DRAWN_MS = 500 // until Logseq has drawn a page
 
 const wait = (ms) => new Promise((done) => setTimeout(done, ms))
 const lastPart = (path) => (path || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop()
@@ -173,7 +172,6 @@ async function refresh() {
     running = now
   }
   if (running) await leave(running).catch(() => {})
-  await rememberCursor().catch(() => {})
   const view = describe(status, {
     graph,
     server: serverUrl(),
@@ -242,10 +240,7 @@ const source = {
   makePage: (name) => generate(name),
   makeTopics: () => generate(TOPIC),
   startOver: () => generate(TOPIC, true),
-  async openTopicPage() {
-    const topics = (await source.topics().catch(() => null)) || []
-    return { title: GENERATED + TOPIC, links: topics.flatMap((t) => [t.name, GENERATED + t.name]) }
-  },
+  openTopicPage: async () => ({ title: GENERATED + TOPIC }),
   async search(text) {
     const hits = await call(`/query/${encodeURIComponent(text)}`, { limit: SEARCH_MS })
     // The server also sends an empty list if the search itself failed.
@@ -260,50 +255,22 @@ const source = {
   retry: refresh,
 }
 
-// ---- Where the user is in Logseq, and the way back.
+// ---- Where the user is in Logseq.
 
-let here = null // what the panel was last told
 let opening = 0
-const cursors = {} // page → {block, pos} of the cursor
 const knownAs = {} // the name Logseq has for a page → the title the panel asked for
 
-async function today() {
-  const d = new Date()
-  const day = d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate()
-  const found = await logseq.DB.datascriptQuery(`[:find (pull ?p [*]) :where [?p :block/journal-day ${day}]]`)
-  return found?.[0]?.[0]?.['original-name'] || 'Journals'
-}
-
-// `route` is there when it isn't a page: the journals, all pages, the graph.
-async function whereAmI(template) {
+async function follow() {
   const it = await logseq.Editor.getCurrentPage() // a block, if only that one is shown
   const page = it?.page ? await logseq.Editor.getPage(it.page.id) : it
-  const name = page?.originalName || page?.name
-  if (name) return { page: knownAs[name] || name }
-  const route = (template || '').replace(/^\//, '') || 'home'
-  if (['home', 'all-journals'].includes(route)) return { page: await today(), route }
-  return { page: sentence(route.replace(/-/g, ' ')).slice(0, -1), route }
-}
-
-async function follow(template) {
-  const now = await whereAmI(template)
-  if (now.page !== here?.page ) delete cursors[now.page] // a new visit
-  here = now
-  panel.follow(here)
-}
-
-// Logseq takes the cursor out of a block when the user clicks somewhere else.
-async function rememberCursor() {
-  const block = await logseq.Editor.checkEditing()
-  const at = block && (await logseq.Editor.getEditingCursorPosition())
-  if (block && here) cursors[here.page] = { block, pos: at?.pos }
+  const name = page?.originalName || page?.name || '' // no page: the journals, the graph, …
+  panel.follow({ page: knownAs[name] || name })
 }
 
 // What the panel can ask Logseq for.
 const host = {
   async open(title, { sidebar } = {}) {
     const turn = ++opening
-    await rememberCursor().catch(() => {})
     const page = await findPage(title)
     if (turn !== opening) return // something else was clicked meanwhile
     if (!page) return logseq.UI.showMsg(`fireSeqSearch: Logseq has no page “${title}” yet.`, 'warning')
@@ -311,15 +278,6 @@ const host = {
     const name = page.originalName || page.name
     knownAs[name] = title
     logseq.App.pushState('page', { name })
-  },
-  async back(place) {
-    opening++
-    const cursor = cursors[place.page]
-    if (place.route) logseq.App.pushState(place.route)
-    else logseq.App.pushState('page', { name: place.page })
-    if (!cursor) return
-    await wait(DRAWN_MS)
-    logseq.Editor.editBlock(cursor.block, { pos: cursor.pos })
   },
   close: hidePanel,
   settings: () => logseq.showSettingsUI(),
@@ -415,7 +373,7 @@ async function main() {
 
   panel = fsqPanel(document.getElementById('panel'), { source, host: { ...host, folded: logseq.settings?.folded } })
 
-  logseq.App.onRouteChanged(({ template }) => follow(template))
+  logseq.App.onRouteChanged(follow)
   await follow()
 
   // Logseq was reloaded while a page was being generated: say when it is ready.

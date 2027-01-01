@@ -164,13 +164,6 @@ html, body, #panel { height: 100%; margin: 0; }
 .fsq-look{animation:fsq-look 1.6s ease-in-out infinite}
 @keyframes fsq-look{50%{opacity:.45}}
 
-/* The way back to the page you were on */
-.fsq-back{display:flex;align-items:center;gap:10px;width:100%;height:42px;padding:0 14px;background:var(--on);border-top:1px solid var(--line);flex:none}
-.fsq-back svg{flex:none;color:var(--link)}
-.fsq-back span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.fsq-back b{font-weight:600;color:var(--strong)}
-.fsq-back:hover b{text-decoration:underline;text-underline-offset:3px}
-
 /* Messages and the full panel */
 .fsq-say{padding:12px 14px}
 .fsq-say p+p{margin-top:8px}
