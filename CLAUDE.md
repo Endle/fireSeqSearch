@@ -139,12 +139,14 @@ as an entry point to them. Search itself needs no chat model.
   old text is first copied next to the database (`<db>.kb_backup/`). A failed job
   leaves the page alone.
 - **Few entries for one note** (`combine`): at most 1 for an article or a paper by
-  someone else (`is_clipped`), 3 for other pages, 6 for a diary day. The model reads a
+  someone else (`is_clipped`), 3 for other pages, 6 for a diary day, 12 for a page that
+  lists things by date (`is_log`). The model reads a
   long note in parts and doesn't know that they belong together: a clipped article gave
   25 entries in 4 places, and 19 notes gave 225 of the 357 entries of a page. So the
   entries of such a note are shown to it together once more. Letting it choose the best
   ones instead kept details and lost the subject. Days got 6 because 3 lost whole
-  subjects.
+  subjects. Lists got 12 because 3 turned a page of trips into "北美各地行程记录". A higher
+  limit alone gives only categories there; the prompt has to ask for names.
 - **The model sometimes thinks out loud** even with thinking turned off ("The user wants
   me to …"), and its answers are remembered. So a reply that is taken over as free text
   needs a check like `usable` and `usable_entries`, for new and for remembered answers,

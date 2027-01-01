@@ -89,6 +89,8 @@ struct Note {
     title: String,
     /// Somebody else's text, see `is_clipped`.
     clipped: bool,
+    /// A page that is kept like a diary, see `is_log`.
+    log: bool,
     lines: Vec<Line>,
     /// Its text without what every day has, in parts of about `SORT_CHARS`.
     parts: Vec<String>,
@@ -251,6 +253,18 @@ fn is_clipped(title: &str, raw: &str) -> bool {
     title.starts_with('@') || (lines.next() == Some("---") && lines.take_while(|l| *l != "---").any(address))
 }
 
+/// Whether a page lists things by date, such as trips or applications: a quarter of its
+/// top bullets, and at least four, link to a day.
+fn is_log(raw: &str) -> bool {
+    lazy_static! {
+        static ref LINK: Regex = Regex::new(r"\[\[([^\[\]]+)\]\]").unwrap();
+    }
+    let dated = |l: &&str| LINK.captures_iter(l).any(|c| is_date(&c[1]));
+    let top: Vec<&str> = raw.lines().filter(|l| l.starts_with("- ") && l.chars().count() > 6).collect();
+    let days = top.iter().filter(|l| dated(l)).count();
+    days >= 4 && days * 4 >= top.len()
+}
+
 /// The same lines as text. A label that stands alone belongs to the line above it, or
 /// else heads the next few, so those come along.
 fn around_labels(lines: &[Line], names: &HashSet<String>) -> Vec<String> {
@@ -346,7 +360,8 @@ impl Corpus {
                 .map(|((depth, line), words)| Line { depth: *depth, words, labels: labels_in(line).iter().filter_map(root).collect() })
                 .collect();
             let clipped = is_page && is_clipped(&title, &raw);
-            notes.push(Note { rel_path, year, title, clipped, lines, parts });
+            let log = is_page && is_log(&raw);
+            notes.push(Note { rel_path, year, title, clipped, log, lines, parts });
         }
 
         let mut labels: Vec<Label> = found
@@ -407,6 +422,10 @@ impl Corpus {
 
     pub(super) fn is_clipped(&self, n: usize) -> bool {
         self.notes[n].clipped
+    }
+
+    pub(super) fn is_log(&self, n: usize) -> bool {
+        self.notes[n].log
     }
 
     pub(super) fn is_day(&self, n: usize) -> bool {
@@ -1664,6 +1683,14 @@ mod tests {
         assert_eq!(run(23, &yes).await, (false, 0)); // still counted from the 12
         assert_eq!(run(24, &yes).await, (true, 3));
         assert_eq!(run(26, &no).await, (true, 0));
+    }
+
+    #[test]
+    fn a_page_that_lists_things_by_date_is_a_log() {
+        let dated = |n: usize| (1..=n).map(|i| format!("- [[Jan {i}th, 2025]] applied for a card\n\t- [[Mar {i}th, 2025]] got it\n")).collect::<String>();
+        let other = |n: usize| "- something else\n\t- [[Mar 5th, 2025]]\n- \n".repeat(n);
+        assert!(is_log(&dated(4)) && is_log(&(dated(4) + &other(12))));
+        assert!(!is_log(&dated(3)) && !is_log(&(dated(4) + &other(13))) && !is_log(&other(20)));
     }
 
     #[test]

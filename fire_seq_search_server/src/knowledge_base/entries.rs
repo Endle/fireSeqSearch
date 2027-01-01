@@ -19,6 +19,8 @@ const MAX_ENTRIES_PER_PASSAGE: usize = 3;
 /// be about several things.
 const MAX_ENTRIES_PER_PAGE: usize = 3;
 const MAX_ENTRIES_PER_DAY: usize = 6;
+/// A list of trips or applications: each is looked for by its name.
+const MAX_ENTRIES_PER_LOG: usize = 12;
 const FILE_BATCH: usize = 25;
 const MAX_SECTIONS: usize = 8;
 /// For an answer that can't be used.
@@ -307,9 +309,10 @@ impl<A: Ask> Writer<'_, A> {
         said: &BTreeMap<usize, Vec<&str>>,
         known: &mut BTreeMap<String, Vec<String>>,
     ) -> Result<BTreeMap<usize, Vec<String>>, String> {
-        let limit = |n: usize| match (self.c.is_clipped(n), self.c.is_day(n)) {
-            (true, _) => (1, ARTICLE),
-            (_, true) => (MAX_ENTRIES_PER_DAY, DAY),
+        let limit = |n: usize| match n {
+            _ if self.c.is_clipped(n) => (1, ARTICLE),
+            _ if self.c.is_day(n) => (MAX_ENTRIES_PER_DAY, DAY),
+            _ if self.c.is_log(n) => (MAX_ENTRIES_PER_LOG, LOG),
             _ => (MAX_ENTRIES_PER_PAGE, PAGE),
         };
         let key = |n: usize, entries: &[&str]| text_key(self.c.title(n), &format!("{}\n{}", limit(n).0, entries.join("\n")));
@@ -459,6 +462,7 @@ Output one entry per line and nothing else."#;
 /// The `{kind}` of note.
 const ARTICLE: &str = "The note is an article or a paper by someone else, and its title is shown already: do not repeat the title, but name what it talks about, not what it claims.";
 const PAGE: &str = "If the note is about one thing, write one entry.";
+const LOG: &str = "The note is a list of several things, such as trips, orders or experiments. Its owner looks for one of them by its name. So each entry names one or two of them and says what about them. An entry that only names a kind of thing, like \"orders\" or \"prices of parts\", is useless. Take the most important ones, and leave out the rest.";
 const DAY: &str = "The note is a day in a diary, which can be about several unrelated things: each of them keeps an entry. Only join entries about the same thing.";
 
 const SECTIONS: &str = r#"Below are the entries of one person's page about "{topic}", each with the note it is from. Name the 3 to 8 sections that a reader would look under. A section should hold several entries, and together they should cover nearly all. Use short plain names, in the language of most entries. A name alone can be misread, so say for each section what kind of thing belongs in it, in 5 to 15 words. Describe the kind, do not list single entries. Do not make a section for mixed or leftover things: those go under "Other" by themselves.
@@ -472,7 +476,7 @@ A section holds only what its name says: file an entry there only if somebody wh
 pub const PROMPTS: [Prompt; 5] = [
     Prompt { step: "Write the entries", when: "For what the notes of the topic say, 8 passages of about 600 characters at a time.", text: ENTRIES },
     Prompt { step: "Look for short mentions", when: "For the notes that gave no entry, 8 passages at a time.", text: MENTIONS },
-    Prompt { step: "Combine the entries of long notes", when: "For each page with more than 3 entries, each article or paper with more than 1, and each diary day with more than 6.", text: COMBINE },
+    Prompt { step: "Combine the entries of long notes", when: "For each page with more than 3 entries, each article or paper with more than 1, each diary day with more than 6, and each page that lists things by date with more than 12.", text: COMBINE },
     Prompt { step: "Name the sections", when: "Once, with the entries, and once more for each section with more than 30 of them.", text: SECTIONS },
     Prompt { step: "File the entries", when: "For all entries, 25 at a time.", text: FILE_ENTRIES },
 ];
@@ -697,6 +701,7 @@ mod tests {
         let mut files = notes();
         files.push(("pages/Pet___diary.md".into(), long("page", 4)));
         files.push(("pages/Pet___toys.md".into(), long("toy", 3)));
+        files.push(("pages/Pet___trips.md".into(), long("trip on [[Jan 5th, 2025]]", 14)));
         files.push(("pages/Pet___@Barker.md".into(), long("not by Zotero", 1)));
         files.push(("pages/Pet___clip.md".into(), format!("---\nsource: https://example.org/a\n---\n{}", long("article", 2))));
         // The line of the label makes one more.
@@ -706,11 +711,13 @@ mod tests {
         let s = Script::default();
         let first = page(&files, &s, &mut memory).await;
         let of = |title: &str| first.body.lines().filter(|l| l.trim_start().starts_with("- ") && !l.contains("Your pages") && l.contains(&format!("[[{title}]]"))).count();
-        assert_eq!((of("Pet/diary"), of("Pet/toys"), of("Pet/clip")), (3, 3, 1));
+        assert_eq!((of("Pet/diary"), of("Pet/toys"), of("Pet/clip"), of("Pet/trips")), (3, 3, 1, 12));
+        let told = |of: &str| s.asked.lock().unwrap().iter().any(|(system, _)| system.contains(of) && system.contains(LOG));
+        assert!(told("\"Pet/trips\"") && !told("\"Pet/diary\""));
         assert_eq!((of("Feb 4th, 2025"), of("Feb 5th, 2025")), (6, 6));
         assert!(first.body.contains("- part 0 of 7 [[Feb 4th, 2025]]\n") && !first.body.contains(" of 6 "));
-        assert_eq!(s.asked(COMBINE).len(), 3);
-        assert_eq!((first.reached, first.notes), (26, 26));
+        assert_eq!(s.asked(COMBINE).len(), 4);
+        assert_eq!((first.reached, first.notes), (27, 27));
 
         let again = Script::default();
         assert_eq!(page(&files, &again, &mut memory).await.body, first.body);
@@ -720,7 +727,7 @@ mod tests {
         let s = Script { loud: true, ..Default::default() };
         let mut other = Memory::default();
         assert_eq!(page(&files, &s, &mut other).await.entries, first.entries);
-        assert_eq!(s.asked(COMBINE).len(), 6);
+        assert_eq!(s.asked(COMBINE).len(), 8);
         let kept = other.pages.get_mut("Pet").unwrap().combined.values_mut().next().unwrap();
         kept[0] = "Thinking:".into();
         let s = Script::default();
