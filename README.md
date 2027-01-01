@@ -107,6 +107,9 @@ curl http://127.0.0.1:3030/kb/status
 Click a topic in the panel to see its notes and what each says about it. Click a note to
 open it, or Shift-click to open it in Logseq's sidebar.
 
+What you filed below a topic, such as `[[Food/Restaurant]]`, is listed at the top of it if
+it has at least 5 notes. Click it to see only those. The search field finds it by name too.
+
 **Make page** writes a **page of its own** for a topic. You can ask for several, they are
 written one after the other. Once there is a page, Logseq shows it and the panel becomes its
 index. The panel says how many newer notes aren't on it yet, and **Regenerate** asks first if

@@ -10,7 +10,7 @@ use crate::semantic_query::{semantic_query, PageHit};
 use axum::http::StatusCode;
 use axum::Json;
 use axum::extract::State;
-use axum::extract::Path;
+use axum::extract::{Path, Query};
 
 #[derive(serde::Serialize)]
 pub struct IndexerStatusJson {
@@ -100,12 +100,19 @@ pub async fn kb_topics(State(app): State<Arc<AppState>>) -> Result<Json<Option<V
     look(app, |app, job| knowledge_base::topics(app, job)).await.map(Json)
 }
 
-/// The notes of a topic with what they say about it, and its page if it has one.
+#[derive(serde::Deserialize)]
+pub struct TopicQuery {
+    sub: Option<String>,
+}
+
+/// The notes of a topic with what they say about it, and its page if it has one. With
+/// `?sub=Cruise`, only the notes of that sub-topic.
 pub async fn kb_topic(
     Path(name): Path<String>,
+    Query(query): Query<TopicQuery>,
     State(app): State<Arc<AppState>>,
 ) -> Result<Json<TopicView>, StatusCode> {
-    let found = look(app, move |app, job| knowledge_base::topic(app, job, &name)).await?;
+    let found = look(app, move |app, job| knowledge_base::topic(app, job, &name, query.sub.as_deref())).await?;
     found.map(Json).ok_or(StatusCode::NOT_FOUND)
 }
 

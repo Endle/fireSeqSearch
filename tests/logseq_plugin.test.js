@@ -183,6 +183,7 @@ test('topics, their notes and hits are handed on in the form the panel wants', a
       { name: 'Nix', kind: 'Reference', notes: 2, page: false }, { name: 'Old', kind: null, notes: null, page: true },
     ], null],
     [`/kb/topics/${encodeURIComponent('信用卡')}`]: [{ name: '信用卡', notes: 1, list: [], page: null }, new Error('404')],
+    '/kb/topics/Travel?sub=Cruise%2FA%26B': [{ name: 'Travel', sub: 'Cruise/A&B', notes: 7, list: [], page: null }, new Error('404')],
     [`/query/${encodeURIComponent('a/b 茶?')}`]: [[
       { title: '2026_11_07', logseq_uri: 'logseq://graph/logseq?page=Nov%207th%2C%202026', top_snippet: 'tea', score: 0.1, near: true },
       { title: 'Home___T%26T', logseq_uri: 'logseq://graph/logseq?page=Home%2FT%26T+Supermarket', top_snippet: '- oolong\n\n\t- *very* good - 2 - 3\n\t  price:: 4', score: 0.1, near: false },
@@ -195,6 +196,10 @@ test('topics, their notes and hits are handed on in the form the panel wants', a
   assert.deepEqual([topic.notes, topic.failed], [1, 'The chat model did not answer.'])
   assert.equal((await p.seen.source.topic('信用卡')).notes, 1, 'no answer: what was there before')
   assert.match((await p.seen.source.topic('Tea')).empty, /did not send/)
+  const cruise = await p.seen.source.topic('Travel', 'Cruise/A&B')
+  assert.deepEqual([cruise.sub, cruise.notes], ['Cruise/A&B', 7])
+  assert.equal((await p.seen.source.topic('Travel', 'Cruise/A&B')).notes, 7, 'no answer: what was there before')
+  assert.match((await p.seen.source.topic('Travel')).empty, /did not send/, 'the topic is not its sub-topic')
   assert.deepEqual(plain(await p.seen.source.search('a/b 茶?')), [
     { title: 'Nov 7th, 2026', date: '2026-11-07', snippet: 'tea', near: true },
     { title: 'Home/T&T Supermarket', date: null, snippet: 'oolong / *very* good - 2 - 3 / price:: 4', near: false },

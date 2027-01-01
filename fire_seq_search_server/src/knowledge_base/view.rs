@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use regex::Regex;
 
 use super::memory::{text_key, Memory};
-use super::topics::{Corpus, Kind, Topic};
+use super::topics::{Corpus, Kind, SubTopic, Topic};
 use super::KB_NAMESPACE;
 
 const SNIPPET_CHARS: usize = 300;
@@ -23,12 +23,24 @@ pub struct TopicRow {
     pub(super) kind: Option<Kind>,
     pub notes: Option<usize>,
     pub page: bool,
+    pub subs: Vec<SubRow>,
+}
+
+/// A sub-topic, like `Cruise` in `Travel`. Biggest first.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SubRow {
+    pub name: String,
+    pub notes: usize,
 }
 
 #[derive(Debug, serde::Serialize)]
 pub struct TopicView {
     pub name: String,
+    /// Only the notes of this sub-topic are in the `list`, and `page` is left out.
+    pub sub: Option<String>,
     pub notes: usize,
+    /// Those at every level. Empty for a sub-topic.
+    pub subs: Vec<SubRow>,
     /// Pages first, the topic's own before others, then diary days, newest first.
     pub list: Vec<NoteRow>,
     pub page: Option<PageView>,
@@ -87,6 +99,8 @@ pub struct Snapshot {
     titles: HashMap<String, usize>,
     /// Topic → the texts its page was made from, by `text_key`.
     read: HashMap<String, HashSet<String>>,
+    /// By the name of their topic.
+    subs: HashMap<String, Vec<SubTopic>>,
 }
 
 impl Snapshot {
@@ -94,7 +108,8 @@ impl Snapshot {
         let topics = corpus.recall(memory);
         let titles = (0..corpus.len()).map(|n| (corpus.title(n).to_lowercase(), n)).collect();
         let read = memory.pages.iter().map(|(name, p)| (name.clone(), p.entries.keys().cloned().collect())).collect();
-        Snapshot { corpus, topics, titles, read }
+        let subs = topics.iter().map(|t| (t.name.clone(), corpus.sub_topics(t))).collect();
+        Snapshot { corpus, topics, titles, read, subs }
     }
 
     /// The topics on the `Topic` page, and the `pages` of topics that are no longer on it.
@@ -106,12 +121,14 @@ impl Snapshot {
             kind: None,
             notes: self.topics.iter().find(|t| t.name == *p).map(count),
             page: true,
+            subs: self.sub_rows(p),
         });
         let row = |t: &&Topic| TopicRow {
             name: t.name.clone(),
             kind: Some(t.kind),
             notes: Some(count(t)),
             page: pages.contains(&t.name),
+            subs: self.sub_rows(&t.name),
         };
         listed.iter().map(row).chain(gone).collect()
     }
@@ -122,18 +139,11 @@ impl Snapshot {
         if topic.is_none() && page.is_none() {
             return None;
         }
-        let mut said: BTreeMap<usize, String> = BTreeMap::new();
-        let mut unread: BTreeSet<usize> = BTreeSet::new();
-        for (n, text) in topic.map(|t| self.corpus.passages(t)).unwrap_or_default() {
-            if !self.read.get(name).is_some_and(|r| r.contains(&text_key(self.corpus.title(n), &text))) {
-                unread.insert(n);
-            }
-            let s = said.entry(n).or_default();
-            if s.chars().count() < SNIPPET_CHARS {
-                *s += if s.is_empty() { "" } else { " / " };
-                *s += &text;
-            }
-        }
+        let passages = topic.map(|t| self.corpus.passages(t)).unwrap_or_default();
+        let read = |n: usize, text: &str| {
+            self.read.get(name).is_some_and(|r| r.contains(&text_key(self.corpus.title(n), text)))
+        };
+        let unread: BTreeSet<usize> = passages.iter().filter(|(n, text)| !read(*n, text)).map(|p| p.0).collect();
         let own = topic.map(|t| self.corpus.own_pages(t)).unwrap_or_default();
         let notes = topic.map(|t| self.corpus.all_notes(t)).unwrap_or_default();
         let page = page.map(|p| self.page(name, p, topic.is_some(), &notes, &unread));
@@ -141,20 +151,43 @@ impl Snapshot {
         // A page can lead to notes that are not, or no longer, in the topic.
         let on_page = page.iter().flat_map(|p| &p.sections).flat_map(|s| &s.entries).flat_map(|e| &e.notes);
         let all: BTreeSet<usize> = on_page.filter_map(|t| self.find(t)).chain(notes.iter().copied()).collect();
-        let (mut pages, mut days): (Vec<usize>, Vec<usize>) = all.into_iter().partition(|&n| self.corpus.date(n).is_none());
-        pages.sort_by_key(|n| !own.contains(n));
-        days.reverse();
-        let list: Vec<NoteRow> = pages
-            .into_iter()
-            .chain(days)
-            .map(|n| NoteRow {
-                title: self.corpus.title(n).to_string(),
-                date: self.corpus.date(n),
-                snippet: said.get(&n).map_or(self.corpus.start_of(n), String::as_str).chars().take(SNIPPET_CHARS).collect(),
-            })
-            .collect();
+        let list = self.rows(all, |n| own.contains(&n), passages);
         let notes = if topic.is_some() { notes.len() } else { list.len() };
-        Some(TopicView { name: name.to_string(), notes, list, page })
+        Some(TopicView { name: name.to_string(), sub: None, notes, subs: self.sub_rows(name), list, page })
+    }
+
+    /// The notes of a sub-topic, with what they say about that.
+    pub fn sub_topic(&self, name: &str, sub: &str) -> Option<TopicView> {
+        let s = self.subs.get(name)?.iter().find(|s| s.name == sub)?;
+        let list = self.rows(s.notes.clone(), |n| self.corpus.is_under(n, s), self.corpus.sub_passages(s));
+        let (name, sub) = (name.to_string(), Some(sub.to_string()));
+        Some(TopicView { name, sub, notes: list.len(), subs: Vec::new(), list, page: None })
+    }
+
+    fn sub_rows(&self, topic: &str) -> Vec<SubRow> {
+        let row = |s: &SubTopic| SubRow { name: s.name.clone(), notes: s.notes.len() };
+        self.subs.get(topic).into_iter().flatten().map(row).collect()
+    }
+
+    /// Pages first, those that are `own` before the others, then diary days, newest first.
+    fn rows(&self, notes: BTreeSet<usize>, own: impl Fn(usize) -> bool, passages: Vec<(usize, String)>) -> Vec<NoteRow> {
+        let mut said: BTreeMap<usize, String> = BTreeMap::new();
+        for (n, text) in passages {
+            let s = said.entry(n).or_default();
+            if s.chars().count() < SNIPPET_CHARS {
+                *s += if s.is_empty() { "" } else { " / " };
+                *s += &text;
+            }
+        }
+        let (mut pages, mut days): (Vec<usize>, Vec<usize>) = notes.into_iter().partition(|&n| self.corpus.date(n).is_none());
+        pages.sort_by_key(|&n| !own(n));
+        days.reverse();
+        let row = |n: usize| NoteRow {
+            title: self.corpus.title(n).to_string(),
+            date: self.corpus.date(n),
+            snippet: said.get(&n).map_or(self.corpus.start_of(n), String::as_str).chars().take(SNIPPET_CHARS).collect(),
+        };
+        pages.into_iter().chain(days).map(row).collect()
     }
 
     fn find(&self, title: &str) -> Option<usize> {
@@ -338,7 +371,7 @@ mod tests {
 
     #[test]
     fn the_list_has_all_notes_of_a_topic_and_keeps_pages_without_one() {
-        let row = |name: &str, kind, notes, page| TopicRow { name: name.into(), kind, notes, page };
+        let row = |name: &str, kind, notes, page| TopicRow { name: name.into(), kind, notes, page, subs: vec![] };
         let s = snapshot();
         assert_eq!(s.topics(&[]), [row("Pet", Some(Kind::Record), Some(18), false)]);
         let pages = ["Pet".to_string(), "Old".to_string()];
@@ -356,6 +389,25 @@ mod tests {
         assert_eq!((newest.title.as_str(), newest.date.as_deref()), ("Jan 16th, 2026", Some("2026-01-16")));
         assert!(newest.snippet.contains("walk number 16") && !newest.snippet.contains("rent"), "{}", newest.snippet);
         assert!(snapshot().topic("Nope", None).is_none());
+    }
+
+    #[test]
+    fn a_sub_topic_has_its_own_list() {
+        let (_, memory) = notes();
+        let mut files: Vec<(String, String)> = (1..=16)
+            .map(|d| (format!("journals/2026_01_{d:02}.md"), format!("- [[Pet]] walk\n- {} number {d}", if d < 6 { "[[Pet/Food]] bag" } else { "tea" })))
+            .collect();
+        files.push(("pages/Pet___food.md".into(), "- the blue bag".into()));
+        let s = Snapshot::new(Corpus::from_notes(files), &memory);
+        let food = SubRow { name: "Food".into(), notes: 6 };
+        assert_eq!(s.topics(&[])[0].subs, [food.clone()]);
+        let all = s.topic("Pet", None).unwrap();
+        assert_eq!((all.sub, all.subs, all.notes), (None, vec![food.clone()], 17));
+        let t = s.sub_topic("Pet", "Food").unwrap();
+        assert_eq!((t.name.as_str(), t.sub.as_deref(), t.notes, t.subs), ("Pet", Some("Food"), 6, vec![]));
+        assert_eq!((t.list[0].title.as_str(), t.list[0].snippet.as_str()), ("Pet/food", "the blue bag"));
+        assert_eq!((t.list[1].title.as_str(), t.list[1].snippet.as_str()), ("Jan 5th, 2026", "[[Pet/Food]] bag number 5"));
+        assert!(s.sub_topic("Pet", "Toys").is_none() && s.sub_topic("Nope", "Food").is_none());
     }
 
     #[test]

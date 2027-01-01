@@ -31,6 +31,8 @@ const STANDS_ALONE_NOTES: usize = 20;
 /// Smaller topics are only named at the bottom of the page. Counted with the loose
 /// notes that were sorted into them.
 const PAGE_MIN_NOTES: usize = 15;
+/// Of what the user filed below a topic, the panel shows what has this many notes.
+const SUB_TOPIC_MIN_NOTES: usize = 5;
 /// Keeps the longest prompt inside the 16K context of the default chat backend.
 const MAX_LABELS: usize = 250;
 const MAX_EXCERPT_CHARS: usize = 6000;
@@ -77,7 +79,7 @@ pub type Progress<'a> = &'a (dyn Fn(&str, usize, usize) + Send + Sync);
 struct Line {
     depth: usize,
     words: String,
-    /// The labels on it, lowercase and without their sub-pages.
+    /// The labels on it in lowercase, each as `travel`, `travel/cruise` and so on down.
     labels: Vec<String>,
 }
 
@@ -94,6 +96,16 @@ struct Note {
     lines: Vec<Line>,
     /// Its text without what every day has, in parts of about `SORT_CHARS`.
     parts: Vec<String>,
+}
+
+/// What the user filed below a topic, such as `Travel/Cruise`.
+pub(super) struct SubTopic {
+    /// Without the name of the topic: `Cruise`.
+    pub name: String,
+    /// In lowercase, as in `Line`.
+    path: String,
+    /// `Travel/Cruise/HAL` counts here too.
+    pub notes: BTreeSet<usize>,
 }
 
 struct Label {
@@ -147,6 +159,16 @@ fn split_label(label: &str) -> Option<(&str, Option<&str>)> {
         return None;
     }
     Some((root, sub))
+}
+
+/// `Travel/Cruise/HAL` → `travel`, `travel/cruise`, `travel/cruise/hal`.
+fn paths(label: &str) -> Vec<String> {
+    let Some((root, sub)) = split_label(label) else { return Vec::new() };
+    let mut all = vec![root.to_lowercase()];
+    for part in sub.into_iter().flat_map(|s| s.split('/')).map(str::trim).filter(|p| !p.is_empty()) {
+        all.push(format!("{}/{}", all[all.len() - 1], part.to_lowercase()));
+    }
+    all
 }
 
 /// What is left of a line without its links and tags.
@@ -353,11 +375,10 @@ impl Corpus {
                 }
             }
             let parts = text_parts(&words, SORT_CHARS);
-            let root = |l: &String| split_label(l).map(|(root, _)| root.to_lowercase());
             let lines = lines
                 .iter()
                 .zip(words)
-                .map(|((depth, line), words)| Line { depth: *depth, words, labels: labels_in(line).iter().filter_map(root).collect() })
+                .map(|((depth, line), words)| Line { depth: *depth, words, labels: labels_in(line).iter().flat_map(|l| paths(l)).collect() })
                 .collect();
             let clipped = is_page && is_clipped(&title, &raw);
             let log = is_page && is_log(&raw);
@@ -414,6 +435,58 @@ impl Corpus {
             found.extend(texts.into_iter().map(|text| (n, text)));
         }
         found
+    }
+
+    /// The sub-topics with at least `SUB_TOPIC_MIN_NOTES` notes, biggest first.
+    pub(super) fn sub_topics(&self, t: &Topic) -> Vec<SubTopic> {
+        let roots = self.lowercase_labels(t);
+        let mut found: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+        for n in self.notes_of(&t.labels) {
+            let note = &self.notes[n];
+            let title = if note.year.is_none() { paths(&note.title) } else { Vec::new() };
+            for path in note.lines.iter().flat_map(|l| &l.labels).chain(&title) {
+                if path.split_once('/').is_some_and(|(root, _)| roots.contains(root)) {
+                    found.entry(path.clone()).or_default().insert(n);
+                }
+            }
+        }
+        let mut subs: Vec<SubTopic> = found
+            .into_iter()
+            .filter(|(_, notes)| notes.len() >= SUB_TOPIC_MIN_NOTES)
+            .map(|(path, notes)| SubTopic { name: self.sub_name(t, &path), path, notes })
+            .collect();
+        subs.sort_by(|a, b| b.notes.len().cmp(&a.notes.len()).then_with(|| a.name.cmp(&b.name)));
+        subs
+    }
+
+    /// The path as the user writes it, without the name of the topic.
+    fn sub_name(&self, t: &Topic, path: &str) -> String {
+        let (root, sub) = path.split_once('/').unwrap_or((path, ""));
+        let depth = sub.split('/').count();
+        let start = |s: &String| s.split('/').map(str::trim).filter(|p| !p.is_empty()).take(depth).collect::<Vec<_>>().join("/");
+        let label = t.labels.iter().map(|&l| &self.labels[l]).find(|l| l.name.to_lowercase() == root);
+        let spelled = label.and_then(|l| l.subs.iter().map(start).find(|s| s.to_lowercase() == sub));
+        let spelled = spelled.unwrap_or_else(|| sub.to_string());
+        match label {
+            Some(l) if root != t.name.to_lowercase() => format!("{}/{spelled}", l.name),
+            _ => spelled,
+        }
+    }
+
+    /// Like `passages`, for a sub-topic.
+    pub(super) fn sub_passages(&self, s: &SubTopic) -> Vec<(usize, String)> {
+        let names = HashSet::from([s.path.clone()]);
+        let texts = |&n: &usize| {
+            let lines = &self.notes[n].lines;
+            let texts = if self.is_under(n, s) { self.notes[n].parts.clone() } else { text_parts(&around_labels(lines, &names), SORT_CHARS) };
+            texts.into_iter().map(move |text| (n, text))
+        };
+        s.notes.iter().flat_map(texts).collect()
+    }
+
+    /// Whether it is a page of the sub-topic: `Travel/Cruise` itself, or below it.
+    pub(super) fn is_under(&self, n: usize, s: &SubTopic) -> bool {
+        self.notes[n].year.is_none() && paths(&self.notes[n].title).contains(&s.path)
     }
 
     pub(super) fn label_names<'a>(&'a self, t: &'a Topic) -> impl Iterator<Item = &'a str> {
@@ -1683,6 +1756,33 @@ mod tests {
         assert_eq!(run(23, &yes).await, (false, 0)); // still counted from the 12
         assert_eq!(run(24, &yes).await, (true, 3));
         assert_eq!(run(26, &no).await, (true, 0));
+    }
+
+    #[test]
+    fn sub_topics_are_found_at_every_level() {
+        let day = |i: usize, text: &str| (format!("journals/2025_01_{i:02}.md"), text.to_string());
+        let mut files: Vec<_> = (1..=5).map(|i| day(i, "- rent\n- [[Travel/Cruise/HAL]] booked\n\t- cabin\n")).collect();
+        files.push(day(6, "- #travel/cruise too expensive\n"));
+        files.push(day(7, "- [[Travel/Air]] late\n- [[Cruise/HAL]]\n"));
+        files.push(("pages/Travel___Cruise.md".into(), "- my own\n- words\n".into()));
+        files.extend((10..15).map(|i| day(i, "- [[Trip/Bus]] was full\n")));
+        let c = Corpus::from_notes(files);
+        let labels = ["Travel", "Trip"].map(|n| c.labels.iter().position(|l| l.name == n).unwrap()).to_vec();
+        let t = Topic {
+            name: "Travel".into(),
+            about: String::new(),
+            kind: Kind::Record,
+            labels,
+            by_text: BTreeMap::new(),
+            described_at: 13,
+        };
+        let subs = c.sub_topics(&t);
+        let shape: Vec<_> = subs.iter().map(|s| (s.name.as_str(), s.notes.len())).collect();
+        assert_eq!(shape, [("Cruise", 7), ("Cruise/HAL", 5), ("Trip/Bus", 5)]); // `Air` is too small
+        let said = c.sub_passages(&subs[0]);
+        assert_eq!(said[0].1, "[[Travel/Cruise/HAL]] booked / cabin");
+        assert_eq!(said.last().unwrap().1, "my own / words");
+        assert!(c.is_under(said.last().unwrap().0, &subs[0]) && !c.is_under(said.last().unwrap().0, &subs[1]));
     }
 
     #[test]

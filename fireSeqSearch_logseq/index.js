@@ -228,11 +228,12 @@ async function generate(page, startOver) {
 let lastTopic = null
 const source = {
   topics: async () => (await call('/kb/topics', { limit: SEARCH_MS }))?.map(toTopic),
-  async topic(name) {
+  async topic(name, sub) {
+    const only = sub ? `?sub=${encodeURIComponent(sub)}` : ''
     try {
-      lastTopic = await call(`/kb/topics/${encodeURIComponent(name)}`, { limit: SEARCH_MS })
+      lastTopic = await call(`/kb/topics/${encodeURIComponent(name)}${only}`, { limit: SEARCH_MS })
     } catch (e) {
-      if (lastTopic?.name !== name) lastTopic = { name, notes: 0, list: [], page: null, empty: 'The server did not send the notes of this topic.' }
+      if (lastTopic?.name !== name || lastTopic.sub != sub) lastTopic = { name, sub, notes: 0, list: [], page: null, empty: 'The server did not send the notes of this topic.' }
     }
     const why = refused.place === name ? refused.text : failed[name] && sentence(failed[name])
     return { ...lastTopic, failed: why }

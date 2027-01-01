@@ -273,10 +273,14 @@ pub fn topics(app: &AppState, job: &KbJob) -> Result<Option<Vec<TopicRow>>, Stri
     Ok(list.iter().any(|t| t.notes.is_some()).then_some(list))
 }
 
-/// One topic with its notes and its page (blocking). `None` if there is neither.
-pub fn topic(app: &AppState, job: &KbJob, name: &str) -> Result<Option<TopicView>, String> {
+/// One topic with its notes and its page (blocking), or the notes of one of its
+/// sub-topics. `None` if there is neither.
+pub fn topic(app: &AppState, job: &KbJob, name: &str, sub: Option<&str>) -> Result<Option<TopicView>, String> {
     let notebook = Path::new(&app.server_info.notebook_path);
     let seen = job.snapshot(notebook, &app.server_info.software, app.backend.chat_model_label())?;
+    if let Some(sub) = sub {
+        return Ok(seen.sub_topic(name, sub));
+    }
     let page = page_file(notebook, name).filter(|_| name != KbPage::Topic.name()).and_then(|path| {
         let text = std::fs::read_to_string(&path).ok()?;
         let written = property(&text, "fsq-updated").and_then(|t| t.get(..10)).map(str::to_string);

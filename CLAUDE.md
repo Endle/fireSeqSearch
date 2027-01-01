@@ -30,8 +30,8 @@ as an entry point to them. Search itself needs no chat model.
   `GET /kb/prompts` — the prompts of each page, read-only, for the panel.
   `GET /kb/topics` — the topics with their number of notes, `null` without a `Topic` page;
   `GET /kb/topics/:name` — the notes of a topic with what they say about it, and its page
-  as sections and entries. Both are worked out from the notes as they are now
-  (`view.rs`), without asking the model.
+  as sections and entries. With `?sub=Cruise`, only the notes of that sub-topic. Both are
+  worked out from the notes as they are now (`view.rs`), without asking the model.
   Logseq only; advertised as the `kb` capability.
 - `POST /highlight` — dormant; kept as scaffolding for a future "explain this
   card" action.
@@ -192,6 +192,11 @@ as an entry point to them. Search itself needs no chat model.
   index*: all labels with their notes, made by code alone. *Candidate*: a label with
   ≥10 notes. *Topic*: an accepted candidate plus the labels filed under it; *listed*
   with ≥15 notes. *Loose note*: no listed topic reaches it through a label.
+  *Sub-topic*: what the user filed below a topic (`Travel/Cruise`), with ≥5 notes.
+- **Sub-topics are only shown in the panel**, in its search and at the top of their topic,
+  not on its first screen: that would add 124 rows to 39. The model isn't asked about them and they get no page.
+  Searching "restaurant" used to give 10 of the 44 notes of `Food/Restaurant`. Notes
+  found by their text count for the topic only.
 - **Code counts, the model judges.** Every candidate is asked about; the model only
   says whether its notes are a subject (majority of up to five answers, on different
   excerpts), and merges and describes.

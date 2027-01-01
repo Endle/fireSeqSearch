@@ -83,7 +83,7 @@ html, body, #panel { height: 100%; margin: 0; }
 .fsq-lb .nm{color:var(--link)}
 .fsq-lb .nm:hover{text-decoration:underline;text-underline-offset:3px}
 .fsq-lb .fsq-bar{position:absolute;left:0;right:0;bottom:-1px;height:3px;margin:0;border-radius:0}
-.fsq-home .fsq-row{padding-left:33px}
+.fsq-home .fsq-row,.fsq-subs .fsq-row{padding-left:33px}
 .fsq-row{position:relative;display:grid;grid-template-columns:minmax(0,1fr) auto minmax(32px,auto);gap:0 8px;align-items:center;height:28px;padding:0 14px}
 .fsq-row:hover,.fsq-row.hot,.fsq-row:focus-within{background:var(--hover)}
 .fsq-row .go{color:var(--strong);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;height:100%}

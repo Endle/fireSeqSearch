@@ -3,16 +3,18 @@
    const panel = fsqPanel(element, { source, host });
 
    source  talks to the server. Every method may return a promise.
-     topics()          -> [{name, kind, notes, page}] or null if there is no topic list yet
+     topics()          -> [{name, kind, notes, page, subs:[{name, notes}]}] or null if there is no topic list yet
                           kind is 0, 1 or 2: the three sections of the Topic page, or 3: no longer listed there, but it has a page
                           page: true if a page was generated. notes can be null for kind 3
-     topic(name)       -> {name, notes, list:[note], page: null or
+                          subs: what was filed below it, like Restaurant for [[Food/Restaurant]], biggest first
+     topic(name, sub)  -> {name, sub, notes, subs, list:[note], page: null or
                            {title, written:'2026-09-20', fresh: 3, edited: 4, sections:[{name, entries:[{text, notes:[title]}]}]}}
                           list: pages first, the topic's own before others, then days, newest first
                           fresh: notes added since it was written. edited: lines changed by hand.
                           title: the page in Logseq. It opens when the topic is clicked
                           fixed: why it can't be written again, if it can't
                           failed (next to page): why the last run for it failed
+                          With a sub, list has only the notes of that sub-topic, and page is null
      makePage(name)    writes the page, or writes it again. Leave it out while the server can't do that: no "Make page" buttons then
      search(text)      -> [note]
      prompts()         -> [{step, when, text}]
@@ -47,6 +49,7 @@
 
 const SEARCH_PAUSE = 450;
 const KINDS = ['Experiences and opinions', 'Records', 'Study and reference', 'No longer in the list'];
+const SUBS_FOUND = 10;     // sub-topics shown by a search
 const LONG_PAGE = 60;      // entries. A longer page opens with its sections folded
 const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 
@@ -73,10 +76,10 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
   const S = {
     view: 'home', trail: [], opened: null, seen: new Set(), met: new Set(),
     via: null, q: '', hits: null, hitsFor: '', finding: false,
-    topics: undefined, topic: null, walking: false, groups: new Set(), folded: new Set(host.folded || []), sure: false, hot: null,
+    topics: undefined, topic: null, parent: null, walking: false, groups: new Set(), folded: new Set(host.folded || []), sure: false, hot: null,
     server: null, sv: null, prompts: null, open: new Set(),
   };
-  let findNo = 0, findTimer, scrolls = {}, lastJob = '';
+  let findNo = 0, topicNo = 0, findTimer, scrolls = {}, lastJob = '';
 
   root.classList.add('fsq'); root.tabIndex = -1;
   root.innerHTML = `
@@ -157,6 +160,12 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
     return `<div class="fsq-row${S.hot === t.name ? ' hot' : ''}"><button class="go" data-act="topic" data-name="${k}" data-k="t-${k}" data-step tabindex="-1" title="${k}" aria-label="${k}${t.notes == null ? '' : ', ' + plural(t.notes, 'note')}${said}">${k}</button>${slot}<span class="ct">${t.notes == null ? '' : num(t.notes)}</span></div>`;
   }
 
+  const path = sub => sub.split('/').join(' › ');
+  function subRow(topic, s, full) {
+    const name = (full ? topic + ' › ' : '') + path(s.name), k = esc(`${topic}/${s.name}`);
+    return `<div class="fsq-row"><button class="go" data-act="sub" data-name="${esc(topic)}" data-sub="${esc(s.name)}" data-k="s-${k}" data-step tabindex="-1" title="${k}" aria-label="${esc(name)}, ${plural(s.notes, 'note')}">${esc(name)}</button><span class="ct">${num(s.notes)}</span></div>`;
+  }
+
   /* ---------- screens ---------- */
   const screens = {
     home() {
@@ -178,6 +187,8 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
 
     find() {
       const q = S.q.trim(), low = q.toLowerCase(), tops = (S.topics || []).filter(t => t.name.toLowerCase().includes(low)).sort(byName);
+      const subs = (S.topics || []).flatMap(t => (t.subs || []).map(s => ({ t: t.name, s }))).filter(({ t, s }) => (low.includes('/') ? `${t}/${s.name}` : s.name).toLowerCase().includes(low)).sort((a, b) => b.s.notes - a.s.notes);
+      const more = subs.length - SUBS_FOUND, under = subs.slice(0, SUBS_FOUND).map(x => subRow(x.t, x.s, true)).join('') + (more > 0 ? `<p class="fsq-end">${plural(more, 'more sub-topic')}</p>` : '');
       let notes;
       if (searchDown()) notes = `<div class="fsq-say box"><p><b>Notes can’t be searched now.</b> The search model isn’t connected. Topics still open.</p><button class="link" data-act="server" data-k="fix">How to fix it</button></div>`;
       else {
@@ -188,15 +199,16 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
           : S.lost ? `<div class="fsq-say"><p><b>The search didn’t answer.</b></p><p class="soft">The server may be busy or still starting. Press Enter to try again.</p></div>`
           : `<div class="fsq-say"><p><b>No note found for “${esc(q)}”.</b></p><p class="soft">The search goes by meaning, in Chinese and English. A few plain words about what happened work best.</p></div>`;
       }
-      return `<div class="fsq-scroll">${tops.length ? count('Topics', 'notes') + tops.map(topicRow).join('') : ''}${notes}</div>`;
+      return `<div class="fsq-scroll">${tops.length || subs.length ? count('Topics', 'notes') + tops.map(topicRow).join('') + under : ''}${notes}</div>`;
     },
 
     topic() {
       const T = S.topic; if (!T) return '<div class="fsq-scroll"><div class="fsq-say soft">Opening…</div></div>';
-      const P = T.page, L = T.list;
-      const head = `<div class="fsq-tt"><div class="hd"><h2>${P ? `<button class="nm${P.title === S.opened ? ' here' : ''}" data-act="openpage" data-k="name" title="Show the page in Logseq">${esc(T.name)}</button>` : esc(T.name)}</h2><span class="sub">${plural(T.notes, 'note')}</span></div>${pageBar(T)}</div>`;
+      const P = T.page, L = T.list, subs = !T.sub && T.subs || [];
+      const head = `<div class="fsq-tt"><div class="hd"><h2>${T.sub ? `<button class="nm" data-act="topic" data-name="${esc(T.name)}" data-k="parent" title="All notes of this topic">${esc(T.name)}</button> › ${esc(path(T.sub))}` : P ? `<button class="nm${P.title === S.opened ? ' here' : ''}" data-act="openpage" data-k="name" title="Show the page in Logseq">${esc(T.name)}</button>` : esc(T.name)}</h2><span class="sub">${plural(T.notes, 'note')}</span></div>${T.sub ? '' : pageBar(T)}</div>`;
+      const under = subs.length ? section('Sub-topics', T.name + '|subs', 'subs', 'notes', () => `<div class="fsq-subs">${subs.map(s => subRow(T.name, s)).join('')}</div>`) : '';
       const list = !L.length ? `<div class="fsq-say soft">${esc(T.empty || 'No notes in this topic.')}</div>` : P ? index(T) : byDate(L);
-      return `${head}<div class="fsq-scroll">${list}</div>`;
+      return `${head}<div class="fsq-scroll">${under}${list}</div>`;
     },
 
     server() {
@@ -284,7 +296,7 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
   function render(o = {}) {
     const old = scroller(), k = document.activeElement && root.contains(document.activeElement) ? document.activeElement.dataset.k || null : null;
     if (old && main.dataset.v) scrolls[main.dataset.v] = old.scrollTop;
-    const v = S.view === 'topic' ? `topic:${S.topic && S.topic.name}:${!!(S.topic && S.topic.page)}` : S.view;
+    const v = S.view === 'topic' ? `topic:${S.topic && S.topic.name}:${S.topic && S.topic.sub || ''}:${!!(S.topic && S.topic.page)}` : S.view;
     main.querySelectorAll('details[data-d]').forEach(d => d.open ? S.open.add(d.dataset.d) : S.open.delete(d.dataset.d));   // its toggle event may still be on the way
     main.innerHTML = drawn = html(); later = false;
     main.dataset.v = v;
@@ -330,6 +342,11 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
   function go(v) { if (S.view !== v) { S.trail.push(S.view); S.view = v; } S.sure = false; render({ top: v !== 'home' }); }
   function up() {
     if (S.view === 'home') return act.close();
+    topicNo++;
+    if (S.view === 'topic' && S.parent) {      // from a sub-topic to its topic
+      const sub = S.topic && S.topic.sub; S.topic = S.parent; S.parent = S.spot = null; render(); refresh();
+      const e = main.querySelector(`[data-k="${CSS.escape(`s-${S.topic.name}/${sub}`)}"]`); if (e) focus(e); return;
+    }
     if (S.view === 'find') clearFind();
     S.view = S.trail.pop() || 'home'; S.sure = false; if (S.view === 'find' && !S.q.trim()) S.view = 'home';
     const name = S.view === 'home' && S.topic && S.topic.name; render();
@@ -338,7 +355,7 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
   function clearFind() { input.value = S.q = ''; S.hits = null; S.hitsFor = ''; S.finding = false; findNo++; clearTimeout(findTimer); }
   async function refresh() {
     S.topics = await source.topics() || null;
-    if (S.topic) { const T = await source.topic(S.topic.name); if (S.topic && T && T.name === S.topic.name) { if ((T.page && T.page.written) !== (S.topic.page && S.topic.page.written)) S.spot = null; S.topic = T; foldLong(T); } }
+    if (S.topic) { const T = await source.topic(S.topic.name, S.topic.sub); if (S.topic && T && T.name === S.topic.name && T.sub == S.topic.sub) { if ((T.page && T.page.written) !== (S.topic.page && S.topic.page.written)) S.spot = null; S.topic = T; foldLong(T); } }
     render();
   }
   function openNote(title, sidebar, k) {
@@ -350,9 +367,10 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
     render();
     if (host.open) host.open(title, { sidebar: !!sidebar, from: S.view });
   }
-  async function openTopic(name, sidebar) {
+  async function openTopic(name, sidebar, sub) {
+    const no = ++topicNo; S.parent = sub && S.view === 'topic' ? S.topic : null;
     S.topic = null; S.walking = false; S.spot = null; go('topic');
-    const T = await source.topic(name); if (S.view !== 'topic') return;
+    const T = await source.topic(name, sub); if (S.view !== 'topic' || no !== topicNo) return;
     S.topic = T; foldLong(T); if (T.page) showPage(sidebar, { top: true }); else render({ top: true });
     const e = main.querySelector('.fsq-scroll [data-step]'); if (e) focus(e);
   }
@@ -378,6 +396,7 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
     up, close() { host.close && host.close(); }, server() { S.view === 'server' ? up() : go('server'); },
     clear() { clearFind(); if (S.view === 'find') S.view = S.trail.pop() || 'home'; input.focus(); render(); },
     topic(b, e) { openTopic(b.dataset.name, e.shiftKey); },
+    sub(b) { openTopic(b.dataset.name, false, b.dataset.sub); },
     open(b, e) { openNote(b.dataset.t, e.shiftKey, b.dataset.k); },
     group(b) { const id = b.dataset.id; S.groups.has(id) ? S.groups.delete(id) : S.groups.add(id); render(); },
     fold(b) { const id = b.dataset.id; S.folded.has(id) ? S.folded.delete(id) : S.folded.add(id); render(); if (host.remember) host.remember([...S.folded].filter(x => x.startsWith('home|'))); },
