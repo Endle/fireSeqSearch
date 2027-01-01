@@ -88,16 +88,32 @@ which talk about a subject without a link or tag for it, are listed under it as 
 It never changes your own pages, and generated pages are never searched or used as
 sources.
 
-**Regenerate** in the panel writes it. That can take ten minutes or more, and you can close
-the panel meanwhile. It **replaces the whole page, including your edits**. The
-previous text is saved next to the server's database, in
-`~/.cache/fire_seq_search/<notebook>.kb_backup/`. **Prompts**
-shows what the model is told. Without the plugin:
+**Regenerate** in the panel writes it. The first time can take 15 minutes, and you can
+close the panel meanwhile. Later runs only ask the model about new and changed notes.
+It **replaces the whole page, including your edits**. The previous text is saved next
+to the server's database, in `~/.cache/fire_seq_search/<notebook>.kb_backup/`.
+
+**Start over** forgets the model's earlier answers and asks everything again, for when
+the topics are not to your liking. **Prompts** shows what the model is told. Without
+the plugin:
 
 ```bash
 curl -X POST -H 'Content-Type: application/json' -d '{"page":"Topic"}' http://127.0.0.1:3030/kb/generate
 curl http://127.0.0.1:3030/kb/status
+# Start over: -d '{"page":"Topic","start_over":true}'
 ```
+
+Once `Topic` is written, each topic on it can get a **page of its own**. So far that
+works only by request, not from the panel:
+
+```bash
+curl -X POST -H 'Content-Type: application/json' -d '{"page":"Poker"}' http://127.0.0.1:3030/kb/generate
+```
+
+It reads like the index at the back of a book: short entries sorted into sections, each
+with links to the notes it comes from, and at the end the notes that gave no entry. The
+first time takes one or two minutes for a hundred notes. Regenerate `Topic` afterwards
+and it links to the page.
 
 
 Chat backends

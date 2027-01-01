@@ -132,8 +132,12 @@ test('failures say why', async () => {
 
 test('the buttons ask the server for the right thing', async () => {
   const p = await start({ '/status': [status()], '/reindex': [''], '/kb/generate': [{ state: 'running' }] })
-  for (const id of ['scan', 'regenerate', 'open']) await p.click(id)
-  assert.deepEqual(p.posts(), [['/reindex', '{}'], ['/kb/generate', '{"page":"Topic"}']])
+  for (const id of ['scan', 'regenerate', 'start-over', 'open']) await p.click(id)
+  assert.deepEqual(p.posts(), [
+    ['/reindex', '{}'],
+    ['/kb/generate', '{"page":"Topic"}'],
+    ['/kb/generate', '{"page":"Topic","start_over":true}'],
+  ])
   assert.ok(p.seen.calls.every((c) => c.headers['Content-Type'] === 'application/json'))
   assert.deepEqual(p.seen.opened, ['fireSeqSearchKnowledgeBase/Topic'])
   assert.equal(p.page.problems.children.length, 0)

@@ -1,0 +1,516 @@
+//! Builds the page of one topic, like the index at the back of a book: entries of a
+//! few words, each with links to the notes it comes from, sorted into sections.
+//!
+//! Nothing is summarised. The model says in a few words what a passage mentions,
+//! names the sections and files the entries; the links are added by code. A note that
+//! gave no entry is listed at the end, so a mistake of the model hides nothing.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use log::debug;
+use regex::Regex;
+
+use super::memory::{text_key, KnownPage, Memory, Sections};
+use super::topics::{folded, Ask, Corpus, Progress, Prompt, Topic, TopicList};
+
+const PASSAGE_BATCH: usize = 8;
+const MAX_ENTRIES_PER_PASSAGE: usize = 3;
+const FILE_BATCH: usize = 25;
+const MAX_SECTIONS: usize = 8;
+const MAX_NAME_CHARS: usize = 50;
+/// A longer section is divided once more.
+const LONG_SECTION: usize = 30;
+/// Enough to name the sections; more entries than this are sampled.
+const MAX_ENTRIES_CHARS: usize = 9000;
+const LABELS_NAMED: usize = 8;
+const OTHER: &str = "Other";
+
+pub struct TopicPage {
+    pub body: String,
+    pub entries: usize,
+    /// Notes it leads to by an entry or as one of the user's pages.
+    pub reached: usize,
+    pub notes: usize,
+}
+
+/// Asks only about passages and entries `memory` doesn't know, and adds the answers.
+/// `None` if there is no such topic.
+pub async fn write<A: Ask>(
+    corpus: &Corpus,
+    list: &TopicList,
+    name: &str,
+    llm: &A,
+    memory: &mut Memory,
+    progress: Progress<'_>,
+) -> Result<Option<TopicPage>, String> {
+    let Some(topic) = list.find(name) else { return Ok(None) };
+    let passages = corpus.passages(topic, memory);
+    let mut known = memory.pages.remove(name).unwrap_or_default();
+    let w = Writer { c: corpus, t: topic, llm, progress };
+    let page = w.run(&passages, &mut known).await;
+    memory.pages.insert(name.to_string(), known);
+    page.map(Some)
+}
+
+struct Passage<'a> {
+    note: usize,
+    key: String,
+    text: &'a str,
+}
+
+struct Writer<'a, A: Ask> {
+    c: &'a Corpus,
+    t: &'a Topic,
+    llm: &'a A,
+    progress: Progress<'a>,
+}
+
+/// An entry as it goes onto the page. Whatever Logseq would act on is taken out: a
+/// copied `TODO` would turn up in the user's task queries.
+fn plain(entry: &str, topic: &str) -> Option<String> {
+    lazy_static! {
+        static ref TASK: Regex =
+            Regex::new(r"^(TODO|DOING|DONE|LATER|NOW|WAITING|WAIT|IN-PROGRESS|CANCELED|CANCELLED)\b[\s:：]*").unwrap();
+        static ref MARKUP: Regex = Regex::new(r"\[\[|\]\]|\(\(|\)\)|\{\{|\}\}|(^|\s)#+").unwrap();
+        static ref PREFIX: Regex = Regex::new(r"^([^:：]{1,60})[:：]\s*(\S.*)$").unwrap();
+        static ref WS: Regex = Regex::new(r"\s+").unwrap();
+    }
+    let trim = |s: &str| {
+        let s = s.trim_matches([' ', '.', '。', '`', '*', '-']);
+        // Quotes around all of it, but not those of a first word.
+        let inside = s.strip_prefix('"').and_then(|s| s.strip_suffix('"')).filter(|s| !s.contains('"'));
+        inside.unwrap_or(s).to_string()
+    };
+    let mut s = trim(&MARKUP.replace_all(entry, "$1").replace("::", ":"));
+    // "Hakobi: …" or "Hakobi/food: …" on every line of the page called Hakobi.
+    if let Some(c) = PREFIX.captures(&s) {
+        if c[1].split('/').next().unwrap_or_default().trim().to_lowercase() == topic.to_lowercase() {
+            s = c[2].to_string();
+        }
+    }
+    s = trim(&TASK.replace(&s, ""));
+    s = WS.replace_all(&s, " ").into_owned();
+    (!s.is_empty() && s.to_lowercase() != "none").then_some(s)
+}
+
+/// `3 => a; b` lines as `(2, "a; b")`. Models also write `**3.** a; b`, or repeat the
+/// title: `3. (Jan 5th, 2025) => a`.
+fn answers(reply: &str) -> impl Iterator<Item = (usize, &str)> {
+    lazy_static! {
+        static ref LINE: Regex =
+            Regex::new(r"^\W*(\d+)[\s*]*([.:：)])?[\s*]*(?:\([^=]*\)\s*)?(=>|->|→)?\s*(.*)$").unwrap();
+    }
+    reply.lines().filter_map(|l| {
+        let c = LINE.captures(l)?;
+        c.get(2).or(c.get(3))?; // or it is a sentence that starts with a number
+        Some((c[1].parse::<usize>().ok()?.checked_sub(1)?, c.get(4)?.as_str().trim()))
+    })
+}
+
+fn section_names(reply: &str) -> Vec<String> {
+    lazy_static! {
+        static ref NUMBER: Regex = Regex::new(r"^\W*\d+[.)]\s*").unwrap();
+    }
+    let mut names: Vec<String> = Vec::new();
+    for line in reply.lines() {
+        let Some(name) = plain(&NUMBER.replace(line, ""), "") else { continue };
+        let name = name.trim_end_matches([':', '：', '*', ' ']).to_string();
+        let double = names.iter().any(|n| n.to_lowercase() == name.to_lowercase());
+        if !double && name != OTHER && name.chars().count() < MAX_NAME_CHARS {
+            names.push(name);
+        }
+    }
+    names.truncate(MAX_SECTIONS);
+    names
+}
+
+/// Evenly spread, so that the names fit the end of a long list as well.
+fn sample(entries: &[&str]) -> String {
+    let size: usize = entries.iter().map(|e| e.chars().count() + 1).sum();
+    let step = size.div_ceil(MAX_ENTRIES_CHARS).max(1);
+    entries.iter().step_by(step).copied().collect::<Vec<_>>().join("\n")
+}
+
+impl<A: Ask> Writer<'_, A> {
+    async fn run(&self, passages: &[(usize, String)], known: &mut KnownPage) -> Result<TopicPage, String> {
+        let passages: Vec<Passage> = passages
+            .iter()
+            .map(|(n, text)| Passage { note: *n, key: text_key(self.c.title(*n), text), text })
+            .collect();
+        let keys: HashSet<&str> = passages.iter().map(|p| p.key.as_str()).collect();
+        known.entries.retain(|k, _| keys.contains(k.as_str()));
+        known.mentions.retain(|k, _| keys.contains(k.as_str()));
+
+        let all: Vec<&Passage> = passages.iter().collect();
+        self.read("Reading its notes", ENTRIES, &all, &mut known.entries).await?;
+        // A lone "pet food pickup" among ten other to-dos is easily passed over. So a
+        // note that gave nothing is read again, for a short mention only.
+        let own = self.c.own_pages(self.t);
+        let has_entry = |p: &&Passage| known.entries.get(&p.key).is_some_and(|e| !e.is_empty());
+        let spoken: BTreeSet<usize> = all.iter().copied().filter(has_entry).map(|p| p.note).chain(own.iter().copied()).collect();
+        let silent: Vec<&Passage> = all.iter().copied().filter(|p| !spoken.contains(&p.note)).collect();
+        self.read("Looking for short mentions", MENTIONS, &silent, &mut known.mentions).await?;
+
+        // Two notes can say the same.
+        let mut found: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
+        for p in &passages {
+            for e in [&known.entries, &known.mentions].into_iter().filter_map(|m| m.get(&p.key)).flatten() {
+                found.entry(e).or_default().insert(p.note);
+            }
+        }
+        let mut entries: Vec<&str> = found.keys().copied().collect();
+        entries.sort_by_key(|e| self.c.age(&found[e]));
+
+        let mut used = BTreeMap::new();
+        let mut body = String::new();
+        let rows = |entries: &[&str], indent: &str| -> String {
+            entries.iter().map(|e| format!("{indent}- {e} {}\n", self.c.links(&found[e]))).collect()
+        };
+        for (section, inside) in self.divide("", &entries, &mut known.sections, &mut used).await? {
+            body += &format!("- ## {section} ({})\n", inside.len());
+            let parts = if inside.len() > LONG_SECTION {
+                self.divide(&section, &inside, &mut known.sections, &mut used).await?
+            } else {
+                Vec::new()
+            };
+            if parts.len() < 3 {
+                body += &rows(&inside, "\t");
+                continue;
+            }
+            for (part, inside) in parts {
+                body += &format!("\t- **{part}** ({})\n{}", inside.len(), rows(&inside, "\t\t"));
+            }
+        }
+        known.sections = used;
+
+        let notes = self.c.all_notes(self.t);
+        let reached: BTreeSet<usize> = found.values().flatten().chain(&own).copied().collect();
+        let silent: BTreeSet<usize> = notes.difference(&reached).copied().collect();
+        let mut start = String::new();
+        if !self.t.about.is_empty() {
+            start += &format!("- {}\n", self.t.about);
+        }
+        if !own.is_empty() {
+            start += &format!("- Your pages: {}\n", self.c.links(&own));
+        }
+        if !silent.is_empty() {
+            body += &folded("", &format!("## Nothing found in these notes ({})", silent.len()), &self.c.links(&silent));
+        }
+        Ok(TopicPage { body: start + &body, entries: found.len(), reached: reached.len(), notes: notes.len() })
+    }
+
+    /// Asks for the entries of the `passages` that `known` doesn't have, and adds them.
+    async fn read(
+        &self,
+        step: &str,
+        prompt: &str,
+        passages: &[&Passage<'_>],
+        known: &mut BTreeMap<String, Vec<String>>,
+    ) -> Result<(), String> {
+        let names: Vec<&str> = self.c.label_names(self.t).filter(|l| *l != self.t.name).take(LABELS_NAMED).collect();
+        let also = if names.is_empty() { String::new() } else { format!(" It includes: {}.", names.join(", ")) };
+        let system = prompt
+            .replace("{topic}", &self.t.name)
+            .replace("{about}", self.t.about.trim_end_matches('.'))
+            .replace("{also}", &also);
+        // The model sometimes skips a passage: ask again, once.
+        for _ in 0..2 {
+            let todo: Vec<&&Passage> = passages.iter().filter(|p| !known.contains_key(&p.key)).collect();
+            let batches: Vec<_> = todo.chunks(PASSAGE_BATCH).collect();
+            for (b, batch) in batches.iter().enumerate() {
+                (self.progress)(step, b, batches.len());
+                let texts: Vec<String> = batch
+                    .iter()
+                    .enumerate()
+                    .map(|(k, p)| format!("{}. ({}) {}", k + 1, self.c.title(p.note), p.text))
+                    .collect();
+                let reply = self.llm.ask(&system, &texts.join("\n\n"), 700).await?;
+                for (k, answer) in answers(&reply) {
+                    let Some(p) = batch.get(k) else { continue };
+                    let mut entries: Vec<String> = Vec::new();
+                    for e in answer.split([';', '；']).filter_map(|e| plain(e, &self.t.name)) {
+                        if !entries.contains(&e) && entries.len() < MAX_ENTRIES_PER_PASSAGE {
+                            entries.push(e);
+                        }
+                    }
+                    known.insert(p.key.clone(), entries);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The entries in sections, each in the order they came. `within` is the section
+    /// being divided, or `""` for the page. What was filed before stays where it is,
+    /// until there is half as much again: then the sections are named anew.
+    async fn divide<'e>(
+        &self,
+        within: &str,
+        entries: &[&'e str],
+        before: &mut BTreeMap<String, Sections>,
+        used: &mut BTreeMap<String, Sections>,
+    ) -> Result<Vec<(String, Vec<&'e str>)>, String> {
+        let mut s = before.remove(within).unwrap_or_default();
+        let title = if within.is_empty() { self.t.name.clone() } else { format!("{}: {within}", self.t.name) };
+        if !entries.is_empty() && (s.names.is_empty() || 2 * entries.len() >= 3 * s.named_at) {
+            (self.progress)("Naming the sections", 0, 1);
+            let reply = self.llm.ask(&SECTIONS.replace("{topic}", &title), &sample(entries), 150).await?;
+            s = Sections { names: section_names(&reply), named_at: entries.len(), filed: BTreeMap::new() };
+        }
+        s.filed.retain(|e, _| entries.contains(&e.as_str()));
+        let list: Vec<String> = s.names.iter().map(|n| format!("- {n}")).collect();
+        let system = FILE_ENTRIES.replace("{topic}", &title).replace("{sections}", &list.join("\n"));
+        for size in [FILE_BATCH, FILE_BATCH / 2] {
+            let todo: Vec<&str> = entries.iter().copied().filter(|e| !s.filed.contains_key(*e)).collect();
+            if s.names.is_empty() || todo.is_empty() {
+                break;
+            }
+            let batches: Vec<_> = todo.chunks(size).collect();
+            for (b, batch) in batches.iter().enumerate() {
+                (self.progress)("Filing the entries", b, batches.len());
+                let numbered: Vec<String> = batch.iter().enumerate().map(|(k, e)| format!("{}. {e}", k + 1)).collect();
+                let reply = self.llm.ask(&system, &numbered.join("\n"), 500).await?;
+                let mut lost = batch.len();
+                let mut given: Vec<(usize, &str)> = answers(&reply).collect();
+                if given.is_empty() && batch.len() == 1 {
+                    given.push((0, reply.trim())); // one entry often gets an answer without a number
+                }
+                for (k, answer) in given {
+                    let Some(entry) = batch.get(k) else { continue };
+                    let answer = plain(answer, "").unwrap_or_default().to_lowercase();
+                    let other = OTHER.to_string();
+                    let to = s.names.iter().chain([&other]).find(|n| n.to_lowercase() == answer);
+                    if let Some(to) = to.cloned() {
+                        s.filed.insert(entry.to_string(), to);
+                        lost = lost.saturating_sub(1);
+                    }
+                }
+                if lost > 0 {
+                    debug!("{lost} of {} entries of {title} were not filed: {reply:?}", batch.len());
+                }
+            }
+        }
+        let other = OTHER.to_string();
+        let sections = s
+            .names
+            .iter()
+            .chain([&other])
+            .map(|name| {
+                let is_here = |e: &&&str| s.filed.get(**e).unwrap_or(&other) == name;
+                (name.clone(), entries.iter().filter(is_here).copied().collect::<Vec<_>>())
+            })
+            .filter(|(_, inside)| !inside.is_empty())
+            .collect();
+        used.insert(within.to_string(), s);
+        Ok(sections)
+    }
+}
+
+// ---------------------------------------------------------------- the prompts
+
+const ENTRIES: &str = r#"You make the index of one person's private notes, like the index at the back of a book. This part is about "{topic}": {about}.{also}
+For each numbered passage, write index entries for what it says about this topic. An entry names the thing and what is said about it, in 3 to 12 words, for example "剑星：画面晃动" or "Costco card: price after renewal". Use the language and the names of the passage. Do not judge the writer, do not give advice, and do not add anything that is not in the passage. At most 3 entries for one passage, the most specific ones. Leave out everything that is not about "{topic}". If nothing in the passage is, write None.
+Output one line per passage and nothing else: the number, "=>", and the entries separated by ";". For example:
+1 => first entry; second entry
+2 => None"#;
+
+const MENTIONS: &str = r#"Each numbered passage is from one person's private notes and was filed under "{topic}": {about}.{also}
+At first sight nothing in it is about that, but a short mention counts too, such as a single to-do. Copy the few words of the passage that have to do with "{topic}", 2 to 12 words, without changing them. At most 2 such mentions for one passage. Do not copy anything else. If there really is none, write None.
+Output one line per passage and nothing else: the number, "=>", and the mentions separated by ";". For example:
+1 => first mention
+2 => None"#;
+
+const SECTIONS: &str = r#"Below are the entries of one person's page about "{topic}". Name the 3 to 8 sections that a reader would look under. A section should hold several entries, and together they should cover nearly all. Use short plain names, in the language of most entries.
+Output one name per line and nothing else."#;
+
+const FILE_ENTRIES: &str = r#"File each numbered entry of a page about "{topic}" under exactly one of these sections:
+{sections}
+Write "Other" if none fits. Output one line per entry and nothing else, in the form: number => section"#;
+
+/// All of them, in the order they are used. A later run asks only about what is new.
+pub const PROMPTS: [Prompt; 4] = [
+    Prompt { step: "Write the entries", when: "For what the notes of the topic say, 8 passages of about 600 characters at a time.", text: ENTRIES },
+    Prompt { step: "Look for short mentions", when: "For the notes that gave no entry, 8 passages at a time.", text: MENTIONS },
+    Prompt { step: "Name the sections", when: "Once, with the entries, and once more for each section with more than 30 of them.", text: SECTIONS },
+    Prompt { step: "File the entries", when: "For all entries, 25 at a time.", text: FILE_ENTRIES },
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::knowledge_base::topics;
+    use std::sync::Mutex;
+
+    fn day(i: usize, body: &str) -> (String, String) {
+        (format!("journals/2025_{:02}_{:02}.md", i / 28 + 1, i % 28 + 1), body.to_string())
+    }
+
+    /// `Pet` with 16 diary days, two pages of the user's, a price list that mentions
+    /// it once, and a day that only talks about it.
+    fn notes() -> Vec<(String, String)> {
+        let mut files: Vec<_> = (0..16).map(|i| day(i, &format!("- [[Pet]] walk number {i} in the park near the river\n- paid the rent\n"))).collect();
+        files.push(day(20, "- the vet looked at her paw for a long time and found nothing at all\n"));
+        files.push(("pages/Pet___food.md".into(), "- TODO buy the blue bag of food again, she liked it\n".into()));
+        files.push(("pages/Pet___license.md".into(), "- silent page about the license and what it costs\n".into()));
+        files.push(("pages/prices.md".into(), "- eggs are 3.69 this week at the market\n- toys\n\t- [[Pet]]\n- milk is 5.20\n".into()));
+        files
+    }
+
+    /// Repeats the words of a passage as its entry, and files entries by their first word.
+    #[derive(Default)]
+    struct Script {
+        asked: Mutex<Vec<(String, String)>>,
+        /// Answers the filing question in a form nobody can read.
+        garbled: bool,
+        /// Answers it without a number if there is only one entry.
+        bare: bool,
+    }
+
+    impl Script {
+        fn asked(&self, prompt: &str) -> Vec<String> {
+            self.asked.lock().unwrap().iter().filter(|a| a.0.starts_with(&prompt[..40])).map(|a| a.1.clone()).collect()
+        }
+    }
+
+    impl Ask for Script {
+        async fn ask(&self, system: &str, user: &str, _: u32) -> Result<String, String> {
+            // What `/kb/prompts` shows is what is asked.
+            let shown = topics::PROMPTS.iter().chain(&PROMPTS).any(|p| p.text.starts_with(&system[..40]));
+            assert!(shown, "not in PROMPTS: {}", &system[..40]);
+            self.asked.lock().unwrap().push((system.to_string(), user.to_string()));
+            let numbered = |f: &dyn Fn(&str) -> String| {
+                let line = |(k, l): (usize, &str)| format!("{} => {}", k + 1, f(l.split_once(". ").unwrap().1));
+                user.lines().filter(|l| !l.is_empty()).enumerate().map(line).collect::<Vec<_>>().join("\n")
+            };
+            Ok(if system.starts_with(&ENTRIES[..40]) {
+                numbered(&|l| {
+                    let text = l.split_once(") ").unwrap().1;
+                    if text.contains("silent") || text.contains("brief") { "None".into() } else { format!("Pet: {}", text.replace(';', ",")) }
+                })
+            } else if system.starts_with(&MENTIONS[..40]) {
+                numbered(&|l| if l.contains("brief") { "brief pet food pickup".into() } else { "None".into() })
+            } else if system.starts_with(&SECTIONS[..40]) {
+                "1. Walks\n- Other\nwalks\nShopping:".to_string()
+            } else if system.starts_with(&FILE_ENTRIES[..40]) {
+                if self.garbled {
+                    return Ok("I would put them all under Walks".to_string());
+                }
+                if self.bare && !user.contains('\n') {
+                    return Ok("Other".to_string());
+                }
+                numbered(&|l| if l.contains("walk") { "Walks" } else if l.contains("buy") { "shopping" } else { "Other" }.into())
+            } else if system.starts_with("Each numbered") {
+                (1..=10).map(|i| format!("{i} => Pet\n")).collect()
+            } else if system.starts_with("You see excerpts") {
+                "ABOUT: What my dog does.\nKIND: personal".to_string()
+            } else if system.starts_with("Some of these") {
+                "none".to_string()
+            } else {
+                "yes".to_string()
+            })
+        }
+    }
+
+    async fn page(files: &[(String, String)], s: &Script, memory: &mut Memory) -> TopicPage {
+        let c = Corpus::from_notes(files.iter().cloned());
+        let list = topics::build(&c, s, memory, &|_, _, _| {}).await.unwrap();
+        write(&c, &list, "Pet", s, memory, &|_, _, _| {}).await.unwrap().unwrap()
+    }
+
+    #[test]
+    fn an_entry_starts_no_task_link_tag_or_property_in_logseq() {
+        let p = |s: &str| plain(s, "Pet").unwrap_or_default();
+        assert_eq!(p("TODO buy [[Pet/food]] for #dogs"), "buy Pet/food for dogs");
+        assert_eq!(p("Pet/health: DONE see the vet."), "see the vet");
+        assert_eq!(p("pet：喜欢黄瓜。"), "喜欢黄瓜");
+        assert_eq!(p("price:: 72.17"), "price: 72.17");
+        assert_eq!(p("Petrol: 30L, C# book"), "Petrol: 30L, C# book");
+        assert_eq!((p("\"down\" learned at last"), p("\"down\"")), ("\"down\" learned at last".into(), "down".into()));
+        assert_eq!((p("None"), p(" - "), p("Pet:")), ("".into(), "".into(), "Pet:".into()));
+    }
+
+    #[test]
+    fn replies_are_read_in_all_their_forms() {
+        let a: Vec<_> = answers("1 => a; b\n**2.** c\n3. (Jan 5th, 2025) => d => e\n4: f\n\nnote\n5 dogs\n0 => x").collect();
+        assert_eq!(a, [(0, "a; b"), (1, "c"), (2, "d => e"), (3, "f")]);
+        assert_eq!(section_names("1. Walks\n- **Food**:\nOther\nfood\n2) 健康："), ["Walks", "Food", "健康"]);
+    }
+
+    #[tokio::test]
+    async fn every_note_is_on_the_page_and_only_what_is_about_the_topic_is_read() {
+        let s = Script::default();
+        let page = page(&notes(), &s, &mut Memory::default()).await;
+        assert_eq!((page.reached, page.notes), (20, 20));
+        let c = Corpus::from_notes(notes());
+        for n in 0..20 {
+            assert!(page.body.contains(&format!("[[{}]]", c.title(n))), "{} is missing:\n{}", c.title(n), page.body);
+        }
+        let read = s.asked(ENTRIES).join("\n");
+        assert!(!read.contains("rent") && !read.contains("eggs") && !read.contains("milk"), "{read}");
+        assert!(read.contains("toys") && read.contains("the vet looked"), "{read}");
+        assert!(page.body.starts_with("- What my dog does\n- Your pages: [[Pet/food]] [[Pet/license]]\n- ## Walks (16)\n"), "{}", page.body);
+        assert!(page.body.contains("- ## Shopping (1)\n\t- buy the blue bag of food again, she liked it [[Pet/food]]\n"), "{}", page.body);
+        // The newest day comes first.
+        assert!(page.body.find("walk number 15").unwrap() < page.body.find("walk number 2 ").unwrap());
+    }
+
+    #[tokio::test]
+    async fn notes_without_an_entry_are_read_again_and_then_listed() {
+        let mut files = notes();
+        files.push(day(30, "- [[Pet]] silent\n"));
+        files.push(day(31, "- rent, milk, brief pet food pickup, eggs, and a call to the bank\n"));
+        let s = Script::default();
+        let page = page(&files, &s, &mut Memory::default()).await;
+        assert_eq!((page.reached, page.notes), (21, 22));
+        // Only those two notes: the user's own silent page is linked anyway.
+        let again = s.asked(MENTIONS).join("\n");
+        assert!(again.contains("1. (Feb 3rd, 2025)") && again.contains("2. (Feb 4th, 2025)") && !again.contains("3. "), "{again}");
+        assert!(page.body.contains("\t- brief pet food pickup [[Feb 4th, 2025]]\n"), "{}", page.body);
+        assert!(page.body.ends_with("- ## Nothing found in these notes (1)\n  collapsed:: true\n\t- [[Feb 3rd, 2025]]\n"), "{}", page.body);
+    }
+
+    #[tokio::test]
+    async fn a_second_run_only_asks_about_what_is_new() {
+        let mut memory = Memory::default();
+        let first = page(&notes(), &Script::default(), &mut memory).await;
+        let s = Script::default();
+        assert_eq!(page(&notes(), &s, &mut memory).await.body, first.body);
+        assert!(s.asked.lock().unwrap().is_empty());
+
+        let mut files = notes();
+        files.push(day(31, "- [[Pet]] a late walk under the stars\n"));
+        let second = page(&files, &s, &mut memory).await;
+        assert_eq!((s.asked(ENTRIES).len(), s.asked(SECTIONS).len(), s.asked(FILE_ENTRIES).len()), (1, 0, 1));
+        assert_eq!(s.asked(FILE_ENTRIES), ["1. Pet a late walk under the stars"]);
+        assert!(second.body.contains("- ## Walks (17)\n\t- Pet a late walk under the stars [[Feb 4th, 2025]]\n"), "{}", second.body);
+
+        files.push(day(32, "- [[Pet]] something else entirely happened to her today\n"));
+        let s = Script { bare: true, ..Default::default() };
+        page(&files, &s, &mut memory).await;
+        page(&files, &s, &mut memory).await;
+        assert_eq!(s.asked(FILE_ENTRIES), ["1. Pet something else entirely happened to her today"]);
+
+        memory.forget_page("Pet");
+        let s = Script::default();
+        page(&files, &s, &mut memory).await;
+        assert_eq!((s.asked(ENTRIES).len(), s.asked("Each numbered text is a page, or part of a page").len()), (3, 0));
+    }
+
+    #[tokio::test]
+    async fn entries_that_could_not_be_filed_are_shown_and_asked_about_next_time() {
+        let mut memory = Memory::default();
+        let bad = Script { garbled: true, ..Default::default() };
+        let first = page(&notes(), &bad, &mut memory).await;
+        assert!(first.body.contains("- ## Other (19)\n") && !first.body.contains("## Walks"), "{}", first.body);
+        assert_eq!(bad.asked(FILE_ENTRIES).len(), 1 + 2); // all at once, then in smaller parts
+        let second = page(&notes(), &Script::default(), &mut memory).await;
+        assert!(second.body.contains("- ## Walks (16)\n"), "{}", second.body);
+    }
+
+    #[test]
+    fn long_lists_are_sampled_to_the_end() {
+        let entries: Vec<String> = (0..2000).map(|i| format!("entry number {i:04}")).collect();
+        let s = sample(&entries.iter().map(String::as_str).collect::<Vec<_>>());
+        assert!(s.chars().count() <= MAX_ENTRIES_CHARS && s.contains("number 199"));
+    }
+}

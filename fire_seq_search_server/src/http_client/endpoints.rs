@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use log::{debug, error, info};
 
-use crate::knowledge_base::{self, KbPage, KbStatus};
+use crate::knowledge_base::{self, KbStatus};
 use crate::llm_backend::Message;
 use crate::app_state::AppState;
 use crate::config::ServerInformation;
@@ -62,11 +62,15 @@ pub async fn reindex(
 
 #[derive(serde::Deserialize)]
 pub struct KbGenerateRequest {
-    pub page: KbPage,
+    /// `Topic`, or the name of a topic on it.
+    pub page: String,
+    /// Forget the model's earlier answers about this page and ask everything again.
+    #[serde(default)]
+    pub start_over: bool,
 }
 
 /// `202` when the job was started, `409` when one is already running; both with
-/// the job's status. The body has to be sent as JSON: that makes a browser ask
+/// the job's status. `404` if there is no such topic. The body has to be sent as JSON: that makes a browser ask
 /// for permission first, which this server never grants, so no other website can
 /// start a job.
 pub async fn kb_generate(
@@ -74,7 +78,8 @@ pub async fn kb_generate(
     Json(req): Json<KbGenerateRequest>,
 ) -> Result<(StatusCode, Json<KbStatus>), StatusCode> {
     let job = engine_arc.kb.clone().ok_or(StatusCode::NOT_IMPLEMENTED)?;
-    let started = knowledge_base::start(engine_arc, job.clone(), req.page);
+    let page = job.find(&req.page, engine_arc.backend.chat_model_label()).ok_or(StatusCode::NOT_FOUND)?;
+    let started = knowledge_base::start(engine_arc, job.clone(), page, req.start_over);
     let code = if started { StatusCode::ACCEPTED } else { StatusCode::CONFLICT };
     Ok((code, Json(job.status())))
 }
@@ -88,13 +93,16 @@ pub async fn kb_status(
 
 #[derive(serde::Serialize)]
 pub struct KbPrompts {
-    page: KbPage,
+    page: &'static str,
     prompts: &'static [knowledge_base::topics::Prompt],
 }
 
-/// What the model is asked for each page the server can write.
-pub async fn kb_prompts() -> Json<[KbPrompts; 1]> {
-    Json([KbPage::Topic].map(|page| KbPrompts { page, prompts: page.prompts() }))
+/// What the model is asked for `Topic`, and for the page of a single topic.
+pub async fn kb_prompts() -> Json<[KbPrompts; 2]> {
+    Json([
+        KbPrompts { page: "Topic", prompts: &knowledge_base::topics::PROMPTS },
+        KbPrompts { page: "Page of a topic", prompts: &knowledge_base::entries::PROMPTS },
+    ])
 }
 
 /// URL-decode the path-captured term and run the same CJK whitespace

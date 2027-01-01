@@ -43,11 +43,16 @@
         <p id="topic-more" class="minor"></p>
         <p id="topic-error" class="minor"></p>
         <div class="actions"><button id="regenerate">Regenerate</button><button id="open">Open page</button></div>
-        <p class="minor">Regenerating replaces the page, your edits included. The old text is saved outside the graph.</p>
+        <p class="minor">Regenerating replaces the page, your edits included. The old text is saved outside the graph. Only new and changed notes are read.</p>
         <details id="prompts">
           <summary>Prompts</summary>
           <p id="prompts-note" class="minor"></p>
           <ol id="prompts-list"></ol>
+        </details>
+        <details>
+          <summary>Start over</summary>
+          <p class="minor">Forgets what the chat model answered before and asks everything again. That can take 15 minutes, and the topics may come out differently.</p>
+          <div class="actions"><button id="start-over">Start over</button></div>
         </details>
       </section>
     </main>

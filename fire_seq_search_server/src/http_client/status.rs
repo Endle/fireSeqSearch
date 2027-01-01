@@ -44,7 +44,7 @@ pub async fn status(State(app): State<Arc<AppState>>) -> Json<StatusResponse> {
     };
     let kb = app.kb.as_ref().map(|job| KnowledgeBase {
         job: job.status(),
-        pages: page_info(Path::new(&app.server_info.notebook_path), KbPage::Topic).into_iter().collect(),
+        pages: page_info(Path::new(&app.server_info.notebook_path), &KbPage::Topic).into_iter().collect(),
     });
     Json(StatusResponse {
         version: app.server_info.version.clone(),

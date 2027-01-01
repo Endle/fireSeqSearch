@@ -20,7 +20,9 @@ as an entry point to them. Search itself needs no chat model.
 - `GET /status` — everything the Logseq control panel shows, in one call: both
   models (`up`/`down`/`unknown`), indexer, knowledge base. Advertised as the `status` capability. `/server_info`
   stays the small, stable answer for the addon.
-- `POST /kb/generate` — body `{"page":"Topic"}` (the only page so far). Starts one
+- `POST /kb/generate` — body `{"page":"Topic"}`, or the name of a topic on that page
+  for a page of its own (`404` if there is no such topic), with
+  `"start_over":true` to forget the model's earlier answers about it. Starts one
   background job that force-regenerates the page: `202`, or `409` if one is
   running. `GET /kb/status` — `{state, step, done, total, file, previous, error, …}`.
   `GET /kb/prompts` — the prompts of each page, read-only, for the panel.
@@ -123,19 +125,33 @@ as an entry point to them. Search itself needs no chat model.
 ### Knowledge base (LLM-written pages, `src/knowledge_base/`)
 
 - **The server only ever writes** `pages/fireSeqSearchKnowledgeBase…/<page>` in
-  the graph, and `KbPage` is an enum, so a request can't name a path.
+  the graph. A request can only name `Topic` or a topic in the memory file
+  (`KbJob::find`), never a path.
+- **A topic's page is only replaced if it has `fsq-entries`.** The author's Food, Games
+  and Travel pages come from a prototype and are corrected by hand.
 - **Generate = force regenerate.** The page is replaced, hand edits included. The
   old text is first copied next to the database (`<db>.kb_backup/`). A failed job
   leaves the page alone.
+- **The model is asked once** (`memory.rs`, `<db>.kb_memory.json`). Two runs over the
+  same notes gave half of the loose notes other topics and swapped a whole topic. So
+  topics, left-out labels and sorted texts are remembered, and a run asks only about
+  what is new: a label past 10 notes or twice as big as when it was asked about, a
+  changed text, a text whose topics are all gone, or every text again if there is a
+  new topic (its old answer stands).
+  A label filed under a topic stays there until *Start over*. Changed prompts don't
+  reach old answers either, so start over when testing one.
 - **Names.** *Label*: a link, tag or page title, sub-pages counted under it. *Label
   index*: all labels with their notes, made by code alone. *Candidate*: a label with
   ≥10 notes. *Topic*: an accepted candidate plus the labels filed under it; *listed*
   with ≥15 notes. *Loose note*: no listed topic reaches it through a label.
 - **Code counts, the model judges.** Every candidate is asked about; the model only
-  says whether its notes are a subject (a "no" takes two, on different excerpts,
-  because it costs a whole topic), and merges and describes.
+  says whether its notes are a subject (majority of up to five answers, on different
+  excerpts), and merges and describes.
   Don't ask it for a list of topics: it echoes the labels, and what it skips is lost.
   Replies are matched back to known names; unplaced labels are listed on the page.
+  Two rules overrule it: `GTD`, `Habit` and `quick capture` are never topics (as one,
+  `GTD` kept its notes from being sorted by their text), and two topics with ≥20
+  notes each are never joined.
 - **Recall before precision.** `Topic` is an entry point: a missing note is worse
   than an extra one. Links and tags are right about nearly every note that has them,
   but over a third of the notes with text have none that name a subject. So loose
@@ -143,12 +159,25 @@ as an entry point to them. Search itself needs no chat model.
   characters, and what fits nowhere is listed too. Topics too small to be listed take
   part, and their loose notes count towards the 15. `fsq-notes` on the page says how
   many notes it leads to.
+- **The page of a topic is an index** (`entries.rs`), like at the back of a book, not a
+  summary: the model writes entries of 3 to 12 words for each passage, names sections
+  and files the entries; code adds the links. Approved by the author on two pages.
+  Read are all of the user's own pages under the topic (`Pet/food`), which are linked
+  at the top whatever the model says, the lines around a label in other notes, and the
+  parts of loose notes that were sorted into the topic.
+  A note without an entry is read once more for a short mention, in the words of the
+  note (66 → 79 of 88 notes of one topic; asking the first question again gave 2).
+  What is still without one is listed at the end. Entries and sections are
+  remembered; sections are named anew once there are half as many entries again.
+  `plain()` takes out what Logseq would act on: a copied `TODO` would turn up in the
+  user's task queries.
 - **Tried and dropped** (2026-12-31, author's notebook): PageRank instead of counting
   notes (diary days link out and nothing links back, so it lifts one-off labels); only
   sorting notes that contain a label's name (loses 42% of them); frequent words as
   extra candidates (65 of 235 accepted, no subject that wasn't there already).
 - **The panel shows the real prompts:** `topics::PROMPTS` holds the constants that
-  are sent, and a test fails if a prompt is missing there.
+  are sent, and a test fails if a prompt is missing there. `entries::PROMPTS` is served
+  too, but the panel doesn't show it yet.
 - **No CORS headers.** `/kb/generate` takes JSON only, so a website would need a
   preflight that never succeeds. The Logseq plugin doesn't need CORS: it uses
   `logseq.Request`, which runs in Logseq's main process.

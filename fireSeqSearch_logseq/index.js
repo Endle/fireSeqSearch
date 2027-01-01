@@ -171,7 +171,7 @@ function draw(view) {
   text('topic-more', view.topicMore)
   text('topic-error', view.topicError)
   bar('topic-bar', view.topicBar)
-  $('regenerate').disabled = !view.canRegenerate
+  $('regenerate').disabled = $('start-over').disabled = !view.canRegenerate
   $('open').disabled = !view.canOpen
 }
 
@@ -357,6 +357,7 @@ async function main() {
   $('settings').addEventListener('click', () => logseq.showSettingsUI())
   $('scan').addEventListener('click', () => ask('scan the notes', '/reindex', {}, 'text'))
   $('regenerate').addEventListener('click', () => ask('regenerate Topic', '/kb/generate', { page: 'Topic' }))
+  $('start-over').addEventListener('click', () => ask('start over', '/kb/generate', { page: 'Topic', start_over: true }))
   $('open').addEventListener('click', openTopic)
   $('prompts').addEventListener('toggle', showPrompts)
 
