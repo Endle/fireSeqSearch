@@ -42,9 +42,9 @@
      panel.follow({page})          on every page change, '' if it is not a page
      panel.refresh()               when a generated page was edited, or notes were added
      panel.server(status, view)    after every poll. status is the answer of GET /status, or 'down' or 'old';
-                                   view is describe(status, …) from index.js.
+                                   view is describe(status, …) from client.js.
                                    Nothing is redrawn unless something on the screen changed. */
-(function () {
+const fsqPanel = (function () {
 'use strict';
 
 const SEARCH_PAUSE = 450;
@@ -72,7 +72,7 @@ const han = s => /^[\u3400-\u9fff]/.test(s) ? 1 : 0;
 const byName = (a, b) => han(a.name) - han(b.name) || a.name.localeCompare(b.name, 'zh');
 
 
-window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
+return function (root, { source, host = {}, onview = () => {} }) {
   const S = {
     view: 'home', trail: [], opened: null, seen: new Set(), met: new Set(),
     via: null, q: '', hits: null, hitsFor: '', finding: false,
@@ -205,7 +205,7 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
     topic() {
       const T = S.topic; if (!T) return '<div class="fsq-scroll"><div class="fsq-say soft">Opening…</div></div>';
       const P = T.page, L = T.list, subs = !T.sub && T.subs || [];
-      const head = `<div class="fsq-tt"><div class="hd"><h2>${T.sub ? `<button class="nm" data-act="topic" data-name="${esc(T.name)}" data-k="parent" title="All notes of this topic">${esc(T.name)}</button> › ${esc(path(T.sub))}` : P ? `<button class="nm${P.title === S.opened ? ' here' : ''}" data-act="openpage" data-k="name" title="Show the page in Logseq">${esc(T.name)}</button>` : esc(T.name)}</h2><span class="sub">${plural(T.notes, 'note')}</span></div>${T.sub ? '' : pageBar(T)}</div>`;
+      const head = `<div class="fsq-tt"><div class="hd"><h2>${T.sub ? `<button class="nm" data-act="topic" data-name="${esc(T.name)}" data-k="parent" title="All notes of this topic">${esc(T.name)}</button> › ${esc(path(T.sub))}` : P ? `<button class="nm${P.title === S.opened ? ' here' : ''}" data-act="openpage" data-k="name" title="Show the page">${esc(T.name)}</button>` : esc(T.name)}</h2><span class="sub">${plural(T.notes, 'note')}</span></div>${T.sub ? '' : pageBar(T)}</div>`;
       const under = subs.length ? section('Sub-topics', T.name + '|subs', 'subs', 'notes', () => `<div class="fsq-subs">${subs.map(s => subRow(T.name, s)).join('')}</div>`) : '';
       const list = !L.length ? `<div class="fsq-say soft">${esc(T.empty || 'No notes in this topic.')}</div>` : P ? index(T) : byDate(L);
       return `${head}<div class="fsq-scroll">${under}${list}</div>`;
@@ -221,7 +221,7 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
         <section><h3>Notes</h3><div class="act"><div><p>${esc(v.notes)}</p>${p(v.notesMore)}</div><button class="btn" data-act="scan" data-k="scan"${/^Scanning/.test(v.notes) ? ' disabled' : ''}>Scan now</button></div>${v.notesBar ? bar(v.notesBar) : ''}${p(v.notesError)}</section>
         ${v.topic ? `<section><h3>Topic list</h3><p>${esc(v.topic)}</p>${v.topicBar ? bar(v.topicBar) : ''}${p(v.topicMore)}${p(v.topicError)}
           <div class="two">${listMade() ? `<button class="btn" data-act="make" data-k="make"${off}>Regenerate</button>${source.startOver ? `<button class="btn" data-act="over" data-k="over"${off}>Start over</button>` : ''}` : `<button class="btn" data-act="make" data-k="make"${off}>Make topic list</button>`}<button class="btn" data-act="openlist" data-k="openlist"${v.canOpen ? '' : ' disabled'}>Open page</button></div>
-          <p class="soft">${listMade() && source.startOver ? `Regenerate asks only about what changed. Start over forgets the earlier answers and takes ${takes()}. Both replace` : `Takes ${takes()}. It replaces`} the Topic page, your edits included. The old text is saved outside the graph.</p></section>
+          <p class="soft">${listMade() && source.startOver ? `Regenerate asks only about what changed. Start over forgets the earlier answers and takes ${takes()}. Both replace` : `Takes ${takes()}. It replaces`} the Topic page, your edits included. The old text is saved outside the notebook.</p></section>
         <section><details data-d="all"${S.open.has('all') ? ' open' : ''}><summary data-k="d-all">Prompts</summary>${!S.prompts ? p('Opening…') : `<p class="soft">What the chat model is told, in the order it is used. They can only be read here.</p>${S.prompts.map((q, i) => `<details data-d="${i}"${S.open.has('' + i) ? ' open' : ''}><summary data-k="d-${i}">${esc(q.step)}</summary><p class="soft">${esc(q.when)}</p><pre>${esc(q.text)}</pre></details>`).join('')}`}</details></section>` : ''}
         <section><h3>Server</h3><p>${esc(v.server)}</p>${p(v.notebook)}<button class="link" data-act="settings">Settings</button></section></div></div>`;
     },
@@ -234,7 +234,7 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
     if (m && isList(m)) return `<div class="fsq-lb"><p><b>${esc(m.step)}</b></p>${bar([m.done, m.total])}</div>`;
     if (queue().includes('Topic')) return `<div class="fsq-lb"><p><b>Waiting</b> for ${m ? esc(m.page) + ' to finish' : 'the chat model'}</p></div>`;
     if (failed) return `<div class="fsq-lb"><p>${esc(failed)}</p>${again('Try again')}</div>`;
-    return `<div class="fsq-lb"><p><button class="nm" data-act="openlist" data-k="openlist" title="Show the Topic page in Logseq">${plural(T.filter(t => t.kind !== 3).length, 'topic')}</button>${d ? `, made ${d === today() ? 'today at ' + t.slice(0, 5) : `${MONTHS[+d.slice(5, 7) - 1]} ${+d.slice(8)}, ${d.slice(0, 4)}`}` : ''}</p>${again('Regenerate')}</div>`;
+    return `<div class="fsq-lb"><p><button class="nm" data-act="openlist" data-k="openlist" title="Show the Topic page">${plural(T.filter(t => t.kind !== 3).length, 'topic')}</button>${d ? `, made ${d === today() ? 'today at ' + t.slice(0, 5) : `${MONTHS[+d.slice(5, 7) - 1]} ${+d.slice(8)}, ${d.slice(0, 4)}`}` : ''}</p>${again('Regenerate')}</div>`;
   }
   const section = (title, id, k, n, inner) => { const shut = S.folded.has(id);
     return `<section><h3 class="fsq-sec"><button data-act="fold" data-id="${esc(id)}" data-k="${k}" data-step tabindex="-1" aria-expanded="${!shut}">${ICON.fold}<span>${esc(title)}</span><small>${n}</small></button></h3>${shut ? '' : inner()}</section>`; };
@@ -247,7 +247,7 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
     if (queue().includes(T.name)) return `<div class="fsq-pb"><p><b>Waiting to be written</b></p><p class="soft">${m ? isList(m) ? 'The chat model is making the topic list first.' : `The chat model is writing ${esc(m.page)} first.` : chatDown() ? 'It starts when the chat model is back.' : 'It starts in a moment.'}</p></div>`;
     if (T.failed) return `<div class="fsq-pb"><p><b>The page wasn’t written.</b> ${esc(T.failed)}</p><p class="soft">${P ? 'The old page is unchanged.' : 'Nothing was changed.'}</p><div class="two">${write('Try again')}</div></div>`;
     if (!P) return `<div class="fsq-pb row"><p>${ICON.page}No page yet</p>${write('Make page')}${chatDown() && source.makePage ? `<p class="in">The chat model isn’t connected. ${fix}</p>` : ''}</div>`;
-    if (S.sure) return `<div class="fsq-pb"><p><b>Replace the ${plural(P.edited, 'line')} you edited?</b> The old text is saved outside the graph.</p><div class="two"><button class="btn main" data-act="replace" data-name="${k}" data-k="replace">Replace my edits</button><button class="btn" data-act="keep" data-k="keep">Keep them</button></div></div>`;
+    if (S.sure) return `<div class="fsq-pb"><p><b>Replace the ${plural(P.edited, 'line')} you edited?</b> The old text is saved outside the notebook.</p><div class="two"><button class="btn main" data-act="replace" data-name="${k}" data-k="replace">Replace my edits</button><button class="btn" data-act="keep" data-k="keep">Keep them</button></div></div>`;
     const left = rest(T).length, when = P.written === today() ? 'today' : `${MONTHS[+P.written.slice(5, 7) - 1]} ${+P.written.slice(8)}, ${P.written.slice(0, 4)}`;
     return `<div class="fsq-pb row made"><p>${ICON.page}<span>Written ${when}<br><b>${P.fresh ? plural(P.fresh, 'new note') + ' since' : 'Up to date'}</b>${P.edited ? `<br><small>You edited ${plural(P.edited, 'line')}</small>` : ''}${P.fixed ? `<br><small>${esc(P.fixed)}</small>` : ''}${left ? `<br><button class="link" data-act="rest" data-k="rest">${plural(left, 'note')} not on the page</button>` : ''}</span></p>${write('Regenerate')}${chatDown() && source.makePage && !P.fixed ? `<p class="in">The chat model isn’t connected. ${fix}</p>` : ''}</div>`;
   }
@@ -294,7 +294,8 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
   let drawn = '', pressed = false, later = false;
   const html = () => (shaded = false, blocked()) ? blockedScreen() : screens[S.view]();
   function render(o = {}) {
-    const old = scroller(), k = document.activeElement && root.contains(document.activeElement) ? document.activeElement.dataset.k || null : null;
+    const old = scroller(), active = root.getRootNode().activeElement;
+    const k = active && root.contains(active) ? active.dataset.k || null : null;
     if (old && main.dataset.v) scrolls[main.dataset.v] = old.scrollTop;
     const v = S.view === 'topic' ? `topic:${S.topic && S.topic.name}:${S.topic && S.topic.sub || ''}:${!!(S.topic && S.topic.page)}` : S.view;
     main.querySelectorAll('details[data-d]').forEach(d => d.open ? S.open.add(d.dataset.d) : S.open.delete(d.dataset.d));   // its toggle event may still be on the way
@@ -308,7 +309,7 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
     if (k) {                 // the focused button may be gone or off now: stay close by, and never leave the panel
       const by = x => [...main.querySelectorAll('[data-k]')].find(e => e.dataset.k === x && !e.disabled), name = k.slice(2);
       const e = by(k) || (k === 'keep' || k === 'replace' ? S.topic && by('w-' + S.topic.name) : k.startsWith('w-') && by('t-' + name)) || root;
-      if (e !== document.activeElement) e === root ? root.focus({ preventScroll: true }) : focus(e);
+      if (e !== root.getRootNode().activeElement) e === root ? root.focus({ preventScroll: true }) : focus(e);
     }
     upBtn.hidden = S.view === 'home'; closeBtn.hidden = S.view !== 'home';
     clearBtn.hidden = !input.value;
@@ -421,7 +422,7 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
   }, true);
   /* A click has to land on the button it started on, so a poll never redraws under a pressed button. */
   root.addEventListener('pointerdown', () => pressed = true, true);
-  for (const t of ['pointerup', 'pointercancel']) addEventListener(t, () => { if (pressed) setTimeout(() => { pressed = false; if (later) render(); }); });
+  for (const t of ['pointerup', 'pointercancel']) addEventListener(t, () => { if (pressed) setTimeout(() => { pressed = false; if (later) render(); }); }, { signal: host.signal });
 
   /* ---------- the field ---------- */
   input.addEventListener('input', () => {

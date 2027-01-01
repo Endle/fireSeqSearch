@@ -168,6 +168,106 @@ fn usable_entries(entries: &[String]) -> bool {
     !entries.is_empty() && entries.iter().all(is_entry)
 }
 
+/// Cheap checks on details that the model sometimes changes when shortening
+/// a passage. Never borrow an amount from another passage in the batch.
+fn supported(entry: &str, source: &str, title: &str, topic: &str) -> bool {
+    lazy_static! {
+        static ref HAN: Regex = Regex::new(r"\p{Han}").unwrap();
+        static ref MONEY: Regex = Regex::new(r"[$€£¥]\s*\d+(?:[,.]\d+)*").unwrap();
+        static ref SHARE: Regex = Regex::new(r"(?i)\b(each|apiece|per person|per head)\b").unwrap();
+    }
+    if entry.eq_ignore_ascii_case(topic) || entry.eq_ignore_ascii_case(title)
+        || entry.chars().count() > MAX_ENTRY_CHARS || entry.ends_with([':', '：'])
+        || (HAN.is_match(entry) && !HAN.is_match(source) && !HAN.is_match(title)) {
+        return false;
+    }
+    let amount = |s: &str| s.strip_suffix(".00").unwrap_or(s).replace(' ', "");
+    for value in MONEY.find_iter(entry) {
+        let same = |m: regex::Match| amount(m.as_str()) == amount(value.as_str());
+        if !MONEY.find_iter(source).any(same) {
+            return false;
+        }
+        if SHARE.is_match(entry) && !source.split(['\n', '/', ';']).any(|l| SHARE.is_match(l) && MONEY.find_iter(l).any(same)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// If a short sentence about a plan was compressed into a statement of fact,
+/// prefer the author's wording. Require a close match within that one sentence.
+fn preserve_plan(entry: &str, passage: &str) -> String {
+    lazy_static! {
+        static ref PLAN: Regex = Regex::new(r"(?i)\b(going to|will|plans? to|planning to|intend to|hope to)\b").unwrap();
+    }
+    if !PLAN.is_match(passage) || PLAN.is_match(entry) {
+        return entry.to_string();
+    }
+    let words = |s: &str| s.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 3)
+        .map(str::to_lowercase).collect::<HashSet<_>>();
+    let terms = words(entry);
+    for sentence in passage.split(" / ").flat_map(|l| l.split(". ")) {
+        if PLAN.is_match(sentence) && sentence.split_whitespace().count() <= 12 && sentence.chars().count() <= MAX_ENTRY_CHARS {
+            let shared = terms.intersection(&words(sentence)).count();
+            if shared >= 2 && 3 * shared >= 2 * terms.len() {
+                if let Some(quote) = plain(sentence, "") {
+                    return quote;
+                }
+            }
+        }
+    }
+    entry.to_string()
+}
+
+/// Keep small fragments with the context they were read from. The separator
+/// makes no claim about chronology or cause. Never join across passages.
+fn compact_passage(entries: &[String], source: &str) -> Vec<String> {
+    let mut rows = Vec::<String>::new();
+    for entry in entries {
+        let entry = entry.strip_prefix("[x] ").or_else(|| entry.strip_prefix("[X] ")).unwrap_or(entry);
+        let entry = preserve_plan(entry, source);
+        if let Some(last) = rows.last_mut() {
+            let n = last.split_whitespace().count();
+            let m = entry.split_whitespace().count();
+            if n.min(m) <= 5 && n + m <= 12 && last.chars().count() + entry.chars().count() + 3 <= MAX_ENTRY_CHARS {
+                last.push_str(" · ");
+                last.push_str(&entry);
+                continue;
+            }
+        }
+        rows.push(entry);
+    }
+    rows
+}
+
+/// Combining can drop a condition from an otherwise verbatim entry. Only
+/// restore it when removing that clause reproduces the exact shorter wording.
+fn keep_condition<'a>(entry: &'a str, originals: &[&'a str]) -> &'a str {
+    lazy_static! {
+        static ref CONDITION: Regex = Regex::new(r"(?i) (?:only )?(?:if|unless|provided that)\b[^:;,·]*").unwrap();
+    }
+    originals.iter().copied().find(|s| CONDITION.replace(s, "").eq_ignore_ascii_case(entry)).unwrap_or(entry)
+}
+
+/// The same purchase may start or end with its date. Preserve word order,
+/// currency, cents and who paid. Never reorder a sequence of dates or amounts.
+fn wording_key(entry: &str) -> String {
+    lazy_static! {
+        static ref WHOLE: Regex = Regex::new(r"([$€£¥]\d+)\.00\b").unwrap();
+        static ref DATE: Regex = Regex::new(r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec) \d{1,2}\b").unwrap();
+    }
+    let key = entry.to_lowercase().replace(": ", " ").replace(", ", " ");
+    let key = WHOLE.replace_all(&key, "$1").into_owned();
+    if key.matches(['$', '€', '£', '¥']).count() == 1 {
+        let mut dates = DATE.find_iter(&key);
+        if let (Some(date), None) = (dates.next(), dates.next()) {
+            let rest = DATE.replace(&key, "").split_whitespace().collect::<Vec<_>>().join(" ");
+            return format!("{} {rest}", date.as_str());
+        }
+    }
+    key
+}
+
 /// Evenly spread, so that the names fit the end of a long list as well.
 fn sample<S: AsRef<str>>(entries: &[S]) -> String {
     let size: usize = entries.iter().map(|e| e.as_ref().chars().count() + 1).sum();
@@ -186,32 +286,65 @@ impl<A: Ask> Writer<'_, A> {
         known.mentions.retain(|k, _| keys.contains(k.as_str()));
 
         let all: Vec<&Passage> = passages.iter().collect();
-        self.read("Reading its notes", ENTRIES, &all, &mut known.entries).await?;
+        let prompt = if self.c.obsidian { VAULT_ENTRIES } else { ENTRIES };
+        self.read("Reading its notes", prompt, &all, &mut known.entries).await?;
         // A lone "pet food pickup" among ten other to-dos is easily passed over. So a
         // note that gave nothing is read again, for a short mention only.
         let own = self.c.own_pages(self.t);
         let has_entry = |p: &&Passage| known.entries.get(&p.key).is_some_and(|e| !e.is_empty());
         let spoken: BTreeSet<usize> = all.iter().copied().filter(has_entry).map(|p| p.note).chain(own.iter().copied()).collect();
         let silent: Vec<&Passage> = all.iter().copied().filter(|p| !spoken.contains(&p.note)).collect();
+        if self.c.obsidian {
+            for p in all.iter().filter(|p| spoken.contains(&p.note)) {
+                known.mentions.remove(&p.key);
+            }
+        }
         self.read("Looking for short mentions", MENTIONS, &silent, &mut known.mentions).await?;
 
-        let mut said: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
+        let mut by_note = BTreeMap::<usize, Vec<String>>::new();
+        let mut leads = BTreeMap::<usize, Vec<String>>::new();
         for p in &passages {
-            for e in [&known.entries, &known.mentions].into_iter().filter_map(|m| m.get(&p.key)).flatten() {
-                let entries = said.entry(p.note).or_default();
-                if !entries.contains(&e.as_str()) && !says_none(e) {
+            for answers in [&known.entries, &known.mentions].into_iter().filter_map(|m| m.get(&p.key)) {
+                let rows = if self.c.obsidian { compact_passage(answers, p.text) } else { answers.clone() };
+                if self.c.obsidian && own.contains(&p.note) && super::obsidian::depth(p.text, 0) <= 6 {
+                    if let Some(first) = rows.first() {
+                        leads.entry(p.note).or_default().push(first.clone());
+                    }
+                }
+                for e in rows {
+                    let entries = by_note.entry(p.note).or_default();
+                    if entries.contains(&e) || says_none(&e) {
+                        continue;
+                    }
                     entries.push(e);
                 }
             }
         }
+        // When a regular page has exactly enough headings to fill its budget,
+        // take each section's lead instead of losing entire sections in a rewrite.
+        for (n, first) in leads {
+            if first.len() == MAX_ENTRIES_PER_PAGE && by_note[&n].len() > MAX_ENTRIES_PER_PAGE
+                && !self.c.is_clipped(n) && !self.c.is_log(n) {
+                by_note.insert(n, first);
+            }
+        }
+        let mut said: BTreeMap<usize, Vec<&str>> = by_note.iter()
+            .map(|(&n, entries)| (n, entries.iter().map(String::as_str).collect())).collect();
         let combined = self.combine(&said, &mut known.combined).await?;
         for (n, entries) in &combined {
-            said.insert(*n, entries.iter().map(String::as_str).collect());
+            let rows = entries.iter().map(|e| {
+                if self.c.obsidian { keep_condition(e, &said[n]) } else { e.as_str() }
+            }).collect();
+            said.insert(*n, rows);
         }
         // Two notes can say the same.
         let mut found: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
+        let mut wording = BTreeMap::new();
         for (n, entries) in &said {
             for e in entries {
+                let e = if self.c.obsidian {
+                    *wording.entry(wording_key(e)).or_insert(*e)
+                } else { *e };
                 found.entry(e).or_default().insert(*n);
             }
         }
@@ -274,10 +407,17 @@ impl<A: Ask> Writer<'_, A> {
             .replace("{topic}", &self.t.name)
             .replace("{about}", self.t.about.trim_end_matches('.'))
             .replace("{also}", &also);
-        // The model sometimes skips a passage: ask again, once.
-        for _ in 0..2 {
+        let valid = |p: &Passage, e: &str| !self.c.obsidian || supported(e, p.text, self.c.title(p.note), &self.t.name);
+        for p in passages {
+            if known.get(&p.key).is_some_and(|entries| entries.iter().any(|e| !valid(p, e))) {
+                known.remove(&p.key);
+            }
+        }
+        // Retry skipped or unsupported answers in smaller batches.
+        for attempt in 0..2 {
+            let size = if self.c.obsidian && attempt > 0 { PASSAGE_BATCH / 2 } else { PASSAGE_BATCH };
             let todo: Vec<&&Passage> = passages.iter().filter(|p| !known.contains_key(&p.key)).collect();
-            let batches: Vec<_> = todo.chunks(PASSAGE_BATCH).collect();
+            let batches: Vec<_> = todo.chunks(size).collect();
             for (b, batch) in batches.iter().enumerate() {
                 (self.progress)(step, b, batches.len());
                 let texts: Vec<String> = batch
@@ -293,6 +433,12 @@ impl<A: Ask> Writer<'_, A> {
                         if !entries.contains(&e) && entries.len() < MAX_ENTRIES_PER_PASSAGE {
                             entries.push(e);
                         }
+                    }
+                    if entries.iter().any(|e| !valid(p, e)) {
+                        if attempt == 0 {
+                            continue;
+                        }
+                        entries.retain(|e| valid(p, e));
                     }
                     known.insert(p.key.clone(), entries);
                 }
@@ -321,12 +467,19 @@ impl<A: Ask> Writer<'_, A> {
             .filter(|(n, entries)| entries.len() > limit(**n).0)
             .map(|(n, entries)| (*n, entries.as_slice(), key(*n, entries)))
             .collect();
-        known.retain(|k, e| many.iter().any(|m| m.2 == *k && usable_entries(e)));
+        let valid = |n: usize, input: &[&str], output: &[String]| {
+            usable_entries(output) && (!self.c.obsidian || {
+                let source = input.join("\n");
+                output.iter().all(|e| supported(e, &source, self.c.title(n), &self.t.name))
+            })
+        };
+        known.retain(|k, e| many.iter().any(|m| m.2 == *k && valid(m.0, m.1, e)));
         let todo: Vec<_> = many.iter().filter(|m| !known.contains_key(&m.2)).collect();
         for (i, (n, entries, key)) in todo.iter().enumerate() {
             (self.progress)("Combining the entries of long notes", i, todo.len());
             let (max, kind) = limit(*n);
-            let system = COMBINE
+            let prompt = if self.c.obsidian { VAULT_COMBINE } else { COMBINE };
+            let system = prompt
                 .replace("{kind}", kind)
                 .replace("{max}", &max.to_string())
                 .replace("{topic}", &self.t.name)
@@ -341,7 +494,7 @@ impl<A: Ask> Writer<'_, A> {
                         fewer.push(e);
                     }
                 }
-                if usable_entries(&fewer) {
+                if valid(*n, entries, &fewer) {
                     fewer.truncate(max);
                     known.insert(key.clone(), fewer);
                     break;
@@ -443,6 +596,17 @@ impl<A: Ask> Writer<'_, A> {
 
 // ---------------------------------------------------------------- the prompts
 
+const VAULT_ENTRIES: &str = r#"Make a searchable index of private notes about "{topic}": {about}.{also}
+Read each numbered passage independently. Write one short entry for what it says about "{topic}". For several distinct events or facts you may write up to 3. Keep related details in a single entry. Use only facts explicitly in that passage, in its own language and words. For English notes write only English. Ignore folder paths and tags.
+Each entry is 3 to 12 words. Name the specific item, person or place and the detail to look up. Copy ordered routes with arrows intact. Keep dates with plans, exact amounts with the item and whose share or result it is. Distinguish prices seen from purchases. Keep future plans, conditions and uncertainty explicit. Express unchecked tasks as plans. Omit checkbox symbols. Never infer sequence, causes, equal shares or totals. Write None if there is nothing specific.
+Output exactly one line per passage, number => entries separated by ";". No explanations.
+1 => first entry; second entry
+2 => None"#;
+
+const VAULT_COMBINE: &str = r#"Write at most {max} index entries for one note, "{title}", about "{topic}". {kind}
+Use the language of the supplied entries. For English entries write only English. Keep distinct events and searchable details, especially names, dates, amounts and whose share or result it is. Preserve any route with arrows in its original order. Keep planned and conditional actions distinct from completed events. Use only the supplied facts. Never calculate, infer relationships or merge different people's results. Drop repetition and generic labels. Each entry should be 3 to 12 words.
+One entry per line, no commentary."#;
+
 const ENTRIES: &str = r#"You make the index of one person's private notes, like the index at the back of a book. This part is about "{topic}": {about}.{also}
 For each numbered passage, write index entries for what it says about this topic. An entry names the thing and what is said about it, in 3 to 12 words, for example "剑星：画面晃动" or "Costco card: price after renewal". Use the language and the names of the passage. Do not judge the writer, do not give advice, and do not add anything that is not in the passage. At most 3 entries for one passage, the most specific ones. Leave out everything that is not about "{topic}". If nothing in the passage is, write None.
 Output one line per passage and nothing else: the number, "=>", and the entries separated by ";". For example:
@@ -473,19 +637,59 @@ const FILE_ENTRIES: &str = r#"File each numbered entry of a page about "{topic}"
 A section holds only what its name says: file an entry there only if somebody who looks for it would open that section. Write "Other" for all the rest, even if that is many. Output one line per entry and nothing else, in the form: number => section"#;
 
 /// All of them, in the order they are used. A later run asks only about what is new.
-pub const PROMPTS: [Prompt; 5] = [
-    Prompt { step: "Write the entries", when: "For what the notes of the topic say, 8 passages of about 600 characters at a time.", text: ENTRIES },
+pub const PROMPTS: [Prompt; 5] = prompts(ENTRIES, COMBINE);
+pub const VAULT_PROMPTS: [Prompt; 5] = prompts(VAULT_ENTRIES, VAULT_COMBINE);
+
+const fn prompts(entries: &'static str, combine: &'static str) -> [Prompt; 5] {
+    [
+    Prompt { step: "Write the entries", when: "For what the notes of the topic say, 8 passages of about 600 characters at a time.", text: entries },
     Prompt { step: "Look for short mentions", when: "For the notes that gave no entry, 8 passages at a time.", text: MENTIONS },
-    Prompt { step: "Combine the entries of long notes", when: "For each page with more than 3 entries, each article or paper with more than 1, each diary day with more than 6, and each page that lists things by date with more than 12.", text: COMBINE },
+    Prompt { step: "Combine the entries of long notes", when: "For each page with more than 3 entries, each article or paper with more than 1, each diary day with more than 6, and each page that lists things by date with more than 12.", text: combine },
     Prompt { step: "Name the sections", when: "Once, with the entries, and once more for each section with more than 30 of them.", text: SECTIONS },
     Prompt { step: "File the entries", when: "For all entries, 25 at a time.", text: FILE_ENTRIES },
-];
+    ]
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::knowledge_base::topics;
     use std::sync::Mutex;
+
+    #[test]
+    fn equivalent_wordings_keep_conditions_people_and_cents_distinct() {
+        let original = "Jan 9 plan if needed: buy oranges";
+        assert_eq!(keep_condition("Jan 9 plan: buy oranges", &[original]), original);
+        assert_eq!(keep_condition("Jan 9 plan: buy tea", &[original]), "Jan 9 plan: buy tea");
+        assert_eq!(wording_key("Paid $13.00"), wording_key("Paid $13"));
+        assert_eq!(wording_key("Dec 13 bought machine for $338.99"), wording_key("Bought machine Dec 13 for $338.99"));
+        assert_ne!(wording_key("Paid $13.01"), wording_key("Paid $13"));
+        assert_ne!(wording_key("Mei paid Jules $13"), wording_key("Jules paid Mei $13"));
+        assert_ne!(wording_key("Dec 13 paid $13"), wording_key("Dec 15 paid $13"));
+    }
+
+    #[test]
+    fn compact_vault_fragments_keep_plans_and_amounts_in_context() {
+        let sentence = "The first scarecrow is going to be called Glove.";
+        assert_eq!(preserve_plan("first scarecrow named Glove", sentence), sentence.trim_end_matches('.'));
+        assert_eq!(preserve_plan("Already named Cedar Farm", sentence), "Already named Cedar Farm");
+        assert_eq!(compact_passage(&["Ordered NS2 bundle".into(), "$790.99 with game".into()], "Ordered NS2 bundle $790.99 with game"),
+            ["Ordered NS2 bundle · $790.99 with game"]);
+    }
+
+    #[test]
+    fn vault_entries_must_keep_amounts_shares_and_source_language() {
+        let check = |entry, source| supported(entry, source, "Shop/Log", "Shop");
+        let bill = "Rice and oats, $50.00. My share was $33.00.";
+        assert!(check("My share $33", bill));
+        assert!(!check("Rice and oats $33 each", bill));
+        assert!(!check("Rice $3", bill));
+        assert!(!check("Shop/Log", bill));
+        assert!(!check("大米 $50", bill));
+        assert!(check("大米 $50", "大米 $50.00"));
+        assert!(check("Room $90 each", "Two rooms, $90 per person"));
+        assert!(!check("Room $90 each", "Room $90\nBreakfast $15 each"));
+    }
 
     fn day(i: usize, body: &str) -> (String, String) {
         (format!("journals/2025_{:02}_{:02}.md", i / 28 + 1, i % 28 + 1), body.to_string())
@@ -523,14 +727,16 @@ mod tests {
     impl Ask for Script {
         async fn ask(&self, system: &str, user: &str, _: u32) -> Result<String, String> {
             // What `/kb/prompts` shows is what is asked.
-            let shown = topics::PROMPTS.iter().chain(&PROMPTS).any(|p| p.text.starts_with(&system[..40]));
+            let shown = topics::PROMPTS.iter().chain(&PROMPTS).chain(&VAULT_PROMPTS).any(|p| p.text.starts_with(&system[..40]));
             assert!(shown, "not in PROMPTS: {}", &system[..40]);
             self.asked.lock().unwrap().push((system.to_string(), user.to_string()));
             let numbered = |f: &dyn Fn(&str) -> String| {
                 let line = |(k, l): (usize, &str)| format!("{} => {}", k + 1, f(l.split_once(". ").unwrap().1));
                 user.lines().filter(|l| !l.is_empty()).enumerate().map(line).collect::<Vec<_>>().join("\n")
             };
-            Ok(if system.starts_with(&ENTRIES[..40]) {
+            Ok(if system.starts_with(&VAULT_ENTRIES[..40]) {
+                numbered(&|l| if l.contains("other") { "Mei received $13".into() } else { "My share $33".into() })
+            } else if system.starts_with(&ENTRIES[..40]) {
                 numbered(&|l| {
                     let text = l.split_once(") ").unwrap().1;
                     if text.contains("silent") || text.contains("brief") { "None".into() } else { format!("Pet: {}", text.replace(';', ",")) }
@@ -575,6 +781,42 @@ mod tests {
         let c = Corpus::from_notes(files.iter().cloned());
         let list = topics::build(&c, s, memory, &|_, _, _| {}).await.unwrap();
         write(&c, &list, "Pet", s, memory, &|_, _, _| {}).await.unwrap().unwrap()
+    }
+
+    #[test]
+    fn prompts_match_the_notebook() {
+        assert_eq!(VAULT_PROMPTS[0].text, VAULT_ENTRIES);
+        assert_eq!(VAULT_PROMPTS[2].text, VAULT_COMBINE);
+        assert_eq!(PROMPTS[0].text, ENTRIES);
+        assert_eq!(PROMPTS[2].text, COMBINE);
+    }
+
+    #[tokio::test]
+    async fn recheck_cached_vault_entries_and_merge_wording_without_losing_sources() {
+        let root = tempfile::tempdir().unwrap();
+        for i in 0..5 {
+            let line = if i == 4 { "[[Shop]] other receipt, Mei received $13" } else { "[[Shop]] my share $33.00" };
+            std::fs::write(root.path().join(format!("bill{i}.md")), line).unwrap();
+        }
+        let c = Corpus::read(root.path(), &crate::note_intake::NotebookSoftware::Obsidian).unwrap();
+        let memory: Memory = serde_json::from_str(r#"{"model":"m","topics":[{"name":"Shop","about":"","kind":"Record","labels":["Shop"],"described_at":5}],"left":[],"lists":{},"texts":{}}"#).unwrap();
+        let topics = c.recall(&memory);
+        let passages = c.passages(&topics[0]);
+        let mut known = KnownPage::default();
+        for (n, p) in &passages[..2] {
+            let entry = if *n == 0 { "My share $33 each" } else { "my share: $33" };
+            known.entries.insert(text_key(c.title(*n), p), vec![entry.into()]);
+        }
+        let llm = Script::default();
+        let writer = Writer { c: &c, t: &topics[0], llm: &llm, progress: &|_, _, _| {} };
+        let page = writer.run(&passages, &mut known).await.unwrap();
+        assert_eq!((page.entries, page.reached), (2, 5));
+        assert!(!page.body.contains("each"));
+        assert!(page.body.contains("My share $33 [[bill0]] [[bill1]] [[bill2]] [[bill3]]"));
+        assert!(page.body.contains("Mei received $13 [[bill4]]"));
+        let count = llm.asked.lock().unwrap().len();
+        assert_eq!(writer.run(&passages, &mut known).await.unwrap().body, page.body);
+        assert_eq!(llm.asked.lock().unwrap().len(), count);
     }
 
     #[test]

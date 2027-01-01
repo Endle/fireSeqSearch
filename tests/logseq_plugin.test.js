@@ -7,7 +7,7 @@ const path = require('node:path')
 const vm = require('node:vm')
 
 const DIR = path.join(__dirname, '../fireSeqSearch_logseq')
-const CODE = fs.readFileSync(path.join(DIR, 'index.js'), 'utf8')
+const CODE = ['client.js', 'index.js'].map(f => fs.readFileSync(path.join(DIR, f), 'utf8')).join('\n')
 const SERVER = 'http://127.0.0.1:3030'
 const NOW = 1_800_000_000
 

@@ -18,7 +18,7 @@ use fire_seq_search_server::note_intake::NotebookSoftware::*;
 #[derive(Parser)]
 #[command(author, version)]
 #[command(
-    about = "Server for fireSeqSearch: hosting logseq notebooks at 127.0.0.1",
+    about = "Local search and topic pages for Logseq and Obsidian notebooks",
     long_about = None
 )]
 struct Cli {
@@ -32,7 +32,7 @@ struct Cli {
     notebook_name: Option<String>,
 
     /// Which note app the vault belongs to; selects the dialect-aware walker,
-    /// chunker, and URI generator.
+    /// chunker, URI generator and knowledge base format.
     #[arg(long, value_enum, default_value_t = NotebookFlavour::Logseq, help_heading = "Notebook")]
     notebook: NotebookFlavour,
 
@@ -272,9 +272,7 @@ async fn main() {
     }
     tokio::spawn(indexer.run());
     engine.indexer = Some(indexer_handle.clone());
-    if knowledge_base::supported(&engine.server_info.software) {
-        engine.kb = Some(Arc::new(knowledge_base::KbJob::new(&db_path)));
-    }
+    engine.kb = Some(Arc::new(knowledge_base::KbJob::new(&db_path)));
 
     let engine_arc = Arc::new(engine);
     let backend_for_destructor = backend.clone();
@@ -424,23 +422,26 @@ fn resolve_db_path(db_path_arg: &Option<String>, notebook_name: &str) -> PathBuf
 }
 
 fn build_server_info(args: &Cli) -> ServerInformation {
+    // The desktop panel checks the full vault path, even for two vaults
+    // with the same name. Resolve a relative command-line path here.
+    let path = PathBuf::from(&args.notebook_path);
+    let notebook_path = match args.notebook {
+        NotebookFlavour::Obsidian => path.canonicalize().unwrap_or(path),
+        NotebookFlavour::Logseq => path,
+    };
     let notebook_name = match &args.notebook_name {
         Some(x) => x.clone(),
         None => {
-            let chunks: Vec<&str> = args.notebook_path.split('/').collect();
-            let guess: &str = chunks.last().unwrap();
+            let guess = notebook_path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
             info!("fire_seq_search guess the notebook name is {}", guess);
             String::from(guess)
         }
     };
     let host: String = args.host.clone().unwrap_or_else(|| "127.0.0.1:3030".to_string());
     let software = args.notebook.into();
-    let mut capabilities = vec!["query".to_string(), "ask".to_string(), "status".to_string()];
-    if knowledge_base::supported(&software) {
-        capabilities.push("kb".to_string());
-    }
+    let capabilities = vec!["query".to_string(), "ask".to_string(), "status".to_string(), "kb".to_string()];
     ServerInformation {
-        notebook_path: args.notebook_path.clone(),
+        notebook_path: notebook_path.to_string_lossy().into_owned(),
         notebook_name,
         enable_journal_query: args.enable_journal_query,
         show_top_hits: args.show_top_hits,
@@ -567,6 +568,16 @@ mod tests {
     fn preset_unknown_name_errors() {
         let err = parse_chat_preset("vllm:x").unwrap_err();
         assert!(err.contains("unknown chat preset"), "got {}", err);
+    }
+
+    #[test]
+    fn obsidian_advertises_topics_and_identifies_the_vault_by_path() {
+        let args = Cli::parse_from(["server", "--notebook", "obsidian", "--notebook-path", "src/"]);
+        let info = build_server_info(&args);
+        assert_eq!(info.software, Obsidian);
+        assert!(info.capabilities.iter().any(|c| c == "kb"));
+        assert_eq!(info.notebook_name, "src");
+        assert_eq!(PathBuf::from(info.notebook_path), PathBuf::from("src").canonicalize().unwrap());
     }
 
     #[test]

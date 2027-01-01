@@ -32,7 +32,7 @@ as an entry point to them. Search itself needs no chat model.
   `GET /kb/topics/:name` — the notes of a topic with what they say about it, and its page
   as sections and entries. With `?sub=Cruise`, only the notes of that sub-topic. Both are
   worked out from the notes as they are now (`view.rs`), without asking the model.
-  Logseq only; advertised as the `kb` capability.
+  Both Logseq and Obsidian advertise the `kb` capability.
 - `POST /highlight` — dormant; kept as scaffolding for a future "explain this
   card" action.
 
@@ -137,9 +137,11 @@ as an entry point to them. Search itself needs no chat model.
 
 ### Knowledge base (LLM-written pages, `src/knowledge_base/`)
 
-- **The server only ever writes** `pages/fireSeqSearchKnowledgeBase…/<page>` in
-  the graph. A request can only name `Topic` or a topic in the memory file
-  (`KbJob::find`), never a path.
+- **Generated pages** go only in the `fireSeqSearchKnowledgeBase` namespace in
+  Logseq's `pages/` or in the vault's root `fireSeqSearchKnowledgeBase/` folder.
+  Obsidian pages use YAML properties, Markdown headings and vault-relative wikilinks.
+  Obsidian topic generation skips the configured templates folder. A request can
+  only name `Topic` or a topic in the memory file (`KbJob::find`), never a path.
 - **A topic's page is only replaced if it has `fsq-entries`.** The author's Food, Games
   and Travel pages come from a prototype and are corrected by hand.
 - **Generate = force regenerate.** The page is replaced, hand edits included. The
@@ -238,8 +240,8 @@ as an entry point to them. Search itself needs no chat model.
   are sent, and a test fails if a prompt is missing there. `entries::PROMPTS` is served
   and shown too.
 - **No CORS headers.** `/kb/generate` takes JSON only, so a website would need a
-  preflight that never succeeds. The Logseq plugin doesn't need CORS: it uses
-  `logseq.Request`, which runs in Logseq's main process.
+  preflight that never succeeds. The plugins use `logseq.Request` and Obsidian's
+  `requestUrl` to make requests outside the browser.
 
 ## Don't propose these
 
@@ -267,18 +269,22 @@ as an entry point to them. Search itself needs no chat model.
 - Browser extension: `fireSeqSearch_addon/main.js`
 - Knowledge base: `fire_seq_search_server/src/knowledge_base/`
 - `/status`: `fire_seq_search_server/src/http_client/status.rs`
-- Logseq plugin (side panel): `fireSeqSearch_logseq/`. `panel.js` and `panel.css` draw
-  it and come from the author's design: don't redraw them. They know nothing of
-  Logseq or the server; `index.js` connects them (`source`, `host`), and its `describe()`
-  turns `/status` into words and is pure.
-  Logseq's `Request` doesn't reject on an error status, only if the reply is not JSON, so an
-  endpoint for the plugin should refuse without a JSON body. Plain JS, no build step. Test with
-  `node --test tests/logseq_plugin.test.js`
+- Side panels share `fireSeqSearch_logseq/panel.js` and `panel.css` from the
+  author's design. Don't redraw them. `client.js` connects the panel to the server,
+  and its pure `describe()` turns `/status` into words. Each plugin's `index.js`
+  supplies platform-specific navigation and HTTP requests.
+- Logseq loads the scripts directly. Its `Request` doesn't reject on an error status,
+  only if the reply is not JSON, so an endpoint for the plugin should refuse without
+  a JSON body.
+- Obsidian desktop loads the bundle from `python3 fireSeqSearch_obsidian/build.py`.
+  See the README for installation. Test both with `node --test tests/*plugin.test.js`.
 
 ## Running
 
 - **Logseq:** `bash tests/run_logseq.sh` (defaults to `~/logseq`; override with
   `FIRE_SEQ_LOGSEQ_PATH`)
+- **Obsidian on Mac:** `bash run.sh obsidian` defaults to `../mock-obsidian-notes/mock`.
+  Pass a vault path after `obsidian` or set `FIRE_SEQ_OBSIDIAN_PATH`.
 - **Mac (Apple Silicon):** `bash run.sh` runs Qwen4-35B-A3B (UD-IQ2_S, ~14 GB of memory)
   and bge-m3 on a Metal `llama-server`. Paths are set by environment variables or in
   `run.local.env` (not committed), see the top of the script. Use a bge-m3 GGUF: on an M5
