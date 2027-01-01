@@ -11,6 +11,8 @@ name: Live LLM Backends
 #     /v1/embeddings. The only workflow that proves the *published* artifact boots
 #     and embeds on a clean machine — a bad pin, a rejected llama.cpp arg, or a dim
 #     change fails here even though every unit test passes.
+#     Then the whole server with it, started as a user would: tests/obsidian_smoke.sh
+#     indexes and searches a small vault. Only the chat model is a stand-in.
 #   ollama-live — the OpenAI-compat wire format (embedding, chat, streaming chat,
 #     the LlmFlavor::Ollama shim) against a real Ollama server.
 
@@ -42,7 +44,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-14]
+        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
 
@@ -72,13 +74,28 @@ jobs:
         # long CPU embed doesn't race anything.
         run: cargo test --locked --test llamafile_embed_live -- --nocapture
 
+      - name: Start the server with the real bge-m3 and search a small vault
+        env:
+          CHAT_ENDPOINT: http://127.0.0.1:8091
+          CHAT_FLAVOUR: llama-server
+          CHAT_MODEL_NAME: stand-in
+          # The stand-in needs no time to write summaries.
+          FSQ_SUMMARY_GRACE: "5"
+        run: |
+          fire_seq_search_server/tests/stand_in_llama_server.py --port 8091 &
+          bash tests/obsidian_smoke.sh
+
+      - name: Show the logs on failure
+        if: failure()
+        run: tail -n 60 tests/fixtures/server.log "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"/fire_seq_search.embed.std*.log || true
+
   ollama-live:
     name: ollama-live (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-14]
+        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
 
