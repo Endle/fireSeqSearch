@@ -32,7 +32,7 @@ as an entry point to them. Search itself needs no chat model.
   `GET /kb/topics/:name` — the notes of a topic with what they say about it, and its page
   as sections and entries. With `?sub=Cruise`, only the notes of that sub-topic. Both are
   worked out from the notes as they are now (`view.rs`), without asking the model.
-  Logseq only; advertised as the `kb` capability.
+  Both Logseq and Obsidian advertise the `kb` capability.
 - `POST /highlight` — dormant; kept as scaffolding for a future "explain this
   card" action.
 
@@ -137,9 +137,17 @@ as an entry point to them. Search itself needs no chat model.
 
 ### Knowledge base (LLM-written pages, `src/knowledge_base/`)
 
-- **The server only ever writes** `pages/fireSeqSearchKnowledgeBase…/<page>` in
-  the graph. A request can only name `Topic` or a topic in the memory file
-  (`KbJob::find`), never a path.
+- **Generated pages** go only in the `fireSeqSearchKnowledgeBase` namespace in
+  Logseq's `pages/` or in the vault's root `fireSeqSearchKnowledgeBase/` folder.
+  Obsidian pages use YAML properties, Markdown headings and vault-relative wikilinks.
+  Obsidian topic generation skips the configured templates folder. A request can
+  only name `Topic` or a topic in the memory file (`KbJob::find`), never a path.
+- **One form inside, two outside.** Pages are made, merged with the user's edits and read
+  for the panel as Logseq outlines. `obsidian::outline` turns a page of a vault into one and
+  `obsidian::markdown` turns it back; no other code knows how a vault's page looks. What the
+  user can write only in Markdown (paragraphs, tables, numbered lists, `###`) is a block
+  with `NO_BULLET` in front there. Obsidian indents with tabs and the server with four
+  spaces, so count columns.
 - **A topic's page is only replaced if it has `fsq-entries`.** The author's Food, Games
   and Travel pages come from a prototype and are corrected by hand.
 - **Generate = force regenerate.** `Topic` is replaced, hand edits included. The
@@ -151,8 +159,10 @@ as an entry point to them. Search itself needs no chat model.
   start over. Deleting an entry is how the user says "not about this": it stays away, and the
   note stays in the topic. In doubt the user's line is kept, even next to a similar one.
   Sections are followed by what is in them, if the user or the server names them anew.
+  A heading that the user worded stays, also if the server has nothing for it any more.
   Read the page after the model has answered, not before: that takes minutes.
-  Changing `edits.rs`? Try random edits on real pages, that found what the tests didn't.
+  Changing `edits.rs`? Try random edits on real pages in both forms, that found what the
+  tests didn't: a part that both the user and the server had renamed was lost with all in it.
 - **Few entries for one note** (`combine`): at most 1 for an article or a paper by
   someone else (`is_clipped`), 3 for other pages, 6 for a diary day, 12 for a page that
   lists things by date (`is_log`). The model reads a
@@ -251,10 +261,15 @@ as an entry point to them. Search itself needs no chat model.
   extra candidates (65 of 235 accepted, no subject that wasn't there already).
 - **The panel shows the real prompts:** `topics::PROMPTS` holds the constants that
   are sent, and a test fails if a prompt is missing there. `entries::PROMPTS` is served
-  and shown too.
+  and shown too, or `VAULT_PROMPTS` for Obsidian.
+- **Vaults have prompts and checks of their own** (`VAULT_ENTRIES`, `VAULT_COMBINE`,
+  `supported`, `compact_passage`), tuned on a fictional English vault, see
+  `docs/obsidian-topic-review.md`. A rejected entry is a lost one, so a check must not be
+  stricter than the notes: amounts are compared as numbers ("$1,000" is "1000 CAD"), and
+  Chinese words are counted by characters.
 - **No CORS headers.** `/kb/generate` takes JSON only, so a website would need a
-  preflight that never succeeds. The Logseq plugin doesn't need CORS: it uses
-  `logseq.Request`, which runs in Logseq's main process.
+  preflight that never succeeds. The plugins use `logseq.Request` and Obsidian's
+  `requestUrl` to make requests outside the browser.
 
 ## Don't propose these
 
@@ -282,18 +297,25 @@ as an entry point to them. Search itself needs no chat model.
 - Browser extension: `fireSeqSearch_addon/main.js`
 - Knowledge base: `fire_seq_search_server/src/knowledge_base/`
 - `/status`: `fire_seq_search_server/src/http_client/status.rs`
-- Logseq plugin (side panel): `fireSeqSearch_logseq/`. `panel.js` and `panel.css` draw
-  it and come from the author's design: don't redraw them. They know nothing of
-  Logseq or the server; `index.js` connects them (`source`, `host`), and its `describe()`
-  turns `/status` into words and is pure.
-  Logseq's `Request` doesn't reject on an error status, only if the reply is not JSON, so an
-  endpoint for the plugin should refuse without a JSON body. Plain JS, no build step. Test with
-  `node --test tests/logseq_plugin.test.js`
+- Side panels share `fireSeqSearch_logseq/panel.js` and `panel.css` from the
+  author's design. Don't redraw them. `client.js` connects the panel to the server,
+  and its pure `describe()` turns `/status` into words. Each plugin's `index.js`
+  supplies platform-specific navigation and HTTP requests.
+- Logseq loads the scripts directly. Its `Request` doesn't reject on an error status,
+  only if the reply is not JSON, so an endpoint for the plugin should refuse without
+  a JSON body.
+- Obsidian desktop loads the bundle from `python3 fireSeqSearch_obsidian/build.py`.
+  See the README for installation. Test both with `node --test tests/*plugin.test.js`.
+  The server keeps the vault's path as it was given, because its last part is the name in
+  `obsidian://open`. The plugin resolves links before it compares: on Fedora's immutable
+  desktops `/home` is one.
 
 ## Running
 
 - **Logseq:** `bash tests/run_logseq.sh` (defaults to `~/logseq`; override with
   `FIRE_SEQ_LOGSEQ_PATH`)
+- **Obsidian on Mac:** `bash run.sh obsidian` defaults to `../mock-obsidian-notes/mock`.
+  Pass a vault path after `obsidian` or set `FIRE_SEQ_OBSIDIAN_PATH`.
 - **Mac (Apple Silicon):** `bash run.sh` runs Qwen4-35B-A3B (UD-IQ2_S, ~14 GB of memory)
   and bge-m3 on a Metal `llama-server`. Paths are set by environment variables or in
   `run.local.env` (not committed), see the top of the script. Use a bge-m3 GGUF: on an M5

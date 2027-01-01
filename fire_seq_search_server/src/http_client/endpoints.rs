@@ -136,10 +136,14 @@ pub struct KbPrompts {
 }
 
 /// What the model is asked for `Topic`, and for the page of a single topic.
-pub async fn kb_prompts() -> Json<[KbPrompts; 2]> {
+pub async fn kb_prompts(State(app): State<Arc<AppState>>) -> Json<[KbPrompts; 2]> {
+    let prompts = match app.server_info.software {
+        crate::note_intake::NotebookSoftware::Obsidian => &knowledge_base::entries::VAULT_PROMPTS,
+        _ => &knowledge_base::entries::PROMPTS,
+    };
     Json([
         KbPrompts { page: "Topic", prompts: &knowledge_base::topics::PROMPTS },
-        KbPrompts { page: "Page of a topic", prompts: &knowledge_base::entries::PROMPTS },
+        KbPrompts { page: "Page of a topic", prompts },
     ])
 }
 

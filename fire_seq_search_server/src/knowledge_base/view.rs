@@ -1,4 +1,4 @@
-//! What the panel in Logseq shows: the topic list, and one topic with its notes and its
+//! What the panel shows: the topic list, and one topic with its notes and its
 //! page. It is put together from the notes, the remembered answers and the generated
 //! pages, so it is there at once: no model is asked.
 
@@ -6,8 +6,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use regex::Regex;
 
-use super::edits;
+use super::edits::Edits;
 use super::memory::{text_key, Memory};
+use super::obsidian;
 use super::repeats::REPEATED;
 use super::topics::{Corpus, Kind, SubTopic, Topic};
 use super::KB_NAMESPACE;
@@ -202,7 +203,9 @@ impl Snapshot {
 
     /// `unread` are the notes that say something the page was not made from.
     fn page(&self, name: &str, p: PageText, is_topic: bool, notes: &BTreeSet<usize>, unread: &BTreeSet<usize>) -> PageView {
-        let mut sections = sections(&p.text, name, |title| self.find(title).is_some());
+        let vault = self.corpus.obsidian;
+        let outline = if vault { obsidian::outline(&p.text) } else { p.text.clone() };
+        let mut sections = sections(&outline, name, vault, |title| self.find(title).is_some());
         for title in sections.iter_mut().flat_map(|s| &mut s.entries).flat_map(|e| &mut e.notes) {
             if let Some(n) = self.find(title) {
                 *title = self.corpus.title(n).to_string(); // the user may have typed it in lowercase
@@ -210,7 +213,7 @@ impl Snapshot {
         }
         let fresh = if p.ours {
             let known: BTreeSet<usize> =
-                links(p.original.as_ref().unwrap_or(&p.text)).iter().filter_map(|t| self.find(t)).collect();
+                links(p.original.as_ref().unwrap_or(&p.text), vault).iter().filter_map(|t| self.find(t)).collect();
             notes.difference(&known).filter(|n| unread.contains(n)).count()
         } else {
             // It never listed the notes it left out. So only what is newer for sure.
@@ -218,7 +221,7 @@ impl Snapshot {
         };
         PageView {
             title: format!("{KB_NAMESPACE}/{name}"),
-            edited: p.original.as_ref().map_or(0, |o| edits::count(o, &p.text)),
+            edited: p.original.as_ref().map_or(0, |o| Edits::find(o, &p.text, vault).count()),
             keeps_edits: p.original.is_some(),
             written: p.written,
             fresh,
@@ -242,20 +245,21 @@ lazy_static! {
     pub(super) static ref LINKS_AT_END: Regex = Regex::new(r"[\s·]*(\[\[[^\[\]]+\]\]\s*)+$").unwrap();
 }
 
-pub(super) fn links(text: &str) -> Vec<String> {
+pub(super) fn links(text: &str, obsidian: bool) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     for c in LINK.captures_iter(text) {
-        if !found.iter().any(|f| f == &c[1]) {
-            found.push(c[1].to_string());
+        let target = if obsidian { obsidian::target(&c[1]) } else { &c[1] };
+        if !found.iter().any(|f| f == target) {
+            found.push(target.to_string());
         }
     }
     found
 }
 
-/// The blocks of a page as `(depth, text)`, without their properties.
-fn blocks(page: &str) -> Vec<(usize, String)> {
+/// The blocks of an outline as `(depth, text)`, without their properties.
+fn blocks(outline: &str) -> Vec<(usize, String)> {
     let mut found: Vec<(usize, String)> = Vec::new();
-    for line in page.lines() {
+    for line in outline.lines() {
         let text = line.trim_start();
         if let Some(start) = text.strip_prefix("- ").or((text == "-").then_some("")) {
             let start = if PROPERTY.is_match(start) { "" } else { start };
@@ -268,18 +272,23 @@ fn blocks(page: &str) -> Vec<(usize, String)> {
     found
 }
 
-/// Words without Logseq's markup.
+/// Words without markup.
 pub(super) fn plain(text: &str) -> String {
-    LINK.replace_all(text, "$1").replace("**", "").trim_matches([' ', '·', '—', ':', '：']).to_string()
+    LINK.replace_all(text, "$1").replace("**", "").trim_matches([' ', '·', '—', ':', '：', obsidian::NO_BULLET]).to_string()
+}
+
+/// In a vault the user can also make one of the first level.
+pub(super) fn section_title(text: &str) -> Option<&str> {
+    text.strip_prefix("## ").or_else(|| text.strip_prefix("# "))
 }
 
 /// The sections of a generated page with their entries, as the user left them. Reads
 /// what `entries.rs` writes, and also other pages where a line ends in links to notes.
 /// The notes without an entry are left out. A heading that links to a page leads there,
 /// if the page `exists`.
-fn sections(page: &str, topic: &str, exists: impl Fn(&str) -> bool) -> Vec<Section> {
-    let name = |text: &str| plain(&COUNT.replace(text, ""));
-    let blocks = blocks(page);
+fn sections(outline: &str, topic: &str, obsidian: bool, exists: impl Fn(&str) -> bool) -> Vec<Section> {
+    let name = |text: &str| plain(&COUNT.replace(text.trim_start_matches('#'), ""));
+    let blocks = blocks(outline);
     let mut found: Vec<Section> = Vec::new();
     let mut add = |section: &str, entry: Entry| match found.iter_mut().find(|s| s.name == section) {
         Some(s) => s.entries.push(entry),
@@ -295,9 +304,9 @@ fn sections(page: &str, topic: &str, exists: impl Fn(&str) -> bool) -> Vec<Secti
     let mut i = 0;
     while let Some((depth, text)) = blocks.get(i) {
         let end = blocks.iter().skip(i + 1).position(|(d, _)| d <= depth).map_or(blocks.len(), |k| i + 1 + k);
-        let here = links(text);
+        let here = links(text, obsidian);
         i += 1;
-        if let Some(title) = text.strip_prefix("## ") {
+        if let Some(title) = section_title(text) {
             if title.starts_with(NOTHING_FOUND) {
                 i = end;
                 continue;
@@ -318,7 +327,7 @@ fn sections(page: &str, topic: &str, exists: impl Fn(&str) -> bool) -> Vec<Secti
             };
             let words = plain(&LINKS_AT_END.replace(text, ""));
             let mut notes = here;
-            for l in blocks[i..end].iter().flat_map(|(_, t)| links(t)) {
+            for l in blocks[i..end].iter().flat_map(|(_, t)| links(t, obsidian)) {
                 if !notes.contains(&l) {
                     notes.push(l);
                 }
@@ -364,7 +373,7 @@ mod tests {
 
     fn shape(text: &str) -> Vec<(String, Vec<String>)> {
         let entry = |e: Entry| format!("{} > {}", e.text, e.notes.join(" + "));
-        sections(text, "Pet", |t| t != "Games/HOI4").into_iter().map(|s| (s.name, s.entries.into_iter().map(entry).collect())).collect()
+        sections(text, "Pet", false, |t| t != "Games/HOI4").into_iter().map(|s| (s.name, s.entries.into_iter().map(entry).collect())).collect()
     }
 
     #[test]
@@ -460,7 +469,7 @@ mod tests {
             ]
         );
         let text = "- ## Walks (3)\n\t- Park [[Jan 2nd, 2026]]\n\t- **Repeated: round the block** (2)\n\t  collapsed:: true\n\t\t- 1st [[Jan 3rd, 2026]]\n\t\t- 2nd [[Jan 4th, 2026]]\n";
-        let found: Vec<_> = sections(text, "Pet", |_| true).into_iter().map(|s| (s.name, s.repeated, s.entries.len())).collect();
+        let found: Vec<_> = sections(text, "Pet", false, |_| true).into_iter().map(|s| (s.name, s.repeated, s.entries.len())).collect();
         assert_eq!(found, [("Walks".to_string(), false, 1), ("Walks · Repeated: round the block".to_string(), true, 2)]);
     }
 

@@ -70,23 +70,53 @@ Firefox: <https://addons.mozilla.org/en-US/firefox/addon/fireseqsearch/>
 Search for something you've written about. Notebook hits appear alongside the
 engine's results.
 
-### 5. Side panel and generated pages (optional, Logseq only)
+### 5. Side panel and generated pages (optional)
 
-The panel sits beside your notes in Logseq. It lists the topics your notes are about,
-searches as you type, and shows what the server is doing and what is wrong.
+The panel lists topics, searches as you type, and shows the server and model status.
+Start the server separately. The plugin settings let you change the server address
+and the startup commands the panel offers to copy.
 
-To add it, turn on **Settings → Advanced → Developer mode**, then **Plugins → Load
-unpacked plugin** and choose the `fireSeqSearch_logseq` folder. Click the flame in
-the toolbar (you may have to pin it from the plugins menu), or run *fireSeqSearch:
-open or close the panel* from the command palette. A plugin can't start
-programs, so when the server or the chat model is down, the panel shows a command
-to copy. You can set your own in the plugin's settings.
+#### Obsidian desktop
 
-The server can write a page into your graph, `fireSeqSearchKnowledgeBase/Topic`:
-the subjects your notes are about, with counts and links to start from. Notes that talk
-about a subject without a link or tag for it are counted as well, and the panel lists them.
-It never changes your own pages, and generated pages are never searched or used as
-sources.
+Needs Obsidian 1.5.7 or newer. Build the plugin from this checkout and copy it into the
+vault, the folder that has `.obsidian` in it.
+
+```bash
+vault=~/vault
+python3 fireSeqSearch_obsidian/build.py
+mkdir -p "$vault/.obsidian/plugins/fireseqsearch"
+cp fireSeqSearch_obsidian/dist/fireseqsearch/{main.js,manifest.json} "$vault/.obsidian/plugins/fireseqsearch/"
+```
+
+Open the vault, enable **fireSeqSearch** in **Settings → Community plugins**, then
+click the flame or run **fireSeqSearch: Search notes and topics**. Reload Obsidian
+if the plugin was copied while the vault was open.
+
+Start the server as in step 3, with `--notebook obsidian`. Generated pages need the one
+from this checkout. On a Mac configured for `run.sh`, `bash run.sh obsidian ~/vault` does it.
+The panel checks that the server reads the vault that is open.
+
+The topic list uses folders, wikilinks and tags. For example,
+`[[Coffee/Espresso machine|the machine]]` counts towards Coffee, and links back
+to the note keep the entire path. Notes named like `2026-12-13` count as
+diary days, in any folder. Templates in the folder configured by the Templates core plugin
+remain searchable and are excluded from topic generation.
+
+#### Logseq
+
+Turn on **Settings → Advanced → Developer mode**, then **Plugins → Load unpacked
+plugin** and choose the `fireSeqSearch_logseq` folder. Click the flame in the
+toolbar (you may have to pin it from the plugins menu), or run *fireSeqSearch:
+open or close the panel* from the command palette.
+
+#### Using the panel
+
+The server can write `fireSeqSearchKnowledgeBase/Topic` in your notebook. In
+Obsidian this is a Markdown file in a dedicated folder, with YAML properties.
+In Logseq it is a namespaced page. It lists subjects with counts and links.
+Notes that talk about a subject without a link or tag for it are counted as well,
+and the panel lists them. The server never changes your own pages, and generated pages
+are never searched or used as sources.
 
 **Make topic list** in the panel writes it, and **Regenerate** writes it again. The
 first time can take 15 minutes, and you can close the panel meanwhile. Later runs only
@@ -105,18 +135,19 @@ curl http://127.0.0.1:3030/kb/status
 ```
 
 Click a topic in the panel to see its notes and what each says about it. Click a note to
-open it, or Shift-click to open it in Logseq's sidebar.
+open it, or Shift-click to open it in a new Obsidian tab or Logseq's sidebar.
 
 What you filed below a topic, such as `[[Food/Restaurant]]`, is listed at the top of it if
 it has at least 5 notes. Click it to see only those. The search field finds it by name too.
 
 **Make page** writes a **page of its own** for a topic. You can ask for several, they are
-written one after the other. Once there is a page, Logseq shows it and the panel becomes its
+written one after the other. Once there is a page, the app opens it and the panel becomes its
 index. The panel says how many newer notes aren't on it yet, and **Regenerate** adds them.
 
-**Correct a topic's page in Logseq as you like, your changes stay** when it is written again:
-entries you deleted don't come back, and what you reworded, moved, renamed or added is kept.
-A note whose entry you deleted is still listed in the panel. Without the plugin:
+**Correct a topic's page as you like, your changes stay** when it is written again:
+entries you deleted don't come back, and what you reworded, moved, renamed or added is kept,
+as are the properties you gave the page. A note whose entry you deleted is still listed in
+the panel. Without the plugin:
 
 ```bash
 curl -X POST -H 'Content-Type: application/json' -d '{"page":"Poker"}' http://127.0.0.1:3030/kb/generate
@@ -124,8 +155,16 @@ curl -X POST -H 'Content-Type: application/json' -d '{"page":"Poker"}' http://12
 
 It reads like the index at the back of a book: short entries sorted into sections, each
 with links to the notes it comes from. Entries that say the same again and again, such as
-"3rd reload in April", are folded at the end of their section. The first time takes one or two minutes for a
-hundred notes. `Topic` then links to the page.
+"3rd reload in April", are put together at the end of their section, in Logseq folded. The
+first time takes one or two minutes for a hundred notes. `Topic` then links to the page.
+
+In Obsidian, the server groups notes by the target of a wikilink and keeps its
+display text for the index. A link in a heading brings along the section below it.
+For a block embed such as `![[Daily/2026-12-15#^bean-debt]]`, the server reads
+the line with the matching block ID from the vault. It follows one level of
+embeds and skips ambiguous IDs. A regular link to a block stays a link.
+See the [four-topic review](docs/obsidian-topic-review.md) for examples and
+remaining limitations.
 
 
 Chat backends

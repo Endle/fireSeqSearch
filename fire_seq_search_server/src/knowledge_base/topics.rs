@@ -17,6 +17,7 @@ use log::debug;
 use regex::Regex;
 
 use super::memory::{text_key, KnownTopic, LeftLabel, Memory};
+use super::obsidian;
 use crate::indexer::pipeline::{walk_notebook_at, KB_NAMESPACE};
 use crate::note_intake::{strip_macros, NotebookSoftware};
 use crate::post_query::logseq_uri::parse_date_from_str;
@@ -118,6 +119,7 @@ struct Label {
 }
 
 pub struct Corpus {
+    pub(super) obsidian: bool,
     notes: Vec<Note>,
     /// The label index: the links, tags and page titles the user wrote, with the
     /// notes each is in, biggest first. No model is involved in it.
@@ -204,7 +206,7 @@ fn labels_in(line: &str) -> Vec<String> {
 /// Lines that carry no words of the user's: properties, timestamps, clock
 /// entries, lone images, empty bullets. Links must survive here, which is why
 /// this isn't `note_intake::preprocess`.
-fn content_lines(raw: &str) -> Vec<(usize, String)> {
+fn content_lines(raw: &str, obsidian: bool) -> Vec<(usize, String)> {
     lazy_static! {
         static ref QUERY: Regex = Regex::new(r"(?si)#\+BEGIN_QUERY.*?#\+END_QUERY").unwrap();
         static ref DROP: Regex = Regex::new(
@@ -217,7 +219,11 @@ fn content_lines(raw: &str) -> Vec<(usize, String)> {
         .replace_all(raw, "")
         .lines()
         .filter(|l| !DROP.is_match(l))
-        .map(|l| (l.len() - l.trim_start().len(), WS.replace_all(l, " ").trim_matches([' ', '-']).to_string()))
+        .map(|l| {
+            let indent = l.len() - l.trim_start().len();
+            let depth = if obsidian { obsidian::depth(l, indent) } else { indent };
+            (depth, WS.replace_all(l, " ").trim_matches([' ', '-']).to_string())
+        })
         .collect()
 }
 
@@ -289,10 +295,17 @@ fn is_log(raw: &str) -> bool {
 
 /// The same lines as text. A label that stands alone belongs to the line above it, or
 /// else heads the next few, so those come along.
-fn around_labels(lines: &[Line], names: &HashSet<String>) -> Vec<String> {
+fn around_labels(lines: &[Line], names: &HashSet<String>, obsidian: bool) -> Vec<String> {
     let mut take = labelled(lines, names);
     for i in take.clone() {
         let line = &lines[i];
+        if obsidian {
+            // Include the containing heading, never an unrelated sibling section.
+            if let Some(parent) = (0..i).rev().find(|&k| lines[k].depth <= 6 && lines[k].depth < line.depth) {
+                take.insert(parent);
+            }
+            continue;
+        }
         let bare = without_labels(&line.words).chars().count() < 4 && line.labels.iter().any(|l| names.contains(l));
         if !bare || lines.get(i + 1).is_some_and(|next| next.depth > line.depth) {
             continue;
@@ -302,7 +315,29 @@ fn around_labels(lines: &[Line], names: &HashSet<String>) -> Vec<String> {
             None => take.extend((i + 1..lines.len()).take(3)),
         }
     }
-    take.into_iter().map(|i| lines[i].words.clone()).filter(|w| !w.is_empty()).collect()
+    let mut parts = Vec::new();
+    let mut words = Vec::new();
+    let mut body = false;
+    let mut heading = 0;
+    for i in take {
+        let line = &lines[i];
+        // Keep a labelled heading's descendants with it. A separate matching
+        // section gets its own passage, even when both fit the character cap.
+        if obsidian && line.depth <= heading && body {
+            parts.extend(text_parts(&words, SORT_CHARS));
+            words.clear();
+            body = false;
+        }
+        if !body && line.depth <= 6 {
+            heading = line.depth;
+        }
+        if !line.words.is_empty() {
+            words.push(line.words.clone());
+            body |= line.depth > 6;
+        }
+    }
+    parts.extend(text_parts(&words, SORT_CHARS));
+    parts
 }
 
 impl Corpus {
@@ -310,35 +345,63 @@ impl Corpus {
     pub fn read(notebook: &Path, software: &NotebookSoftware) -> Result<Corpus, String> {
         let mut files = walk_notebook_at(notebook, software).map_err(|e| e.to_string())?;
         files.sort();
+        let vault = (*software == NotebookSoftware::Obsidian).then(|| {
+            obsidian::Vault::new(notebook, files.iter().map(|(rel, _, _)| rel.replace('\\', "/")))
+        });
         let read = files.into_iter().filter_map(|(rel, _, path)| {
             // One unreadable or non-UTF-8 note must not stop the whole page.
             let raw = std::fs::read(&path).ok()?;
             // Windows separates with `\`; everything below expects `/`.
             Some((rel.replace('\\', "/"), String::from_utf8_lossy(&raw).into_owned()))
         });
-        Ok(Corpus::from_notes(read))
+        if let Some(mut vault) = vault {
+            let notes: Vec<_> = read.collect();
+            for (path, raw) in &notes {
+                vault.index_blocks(path, raw);
+            }
+            Ok(Corpus::collect(notes, Some(&vault)))
+        } else {
+            Ok(Corpus::collect(read, None))
+        }
     }
 
+    #[cfg(test)]
     pub(super) fn from_notes(files: impl IntoIterator<Item = (String, String)>) -> Corpus {
+        Self::collect(files, None)
+    }
+
+    fn collect(files: impl IntoIterator<Item = (String, String)>, vault: Option<&obsidian::Vault>) -> Corpus {
         let mut notes = Vec::new();
         let mut found: BTreeMap<String, RawLabel> = BTreeMap::new();
         for (rel_path, raw) in files {
             let id = notes.len();
-            let day = rel_path.strip_prefix("journals/");
-            let year = day.and_then(|d| d.get(..4)).filter(|y| y.bytes().all(|b| b.is_ascii_digit()));
-            let year = year.map(str::to_string);
-            let is_page = day.is_none();
-            // `labels_in` still gets to see the `[[links]]` inside of macros.
-            let lines = content_lines(&raw);
-            let words: Vec<String> =
-                lines.iter().map(|(_, l)| strip_macros(l).trim_matches([' ', '-']).to_string()).collect();
-            let stem = rel_path.rsplit('/').next().unwrap_or(&rel_path);
-            let stem = stem.strip_suffix(".md").unwrap_or(stem);
-            let date = if is_page { None } else { parse_date_from_str(stem) };
-            let title = match date {
-                Some(date) => date.to_string(),
-                None => urlencoding::decode(stem).map(|s| s.into_owned()).unwrap_or_else(|_| stem.to_string()).replace("___", "/"),
+            let path = rel_path.strip_suffix(".md").unwrap_or(&rel_path);
+            let stem = path.rsplit('/').next().unwrap();
+            let (title, day) = if let Some(vault) = vault {
+                if vault.template(&rel_path) {
+                    continue;
+                }
+                (path.to_string(), obsidian::day(stem).then_some(stem))
+            } else {
+                let day = rel_path.strip_prefix("journals/");
+                let title = match day.and_then(|_| parse_date_from_str(stem)) {
+                    Some(date) => date.to_string(),
+                    None => urlencoding::decode(stem).map(|s| s.into_owned()).unwrap_or_else(|_| stem.to_string()).replace("___", "/"),
+                };
+                (title, day)
             };
+            let year = day.and_then(|d| d.get(..4)).filter(|y| y.bytes().all(|b| b.is_ascii_digit())).map(str::to_string);
+            let is_page = day.is_none();
+            let clipped = is_page && is_clipped(if vault.is_some() { stem } else { &title }, &raw);
+            let raw = match vault {
+                Some(v) => v.normalize(&raw),
+                None => raw,
+            };
+            // `labels_in` still gets to see the `[[links]]` inside of macros.
+            let mut lines = content_lines(&raw, vault.is_some());
+            let words: Vec<String> = lines.iter_mut().map(|(_, l)| {
+                if vault.is_some() { obsidian::display(l) } else { strip_macros(l).trim_matches([' ', '-']).to_string() }
+            }).collect();
 
             let mut add = |label: &str, text: &str| {
                 let Some((root, sub)) = split_label(label) else { return };
@@ -375,13 +438,12 @@ impl Corpus {
                 }
             }
             let parts = text_parts(&words, SORT_CHARS);
+            let log = is_page && (is_log(&raw) || (vault.is_some() && obsidian::dated_list(&lines)));
             let lines = lines
                 .iter()
                 .zip(words)
                 .map(|((depth, line), words)| Line { depth: *depth, words, labels: labels_in(line).iter().flat_map(|l| paths(l)).collect() })
                 .collect();
-            let clipped = is_page && is_clipped(&title, &raw);
-            let log = is_page && is_log(&raw);
             notes.push(Note { rel_path, year, title, clipped, log, lines, parts });
         }
 
@@ -397,7 +459,7 @@ impl Corpus {
             .collect();
         labels.sort_by(|a, b| b.notes.len().cmp(&a.notes.len()).then_with(|| a.name.cmp(&b.name)));
         labels.truncate(MAX_LABELS);
-        Corpus { notes, labels }
+        Corpus { notes, labels, obsidian: vault.is_some() }
     }
 
     /// Whether the user filed this page under the topic: `Pet/food` under `Pet`.
@@ -426,15 +488,43 @@ impl Corpus {
         for n in self.all_notes(t) {
             let note = &self.notes[n];
             let texts = if self.is_own_page(t, n) {
-                note.parts.clone()
+                self.own_passages(note)
             } else if let Some(texts) = t.by_text.get(&n) {
                 texts.clone()
             } else {
-                text_parts(&around_labels(&note.lines, &names), SORT_CHARS)
+                around_labels(&note.lines, &names, self.obsidian)
             };
             found.extend(texts.into_iter().map(|text| (n, text)));
         }
         found
+    }
+
+    /// Give each Markdown section its own entry budget. Keep the original
+    /// packing for sorting loose notes, whose answers are keyed by text.
+    fn own_passages(&self, note: &Note) -> Vec<String> {
+        if !self.obsidian {
+            return note.parts.clone();
+        }
+        note.lines.chunk_by(|_, next| next.depth > 6).flat_map(|section| {
+            // The model has three entries per passage. A heading and the first
+            // two dates can use them all before the latest result is reached.
+            let mut words = Vec::new();
+            let mut parts = Vec::new();
+            let mut dates = 0;
+            for line in section {
+                if obsidian::dated_row(&line.words) {
+                    if dates == 2 {
+                        parts.extend(text_parts(&words, SORT_CHARS));
+                        words.clear();
+                        dates = 0;
+                    }
+                    dates += 1;
+                }
+                words.push(line.words.clone());
+            }
+            parts.extend(text_parts(&words, SORT_CHARS));
+            parts
+        }).collect()
     }
 
     /// The sub-topics with at least `SUB_TOPIC_MIN_NOTES` notes, biggest first.
@@ -445,7 +535,8 @@ impl Corpus {
             let note = &self.notes[n];
             let title = if note.year.is_none() { paths(&note.title) } else { Vec::new() };
             for path in note.lines.iter().flat_map(|l| &l.labels).chain(&title) {
-                if path.split_once('/').is_some_and(|(root, _)| roots.contains(root)) {
+                // A folder index such as Coffee/Coffee belongs to the parent.
+                if path.split_once('/').is_some_and(|(root, sub)| roots.contains(root) && !(self.obsidian && root == sub)) {
                     found.entry(path.clone()).or_default().insert(n);
                 }
             }
@@ -478,7 +569,7 @@ impl Corpus {
         let names = HashSet::from([s.path.clone()]);
         let texts = |&n: &usize| {
             let lines = &self.notes[n].lines;
-            let texts = if self.is_under(n, s) { self.notes[n].parts.clone() } else { text_parts(&around_labels(lines, &names), SORT_CHARS) };
+            let texts = if self.is_under(n, s) { self.own_passages(&self.notes[n]) } else { around_labels(lines, &names, self.obsidian) };
             texts.into_iter().map(move |text| (n, text))
         };
         s.notes.iter().flat_map(texts).collect()
@@ -540,6 +631,24 @@ impl Corpus {
     /// Big enough for a section of its own on the page.
     pub(super) fn is_listed(&self, t: &Topic) -> bool {
         self.all_notes(t).len() >= PAGE_MIN_NOTES
+    }
+
+    /// A folder alone isn't a link target in Obsidian. Prefer its index note,
+    /// then an actual note in it. A tag may have no corresponding file.
+    fn label_link(&self, name: &str) -> String {
+        if !self.obsidian {
+            return format!("[[{name}]]");
+        }
+        let index = format!("{name}/{name}");
+        let folder = format!("{name}/");
+        let titles = self.notes.iter().map(|n| &n.title);
+        let target = titles.clone().find(|t| **t == index || *t == name)
+            .or_else(|| titles.clone().find(|t| t.starts_with(&folder)));
+        match target {
+            Some(t) if t == name => format!("[[{name}]]"),
+            Some(t) => format!("[[{t}|{name}]]"),
+            None => name.to_string(),
+        }
     }
 
     /// `[[links]]` to notes, diary days first and the newest of them on top.
@@ -638,7 +747,7 @@ impl Corpus {
     pub(super) fn date(&self, n: usize) -> Option<String> {
         let note = &self.notes[n];
         note.year.as_ref()?;
-        Some(note.rel_path.strip_prefix("journals/")?.strip_suffix(".md")?.replace('_', "-"))
+        Some(note.rel_path.rsplit('/').next()?.strip_suffix(".md")?.replace('_', "-"))
     }
 
     /// The user's words in a note, from the start.
@@ -1334,7 +1443,7 @@ impl TopicList {
         (reached.iter().filter(|n| with_text(n)).count(), (0..c.notes.len()).filter(with_text).count())
     }
 
-    /// Logseq Markdown. `has_page` says whether a generated page exists for a
+    /// Shared outline. `has_page` says whether a generated page exists for a
     /// topic, so the list can link to it.
     pub fn render(&self, c: &Corpus, has_page: impl Fn(&str) -> bool) -> String {
         let mut o = String::new();
@@ -1358,7 +1467,7 @@ impl TopicList {
                     Some((a, b)) => format!(", {a}–{b}"),
                     None => String::new(),
                 };
-                let labels: Vec<String> = t.labels.iter().map(|&l| format!("[[{}]]", c.labels[l].name)).collect();
+                let labels: Vec<String> = t.labels.iter().map(|&l| c.label_link(&c.labels[l].name)).collect();
                 let (start, more) = labels.split_at(labels.len().min(LABELS_SHOWN));
                 o += &format!("\t- **{}**\n", t.name);
                 if !t.about.is_empty() {
@@ -1390,7 +1499,7 @@ impl TopicList {
         let unplaced = self.unplaced.iter().map(|&l| (&c.labels[l].name, c.labels[l].notes.len()));
         let mut seen = HashSet::new();
         let rest: Vec<String> =
-            small.chain(unplaced).filter(|t| seen.insert(t.0)).map(|(n, k)| format!("[[{n}]] ({k})")).collect();
+            small.chain(unplaced).filter(|t| seen.insert(t.0)).map(|(n, k)| format!("{} ({k})", c.label_link(n))).collect();
         let ignored: Vec<&str> = self.bookkeeping.iter().map(|&l| c.labels[l].name.as_str()).collect();
         let (reached, all) = self.reach(c);
         let short = all - reached - self.unplaced_notes.len();
@@ -1422,7 +1531,7 @@ fn page_link(topic: &str) -> String {
 /// it is. `None` if there is nothing to add: it has the link, or doesn't list the topic.
 pub fn with_page_link(list: &str, topic: &str) -> Option<String> {
     let indent = |line: &str| line.len() - line.trim_start().len();
-    let is_block = |line: &str| line.trim_start().starts_with("- ");
+    let is_block = |line: &str| line.trim_start().starts_with("- ") || line.starts_with("## ");
     let mut lines: Vec<&str> = list.lines().collect();
     let title = format!("- **{topic}**");
     let at = lines.iter().position(|l| l.trim() == title)?;
@@ -1432,7 +1541,9 @@ pub fn with_page_link(list: &str, topic: &str) -> Option<String> {
         return None;
     }
     let counts = (at + 1..end).find(|&i| lines[i].contains(" · start from "))?;
-    let next = (counts + 1..end).find(|&i| is_block(lines[i])).unwrap_or(end);
+    // Keep any Logseq block properties attached to the count. In Markdown
+    // the link belongs before the blank line separating two sections.
+    let next = (counts + 1..end).find(|&i| is_block(lines[i]) || lines[i].trim().is_empty()).unwrap_or(end);
     let line = format!("{}{link}", &lines[counts][..indent(lines[counts])]);
     lines.insert(next, &line);
     Some(lines.join("\n") + "\n")
@@ -1620,7 +1731,7 @@ mod tests {
     #[test]
     fn properties_and_queries_are_not_content() {
         let raw = "title:: x\n- a line\n  id:: 123\n- #+BEGIN_QUERY\n[[Games]]\n#+END_QUERY\n  SCHEDULED: <2025-01-01>\n- std::vec is fine\n";
-        assert_eq!(content_lines(raw), [(0, "a line".to_string()), (0, "std::vec is fine".to_string())]);
+        assert_eq!(content_lines(raw, false), [(0, "a line".to_string()), (0, "std::vec is fine".to_string())]);
     }
 
     #[tokio::test]

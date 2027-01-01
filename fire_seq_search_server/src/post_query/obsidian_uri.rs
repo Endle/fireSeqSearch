@@ -17,14 +17,12 @@ use crate::config::ServerInformation;
 /// assert_eq!("obsidian://open?vault=logseq_notebook&file=fedi%20note", &r);
 /// ```
 pub fn generate_obsidian_uri(file_path: &str, server_info: &ServerInformation) -> String {
-    let file_path = urlencoding::decode(file_path)
-        .map(|s| s.into_owned())
-        .unwrap_or_else(|_| file_path.to_string());
+    // A vault path is already a literal file name, including any percent signs.
     let mut uri = Url::parse("obsidian://open").unwrap();
     uri.query_pairs_mut()
         .append_pair("vault", &server_info.notebook_name);
     uri.query_pairs_mut()
-        .append_pair("file", &file_path);
+        .append_pair("file", file_path);
     uri.to_string().replace('+', "%20")
 }
 
@@ -48,6 +46,12 @@ mod tests {
             r,
             "obsidian://open?vault=AstroWiki_2.0-main&file=Compton%20Scattering"
         );
+    }
+
+    #[test]
+    fn literal_percent_is_not_a_path_separator() {
+        let uri = generate_obsidian_uri("Coffee/50%2F50", &server_info("mock"));
+        assert_eq!(uri, "obsidian://open?vault=mock&file=Coffee%2F50%252F50");
     }
 
     #[test]

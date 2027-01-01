@@ -1,0 +1,10 @@
+.fsq {
+  --back: var(--background-primary);
+  --raised: var(--background-secondary);
+  --text: var(--text-normal);
+  --strong: var(--text-normal);
+  --line: var(--background-modifier-border);
+  --link: var(--text-accent);
+  width: 100%;
+  border-left: none;
+}

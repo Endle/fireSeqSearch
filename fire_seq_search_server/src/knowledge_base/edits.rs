@@ -4,36 +4,40 @@
 //! written it the last time, `yours` is the page as it is now, and `fresh` is what the
 //! server would write today. What differs between the first two is from the user, and is
 //! done to the third. Nothing else has to be remembered: the page shows what was changed.
+//!
+//! All of it works on outlines as Logseq writes them. `obsidian::outline` makes one from a
+//! page of a vault, and `obsidian::markdown` turns the result into a page again.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use regex::Regex;
 
-use super::view::{links, plain, COUNT, LINKS_AT_END, PROPERTY};
+use super::obsidian;
+use super::view::{self, plain, COUNT, LINKS_AT_END, PROPERTY};
 
 /// A line that was worded differently counts as the same one from here on.
 const SIMILAR: f32 = 0.5;
 
 lazy_static! {
     /// Written by `TopicPage::finish`, with a number that changes.
-    static ref WITHOUT_ENTRY: Regex = Regex::new(r"^\d+ more notes? (has|have) no entry$").unwrap();
+    pub(super) static ref WITHOUT_ENTRY: Regex = Regex::new(r"^\d+ more notes? (has|have) no entry$").unwrap();
 }
 
 /// A block of Logseq, with its lines as they are in the file but for the indentation.
 #[derive(Clone, Debug)]
-struct Block {
-    lines: Vec<String>,
-    children: Vec<Block>,
+pub(super) struct Block {
+    pub lines: Vec<String>,
+    pub children: Vec<Block>,
 }
 
 impl Block {
     /// Without its properties.
-    fn text(&self) -> String {
+    pub fn text(&self) -> String {
         let text: Vec<&str> = self.lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty() && !PROPERTY.is_match(l)).collect();
         text.join(" ")
     }
 
-    fn write(&self, depth: usize, out: &mut String) {
+    pub fn write(&self, depth: usize, out: &mut String) {
         let indent = "\t".repeat(depth);
         for (i, line) in self.lines.iter().enumerate() {
             match (i, line.is_empty()) {
@@ -46,8 +50,13 @@ impl Block {
     }
 }
 
+/// Whether a block of code starts or ends here. "```x = 1```" is all of one.
+pub(super) fn is_fence(line: &str) -> bool {
+    line.starts_with("~~~") || line.starts_with("```") && line.matches("```").count() % 2 == 1
+}
+
 /// The blocks of a page, and the lines above the first one: its properties.
-fn blocks(page: &str) -> (Vec<String>, Vec<Block>) {
+pub(super) fn blocks(page: &str) -> (Vec<String>, Vec<Block>) {
     let mut above = Vec::new();
     let mut flat: Vec<(usize, Vec<String>)> = Vec::new();
     let mut in_code = false;
@@ -55,7 +64,7 @@ fn blocks(page: &str) -> (Vec<String>, Vec<Block>) {
         let text = line.trim_start();
         let indent = line.len() - text.len();
         let start = text.strip_prefix("- ").or((text == "-").then_some("")).filter(|_| !in_code);
-        in_code ^= start.unwrap_or(text).starts_with("```");
+        in_code ^= is_fence(start.unwrap_or(text).trim_start_matches(obsidian::NO_BULLET));
         match (start, flat.last_mut()) {
             (Some(start), _) => flat.push((indent, vec![start.trim_end().to_string()])),
             (None, None) if text.is_empty() => {}
@@ -90,11 +99,38 @@ fn nest(flat: &[(usize, Vec<String>)]) -> Vec<Block> {
 /// The names of the section and the part that something is in. Empty at the top of the page.
 type Path = Vec<String>;
 
+/// `[[text]]`. In a vault the text can also have a heading and other words to show, so
+/// what counts is the note it leads to.
+#[derive(Clone, Debug)]
+struct Link {
+    /// In lower case.
+    note: String,
+    text: String,
+}
+
+impl Link {
+    /// The server never writes more than the name of the note.
+    fn is_typed(&self) -> bool {
+        self.text.to_lowercase() != self.note
+    }
+}
+
+impl PartialEq for Link {
+    fn eq(&self, other: &Link) -> bool {
+        self.note == other.note
+    }
+}
+
+fn links(text: &str, obsidian: bool) -> Vec<Link> {
+    let note = |l: &str| if obsidian { obsidian::target(l) } else { l }.to_lowercase();
+    view::links(text, false).into_iter().map(|text| Link { note: note(&text), text }).collect()
+}
+
 /// Mostly an entry. Also any other line that is not a heading.
 struct Item {
     path: Path,
     words: String,
-    links: Vec<String>,
+    links: Vec<Link>,
     block: Block,
     /// Somewhere below another item: the user put it there, and it is kept with that one.
     inside: bool,
@@ -108,6 +144,7 @@ enum Node {
 
 #[derive(Default)]
 struct Page {
+    obsidian: bool,
     items: Vec<Item>,
     headings: BTreeMap<Path, Block>,
     /// What is in each section, in order.
@@ -119,17 +156,19 @@ fn name(heading: &str) -> String {
 }
 
 impl Page {
-    fn read(text: &str) -> Page {
-        let mut page = Page::default();
-        for block in blocks(text).1 {
+    /// An outline, whose links are those of a vault if it is for `obsidian`.
+    fn read(outline: &str, obsidian: bool) -> Page {
+        let mut page = Page { obsidian, ..Page::default() };
+        let has_links = |b: &Block| !view::links(&b.text(), false).is_empty();
+        for block in blocks(outline).1 {
             let text = block.text();
-            if text.starts_with("## ") {
+            if view::section_title(&text).is_some() {
                 let section = vec![name(&text)];
                 page.heading(&[], &section, &block);
                 for b in block.children {
                     let text = b.text();
                     // A part of a long section is a name with entries below it.
-                    if !links(&text).is_empty() || !b.children.iter().any(|c| !links(&c.text()).is_empty()) {
+                    if has_links(&b) || !b.children.iter().any(has_links) {
                         page.item(&section, b, false);
                         continue;
                     }
@@ -137,7 +176,7 @@ impl Page {
                     page.heading(&section, &part, &b);
                     b.children.into_iter().for_each(|c| page.item(&part, c, false));
                 }
-            } else if !WITHOUT_ENTRY.is_match(&text) && !(text.is_empty() && block.children.is_empty()) {
+            } else if !block.children.is_empty() || !WITHOUT_ENTRY.is_match(&text) && !block.lines.iter().all(String::is_empty) {
                 page.item(&Vec::new(), block, false);
             }
         }
@@ -153,8 +192,9 @@ impl Page {
 
     fn item(&mut self, path: &Path, block: Block, inside: bool) {
         let text = block.text();
-        let links = links(&text);
-        let words = Some(plain(&LINKS_AT_END.replace(&text, ""))).filter(|w| !w.is_empty()).unwrap_or_else(|| links.join(", "));
+        let links = links(&text, self.obsidian);
+        let names = || links.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(", ");
+        let words = Some(plain(&LINKS_AT_END.replace(&text, ""))).filter(|w| !w.is_empty()).unwrap_or_else(names);
         let children = block.children.clone();
         if !inside {
             self.nodes.push((path.clone(), Node::Item(self.items.len())));
@@ -176,14 +216,6 @@ fn similarity(a: &str, b: &str) -> f32 {
     let all: usize = a.values().chain(b.values()).sum();
     let shared: usize = a.iter().map(|(p, n)| n.min(b.get(p).unwrap_or(&0))).sum();
     if all == 0 { 0.0 } else { 2.0 * shared as f32 / all as f32 }
-}
-
-fn same(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
-}
-
-fn has(links: &[String], link: &String) -> bool {
-    links.iter().any(|l| same(l, link))
 }
 
 /// For each of `a`, which of `b` has the same words.
@@ -208,7 +240,7 @@ fn similar_words(a: &[Item], b: &[Item], found: &mut [Option<usize>], fits: impl
     let mut free: HashSet<usize> = (0..b.len()).filter(|j| !taken.contains(j)).collect();
     let mut close: Vec<(bool, f32, usize, usize)> = Vec::new();
     for (i, x) in a.iter().enumerate().filter(|(i, _)| found[*i].is_none()) {
-        for &j in free.iter().filter(|&&j| b[j].links.iter().any(|l| has(&x.links, l))) {
+        for &j in free.iter().filter(|&&j| b[j].links.iter().any(|l| x.links.contains(l))) {
             let s = similarity(&x.words, &b[j].words);
             if fits(x, &b[j], s) {
                 close.push((x.path == b[j].path, s, i, j));
@@ -224,7 +256,7 @@ fn similar_words(a: &[Item], b: &[Item], found: &mut [Option<usize>], fits: impl
 }
 
 /// What the user did to a page.
-struct Edits {
+pub(super) struct Edits {
     base: Page,
     yours: Page,
     /// For each item of `base`, which one of `yours` it is now. `None` if it was deleted.
@@ -236,8 +268,12 @@ struct Edits {
 }
 
 impl Edits {
-    fn find(base: &str, yours: &str) -> Edits {
-        let (base, yours) = (Page::read(base), Page::read(yours));
+    /// `base` and `yours` are pages as they are in the notebook.
+    pub fn find(base: &str, yours: &str, obsidian: bool) -> Edits {
+        let read = |page: &str| {
+            if obsidian { Page::read(&obsidian::outline(page), true) } else { Page::read(page, false) }
+        };
+        let (base, yours) = (read(base), read(yours));
         let mut now = same_words(&base.items, &yours.items);
         let before = vec![None; yours.items.len()];
         let mut edits = Edits { now: now.clone(), before, base, yours, renamed: BTreeMap::new() };
@@ -291,8 +327,8 @@ impl Edits {
 
     fn reworded(&self, b: usize, y: usize) -> bool {
         let (b, y) = (&self.base.items[b], &self.yours.items[y]);
-        let gone = |a: &[String], b: &[String]| a.iter().any(|l| !has(b, l));
-        b.words != y.words || gone(&b.links, &y.links) || gone(&y.links, &b.links) || !y.block.children.is_empty()
+        let gone = |a: &[Link], b: &[Link]| a.iter().any(|l| !b.contains(l));
+        b.words != y.words || gone(&b.links, &y.links) || gone(&y.links, &b.links) || y.links.iter().any(Link::is_typed) || !y.block.children.is_empty()
     }
 
     /// The headings that are there only because of the user.
@@ -301,7 +337,8 @@ impl Edits {
         self.yours.headings.keys().filter(move |p| !known.contains(p))
     }
 
-    fn count(&self) -> usize {
+    /// How many lines the user changed, added, moved or removed. Folding a block doesn't count.
+    pub fn count(&self) -> usize {
         let changed = |(b, y): (usize, &Option<usize>)| y.is_none_or(|y| self.moved(b, y) || self.reworded(b, y));
         let lines = self.now.iter().enumerate().filter(|&e| changed(e)).count();
         let own = self.before.iter().zip(&self.yours.items).filter(|(b, y)| b.is_none() && !y.inside).count();
@@ -310,21 +347,16 @@ impl Edits {
     }
 }
 
-/// How many lines the user changed, added, moved or removed. Folding a block doesn't count.
-pub(super) fn count(base: &str, yours: &str) -> usize {
-    Edits::find(base, yours).count()
-}
-
-/// The properties the user gave the page.
+/// The properties the user gave the page, in Logseq.
 pub(super) fn own_properties(yours: &str) -> Vec<String> {
     blocks(yours).0.into_iter().filter(|l| !l.starts_with("fsq-")).collect()
 }
 
-/// The entries of a page, and all it links to.
-pub(super) fn entries_and_links(body: &str) -> (usize, HashSet<String>) {
-    let page = Page::read(body);
+/// The entries of an outline, and the notes it links to, in lower case.
+pub(super) fn entries_and_links(outline: &str, obsidian: bool) -> (usize, HashSet<String>) {
+    let page = Page::read(outline, obsidian);
     let entries = page.items.iter().filter(|i| !i.path.is_empty() && !i.inside && !i.links.is_empty()).count();
-    (entries, page.items.iter().flat_map(|i| &i.links).map(|l| l.to_lowercase()).collect())
+    (entries, page.items.iter().flat_map(|i| &i.links).map(|l| l.note.clone()).collect())
 }
 
 /// Where things go on the new page. The server can name its sections anew, and then one of
@@ -360,17 +392,24 @@ impl<'a> Places<'a> {
                 user_named.insert(to, &edits.renamed[path]);
             }
         }
-        let mut fresh_at: BTreeMap<Path, Path> = BTreeMap::new();
-        for path in fresh.headings.keys() {
+        let mut places = Places { edits, fresh, follow, fresh_at: BTreeMap::new(), taken: HashSet::new() };
+        let (sections, parts): (Vec<&Path>, Vec<&Path>) = fresh.headings.keys().partition(|p| p.len() == 1);
+        for path in sections.into_iter().chain(parts) {
             let to = match user_named.get(&path[..]) {
                 Some(&to) => to.clone(),
-                None if path.len() > 1 && !edits.renamed.contains_key(path) => [&fresh_at[&path[..1]], &path[1..]].concat(),
+                None if path.len() > 1 && !edits.renamed.contains_key(path) => [&places.fresh_at[&path[..1]], &path[1..]].concat(),
                 None => edits.place(path),
             };
-            fresh_at.insert(path.clone(), to);
+            // A part is where the user has it, but that section can have another name now.
+            let to = if path.len() > 1 && !places.taken.contains(&to[..1]) {
+                [places.of_yours(&to[..1].to_vec()), to[1..].to_vec()].concat()
+            } else {
+                to
+            };
+            places.taken.insert(to.clone());
+            places.fresh_at.insert(path.clone(), to);
         }
-        let taken = fresh_at.values().cloned().collect();
-        Places { edits, fresh, follow, fresh_at, taken }
+        places
     }
 
     /// For a path in `fresh`.
@@ -399,68 +438,75 @@ struct Line {
     fresh: Option<usize>,
 }
 
-/// `fresh` with the user's edits. `anew` if the model was asked everything again, so that
-/// it says the same in other words.
-pub(super) fn merge(base: &str, yours: &str, fresh: &str, anew: bool) -> String {
-    let edits = Edits::find(base, yours);
-    let fresh = Page::read(fresh);
-    let (base, yours) = (&edits.base, &edits.yours);
-    let mut known = same_words(&fresh.items, &base.items);
-    similar_words(&fresh.items, &base.items, &mut known, |_, _, s| s >= SIMILAR);
-    if anew {
-        // What it says about a note now is what the user kept of it, and then what they deleted.
-        let kept: HashSet<&str> = base.items.iter().zip(&edits.now).filter(|(_, y)| y.is_some()).map(|(b, _)| b.words.as_str()).collect();
-        similar_words(&fresh.items, &base.items, &mut known, |_, b, _| kept.contains(b.words.as_str()));
-        similar_words(&fresh.items, &base.items, &mut known, |_, _, _| true);
-    }
-    let places = Places::find(&edits, &fresh, &known);
-
-    let mut lines: Vec<Line> = Vec::new();
-    let mut current: HashSet<usize> = HashSet::new(); // the items of `base` that are still there
-    for (f, item) in fresh.items.iter().enumerate() {
-        let Some(b) = known[f] else {
-            let typed = |(b, y): (&Option<usize>, &Item)| b.is_none() && y.words == item.words;
-            if !edits.before.iter().zip(&yours.items).any(typed) {
-                lines.push(Line { path: places.of_fresh(&item.path), block: item.block.clone(), yours: None, fresh: Some(f) });
-            }
-            continue;
-        };
-        current.insert(b);
-        let Some(y) = edits.now[b].filter(|&y| !yours.items[y].inside) else { continue };
-        let was = &base.items[b].path;
-        // What is in a section that the user named stays there, also if the server has other sections now.
-        let stays = edits.place(was) != *was && !fresh.headings.contains_key(was);
-        let path = if edits.moved(b, y) || stays { places.of_yours(&yours.items[y].path) } else { places.of_fresh(&item.path) };
-        let block = reword(&base.items[b], &yours.items[y], item);
-        lines.push(Line { path, block, yours: Some(y), fresh: Some(f) });
-    }
-    for (y, item) in yours.items.iter().enumerate().filter(|(_, i)| !i.inside) {
-        let keep = match edits.before[y] {
-            None => true,
-            Some(b) => !current.contains(&b) && (edits.moved(b, y) || edits.reworded(b, y)),
-        };
-        if keep {
-            lines.push(Line { path: places.of_yours(&item.path), block: item.block.clone(), yours: Some(y), fresh: None });
+impl Edits {
+    /// `fresh` with the user's edits, all in outlines. `anew` if the model was asked
+    /// everything again, so that it says the same in other words.
+    pub fn merge(&self, fresh: &str, anew: bool) -> String {
+        let edits = self;
+        let (base, yours) = (&edits.base, &edits.yours);
+        let fresh = Page::read(fresh, yours.obsidian);
+        let mut known = same_words(&fresh.items, &base.items);
+        similar_words(&fresh.items, &base.items, &mut known, |_, _, s| s >= SIMILAR);
+        if anew {
+            // What it says about a note now is what the user kept of it, and then what they deleted.
+            let kept: HashSet<&str> = base.items.iter().zip(&edits.now).filter(|(_, y)| y.is_some()).map(|(b, _)| b.words.as_str()).collect();
+            similar_words(&fresh.items, &base.items, &mut known, |_, b, _| kept.contains(b.words.as_str()));
+            similar_words(&fresh.items, &base.items, &mut known, |_, _, _| true);
         }
+        let places = Places::find(edits, &fresh, &known);
+
+        let mut lines: Vec<Line> = Vec::new();
+        let mut current: HashSet<usize> = HashSet::new(); // the items of `base` that are still there
+        for (f, item) in fresh.items.iter().enumerate() {
+            let Some(b) = known[f] else {
+                let typed = |(b, y): (&Option<usize>, &Item)| b.is_none() && y.words == item.words;
+                if !edits.before.iter().zip(&yours.items).any(typed) {
+                    lines.push(Line { path: places.of_fresh(&item.path), block: item.block.clone(), yours: None, fresh: Some(f) });
+                }
+                continue;
+            };
+            current.insert(b);
+            let Some(y) = edits.now[b].filter(|&y| !yours.items[y].inside) else { continue };
+            let was = &base.items[b].path;
+            // What is in a section that the user named stays there, also if the server has other sections now.
+            let stays = edits.place(was) != *was && !fresh.headings.contains_key(was);
+            let path = if edits.moved(b, y) || stays { places.of_yours(&yours.items[y].path) } else { places.of_fresh(&item.path) };
+            let block = reword(&base.items[b], &yours.items[y], item);
+            lines.push(Line { path, block, yours: Some(y), fresh: Some(f) });
+        }
+        for (y, item) in yours.items.iter().enumerate().filter(|(_, i)| !i.inside) {
+            let keep = match edits.before[y] {
+                None => true,
+                Some(b) => !current.contains(&b) && (edits.moved(b, y) || edits.reworded(b, y)),
+            };
+            if keep {
+                lines.push(Line { path: places.of_yours(&item.path), block: item.block.clone(), yours: Some(y), fresh: None });
+            }
+        }
+        // Those that the user worded stay, also if nothing is left below them.
+        let theirs: HashSet<&String> = base.headings.keys().filter_map(|p| p.last()).collect();
+        let worded = yours.headings.keys().filter(|p| !p.last().is_some_and(|name| theirs.contains(name)));
+        let places_of = worded.map(|p| places.of_yours(p)).chain(lines.iter().map(|l| l.path.clone()));
+        let headings: BTreeSet<Path> = places_of.flat_map(|p| (1..=p.len()).map(move |n| p[..n].to_vec())).collect();
+        let mut body = String::new();
+        Merged { places, lines, headings }.write(&Vec::new(), &mut body);
+        body
     }
-    let mut headings: BTreeSet<Path> = edits.own_headings().cloned().collect();
-    headings.extend(lines.iter().flat_map(|l| (1..=l.path.len()).map(|n| l.path[..n].to_vec())));
-    let mut body = String::new();
-    Merged { places, lines, headings }.write(&Vec::new(), &mut body);
-    body
 }
 
 /// The line as the user left it, with the notes that came since.
 fn reword(base: &Item, yours: &Item, fresh: &Item) -> Block {
     let mut block = yours.block.clone();
-    let add = |line: &str, links: Vec<&String>| links.iter().fold(line.to_string(), |line, l| format!("{line} [[{l}]]").trim_start().to_string());
+    let add = |line: &str, links: Vec<&Link>| links.iter().fold(line.to_string(), |line, l| format!("{line} [[{}]]", l.text).trim_start().to_string());
     block.lines[0] = if yours.words == base.words {
         let words = LINKS_AT_END.replace(&fresh.block.lines[0], "");
-        let theirs = fresh.links.iter().filter(|l| !has(&base.links, l) || has(&yours.links, l));
-        let own = yours.links.iter().filter(|l| !has(&base.links, l) && !has(&fresh.links, l));
+        // The user can have added a heading or other words to a link.
+        let as_typed = |l| yours.links.iter().find(|y| *y == l && y.is_typed()).unwrap_or(l);
+        let theirs = fresh.links.iter().filter(|l| !base.links.contains(l) || yours.links.contains(l)).map(as_typed);
+        let own = yours.links.iter().filter(|l| !base.links.contains(l) && !fresh.links.contains(l));
         add(&words, theirs.chain(own).collect())
     } else {
-        add(&block.lines[0], fresh.links.iter().filter(|l| !has(&base.links, l) && !has(&yours.links, l)).collect())
+        add(&block.lines[0], fresh.links.iter().filter(|l| !base.links.contains(l) && !yours.links.contains(l)).collect())
     };
     block
 }
@@ -488,11 +534,11 @@ impl Merged<'_> {
     fn heading(&self, path: &Path) -> Block {
         let theirs = || self.places.fresh.headings.iter().find(|(p, _)| self.places.of_fresh(p) == *path).map(|(_, b)| b);
         let yours = &self.places.edits.yours.headings;
-        // A part that the user made, in a section that has another name now.
-        let followed = || yours.iter().find(|(p, _)| self.places.of_yours(p) == *path).map(|(_, b)| b);
-        let block = yours.get(path).or_else(theirs).or_else(followed).cloned();
+        // A part that the user made or named, in a section that has another name now.
+        let followed = || yours.iter().find(|(p, _)| p.last() == path.last() && self.places.of_yours(p) == *path).map(|(_, b)| b);
+        let block = yours.get(path).or_else(followed).or_else(theirs).cloned();
         let mut block = block.unwrap_or(Block { lines: vec![path[path.len() - 1].clone()], children: Vec::new() });
-        let inside = self.lines.iter().filter(|l| l.path.starts_with(path) && !links(&l.block.text()).is_empty()).count();
+        let inside = self.lines.iter().filter(|l| l.path.starts_with(path) && !view::links(&l.block.text(), false).is_empty()).count();
         block.lines[0] = COUNT.replace(&block.lines[0], format!(" ({inside})")).into_owned();
         block
     }
@@ -523,7 +569,15 @@ impl Merged<'_> {
         let now = all(&edits.yours, &|p| self.places.of_yours(p), &|y| by_yours.get(&y).cloned());
         let before = all(&edits.base, &|p| self.places.of_yours(&edits.place(p)), &|b| by_yours.get(&edits.now[b]?).cloned());
         let sorted_by_user = !before.iter().filter(|n| now.contains(n)).eq(now.iter().filter(|n| before.contains(n)));
-        if sorted_by_user { weave(now, theirs) } else { weave(theirs, now) }
+        let mut all = if sorted_by_user { weave(now, theirs) } else { weave(theirs, now) };
+        // Whatever goes wrong above, nothing is left out.
+        let headings = self.headings.iter().cloned().filter_map(heading);
+        for node in headings.chain(lines.iter().map(|(i, _)| Node::Item(*i))) {
+            if !all.contains(&node) {
+                all.push(node);
+            }
+        }
+        all
     }
 }
 
@@ -541,6 +595,14 @@ fn weave(mut list: Vec<Node>, more: Vec<Node>) -> Vec<Node> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn merge(base: &str, yours: &str, fresh: &str, anew: bool) -> String {
+        Edits::find(base, yours, false).merge(fresh, anew)
+    }
+
+    fn count(base: &str, yours: &str) -> usize {
+        Edits::find(base, yours, false).count()
+    }
 
     const BASE: &str = "- What my dog does
 - Your pages: [[Pet]] [[Pet/food]]
@@ -690,6 +752,18 @@ mod tests {
         let page = merge(&parts(BASE), &yours, &parts(&fresh()), false);
         assert!(page.contains("- ## Out (5)\n") && page.contains("\t- **In town** (1)\n") && page.contains("\t- **Far away** (3)\n\t\t- Beach trip [[Jan 4th, 2026]]\n\t\t- River"), "{page}");
         assert!(!page.contains("Trips") && !page.contains("Walks"));
+
+        // The user named a part, and then the server named both it and its section anew.
+        let yours = parts(BASE).replace("**Trips** (2)", "**Far away** (2)\n\t\t- Pack the blanket").replace("\t- **In town** (2)\n", "\t- **In town** (2)\n\t\t- **Mud**\n");
+        let fresh = parts(&fresh()).replace("## Walks", "## Outside").replace("**Trips**", "**Journeys**");
+        let page = merge(&parts(BASE), &yours, &fresh, false);
+        assert!(page.contains("\t- **Far away** (2)\n\t\t- Pack the blanket\n\t\t- Beach trip") && page.contains("- ## Outside (5)\n"), "{page}");
+        assert!(!page.contains("Journeys") && !page.contains("Walks"), "{page}");
+        assert_eq!(merge(&fresh, &page, &fresh, false), page);
+        // The server has nothing for it any more.
+        let less = fresh.lines().filter(|l| !["Journeys", "Beach", "Forest"].iter().any(|w| l.contains(w))).map(|l| format!("{l}\n")).collect::<String>();
+        let page = merge(&parts(BASE), &yours, &less, false);
+        assert!(page.contains("- ## Outside (3)\n") && page.contains("\t- **Far away** (0)\n\t\t- Pack the blanket\n"), "{page}");
     }
 
     #[test]
@@ -708,7 +782,7 @@ mod tests {
     #[test]
     fn properties_of_the_user_are_found() {
         assert_eq!(own_properties("fsq-generated:: true\ntags:: [[Dog]]\nfsq-entries:: 2\n\n- a:: b\n"), ["tags:: [[Dog]]"]);
-        let (entries, links) = entries_and_links(BASE);
+        let (entries, links) = entries_and_links(BASE, false);
         assert_eq!((entries, links.len()), (8, 9));
         assert!(links.contains("pet"));
     }

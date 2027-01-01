@@ -1,16 +1,17 @@
-//! Pages an LLM writes from the user's notes, stored in their Logseq graph under
+//! Pages an LLM writes from the user's notes, stored in their notebook under
 //! the `fireSeqSearchKnowledgeBase/` namespace: `Topic`, the list of topics, and a
 //! page for each topic somebody asks for.
 //!
 //! `POST /kb/generate` starts a background job, or queues it if one is running;
 //! `GET /kb/status` follows it. `GET /kb/topics` is what there is, see `view`.
-//! Generating always replaces the page, hand edits included — that is what the
-//! button is for — but the previous text is copied out of the graph first, and
-//! a job that fails leaves the page as it was.
+//! `Topic` is replaced, hand edits included, and the page of a topic keeps them, see
+//! `edits`. The previous text is copied out of the notebook first, and a job that fails
+//! leaves the page as it was.
 
 mod edits;
 pub mod entries;
 pub mod memory;
+mod obsidian;
 mod repeats;
 pub mod topics;
 pub mod view;
@@ -24,6 +25,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use log::{error, info, warn};
 use regex::Regex;
 
+use self::edits::Edits;
 use self::memory::Memory;
 use self::view::{PageText, Snapshot, TopicRow, TopicView};
 use crate::app_state::AppState;
@@ -241,7 +243,8 @@ impl KbJob {
         let mut files = walk_notebook_at(notebook, software).map_err(|e| e.to_string())?;
         files.sort();
         let mut state = DefaultHasher::new();
-        (files, changed_at(&self.memory_file), model).hash(&mut state);
+        let templates = (*software == NotebookSoftware::Obsidian).then(|| changed_at(&notebook.join(".obsidian/templates.json")));
+        (files, templates, changed_at(&self.memory_file), model).hash(&mut state);
         let state = state.finish();
         let mut seen = self.seen.lock().unwrap();
         if let Some((_, snapshot)) = seen.as_ref().filter(|(then, _)| *then == state) {
@@ -267,11 +270,12 @@ fn changed_at(path: &Path) -> Option<u128> {
 /// The topic list for the panel (blocking). `None` if there is no `Topic` page yet.
 pub fn topics(app: &AppState, job: &KbJob) -> Result<Option<Vec<TopicRow>>, String> {
     let notebook = Path::new(&app.server_info.notebook_path);
-    if !page_file(notebook, KbPage::Topic.name()).is_some_and(|p| p.exists()) {
+    let pages = Pages::for_app(app);
+    if !pages.file(KbPage::Topic.name()).is_some_and(|p| p.exists()) {
         return Ok(None);
     }
     let seen = job.snapshot(notebook, &app.server_info.software, app.backend.chat_model_label())?;
-    let list = seen.topics(&topic_pages(notebook));
+    let list = seen.topics(&pages.topics());
     Ok(list.iter().any(|t| t.notes.is_some()).then_some(list))
 }
 
@@ -283,7 +287,8 @@ pub fn topic(app: &AppState, job: &KbJob, name: &str, sub: Option<&str>) -> Resu
     if let Some(sub) = sub {
         return Ok(seen.sub_topic(name, sub));
     }
-    let page = page_file(notebook, name).filter(|_| name != KbPage::Topic.name()).and_then(|path| {
+    let pages = Pages::for_app(app);
+    let page = pages.file(name).filter(|_| !name.eq_ignore_ascii_case(KbPage::Topic.name())).and_then(|path| {
         let text = std::fs::read_to_string(&path).ok()?;
         let written = property(&text, "fsq-updated").and_then(|t| t.get(..10)).map(str::to_string);
         let changed = || {
@@ -293,7 +298,7 @@ pub fn topic(app: &AppState, job: &KbJob, name: &str, sub: Option<&str>) -> Resu
         Some(PageText {
             written: written.or_else(changed)?,
             original: std::fs::read_to_string(job.written_file(name)).ok(),
-            ours: property(&text, ENTRIES).is_some(),
+            ours: pages.owns(&text, ENTRIES),
             text,
         })
     });
@@ -341,13 +346,11 @@ impl topics::Ask for ChatModel<'_> {
 }
 
 async fn generate(app: Arc<AppState>, job: Arc<KbJob>, page: KbPage, start_over: bool) -> Result<Written, String> {
-    let notebook = PathBuf::from(&app.server_info.notebook_path);
+    let root = PathBuf::from(&app.server_info.notebook_path);
     let software = app.server_info.software.clone();
-    if let KbPage::Of(topic) = &page {
-        check_replaceable(&notebook, topic)?;
-    }
+    let pages = Pages::for_app(&app);
+    pages.check(&page)?;
     job.progress("Building the label index", 0, 1);
-    let root = notebook.clone();
     let corpus = tokio::task::spawn_blocking(move || topics::Corpus::read(&root, &software))
         .await
         .map_err(|e| e.to_string())??;
@@ -364,14 +367,14 @@ async fn generate(app: Arc<AppState>, job: Arc<KbJob>, page: KbPage, start_over:
     // Also for the page of one topic: new notes may belong to it.
     let list = topics::build(&corpus, &llm, &mut memory, &progress).await?;
     // The page, and what it would be without the user's edits.
-    let (properties, body, ours) = match &page {
+    let (properties, own, body, ours) = match &page {
         KbPage::Topic => {
             if list.listed(&corpus) == 0 {
                 return Err("no topic has enough notes for a list, so the page was left alone".to_string());
             }
-            let body = list.render(&corpus, |topic| page_file(&notebook, topic).is_some_and(|p| p.exists()));
+            let body = list.render(&corpus, |topic| pages.file(topic).is_some_and(|p| p.exists()));
             let (reached, all) = list.reach(&corpus);
-            (format!("fsq-topics:: {}\nfsq-notes:: {reached} of {all}", list.listed(&corpus)), body.clone(), body)
+            (format!("fsq-topics:: {}\nfsq-notes:: {reached} of {all}", list.listed(&corpus)), Vec::new(), body.clone(), body)
         }
         KbPage::Of(topic) => {
             let page = entries::write(&corpus, &list, topic, &llm, &mut memory, &progress).await?;
@@ -382,27 +385,29 @@ async fn generate(app: Arc<AppState>, job: Arc<KbJob>, page: KbPage, start_over:
             }
             // Read now and not before the questions, which take minutes.
             let read = |path: Option<PathBuf>| std::fs::read_to_string(path?).ok();
-            let (now, mut own) = match (read(Some(job.written_file(topic))), read(page_file(&notebook, topic))) {
+            let (now, own) = match (read(Some(job.written_file(topic))), read(pages.file(topic))) {
                 (Some(base), Some(yours)) => {
-                    (page.finish(edits::merge(&base, &yours, &page.body, anew)), edits::own_properties(&yours))
+                    let edits = Edits::find(&base, &yours, pages.obsidian);
+                    (page.finish(edits.merge(&page.body, anew)), pages.own_properties(&yours))
                 }
                 _ => (page.finish(page.body.clone()), Vec::new()),
             };
-            own.insert(0, format!("{ENTRIES}:: {}\nfsq-notes:: {} of {}", now.entries, now.reached, now.notes));
-            (own.join("\n"), now.body, ours.body)
+            let properties = format!("{ENTRIES}:: {}\nfsq-notes:: {} of {}", now.entries, now.reached, now.notes);
+            (properties, own, now.body, ours.body)
         }
     };
     let now = timestamp(&jiff::Zoned::now());
-    let start = format!("fsq-generated:: true\nfsq-model:: {model}\nfsq-updated:: {now}\n{properties}\n\n");
-    let text = start.clone() + &body;
-    let written = replace_page(&notebook, &page, &text, &job.backup_dir).map_err(|e| format!("could not write the page: {e}"))?;
+    let text = |body: &str| pages.text(model, &now, &properties, &own, body);
+    // The model can take minutes. A file may have appeared while it worked.
+    pages.check(&page)?;
+    let written = pages.replace(&page, &text(&body), &job.backup_dir).map_err(|e| format!("could not write the page: {e}"))?;
     let copy = job.written_file(page.name());
-    if let Err(e) = std::fs::create_dir_all(&job.written_dir).and_then(|_| std::fs::write(&copy, start + &ours)) {
+    if let Err(e) = std::fs::create_dir_all(&job.written_dir).and_then(|_| std::fs::write(&copy, text(&ours))) {
         warn!("knowledge base: edits of {} will be lost the next time, {} was not saved: {e}", page.name(), copy.display());
         let _ = std::fs::remove_file(&copy); // an older copy would make the new text look like edits
     }
     if let KbPage::Of(topic) = &page {
-        if let Err(e) = link_from_list(&notebook, &job.written_file(KbPage::Topic.name()), topic) {
+        if let Err(e) = pages.link_from_list(&job.written_file(KbPage::Topic.name()), topic) {
             warn!("knowledge base: Topic has no link to {topic} until it is regenerated: {e}");
         }
     }
@@ -415,31 +420,9 @@ async fn generate(app: Arc<AppState>, job: Arc<KbJob>, page: KbPage, start_over:
 /// Only on a topic's page: how many entries it has.
 const ENTRIES: &str = "fsq-entries";
 
-/// Pages in this namespace that have no `fsq-entries` come from somewhere else, such
-/// as an earlier version or the user. They are not replaced.
-fn check_replaceable(notebook: &Path, topic: &str) -> Result<(), String> {
-    let path = page_file(notebook, topic).ok_or_else(|| format!("{topic} can't be the name of a page"))?;
-    match std::fs::read_to_string(&path) {
-        Ok(text) if property(&text, ENTRIES).is_none() => Err(format!(
-            "there already is a page {KB_NAMESPACE}/{topic} in another form. Rename or delete it to get a new one"
-        )),
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{} can't be read: {e}", path.display())),
-        _ => Ok(()),
-    }
-}
-
 /// Local time to the second, so two runs on one day can be told apart.
 fn timestamp(t: &jiff::Zoned) -> String {
     t.strftime("%Y-%m-%d %H:%M:%S").to_string()
-}
-
-/// Where Logseq keeps the generated page `name`. `None` if the name can't be a
-/// plain file name.
-fn page_file(notebook: &Path, name: &str) -> Option<PathBuf> {
-    if name.contains(['/', '\\', '\0']) || name.is_empty() {
-        return None;
-    }
-    Some(notebook.join("pages").join(format!("{}{}.md", file_prefix(notebook), file_stem(name))))
 }
 
 /// New graphs write the `/` of a namespace as `___`, older ones as `%2F`; the wrong
@@ -452,22 +435,8 @@ fn file_prefix(notebook: &Path) -> String {
     format!("{KB_NAMESPACE}{}", if TRIPLE.is_match(&config) { "___" } else { "%2F" })
 }
 
-/// The topics that have a generated page, in order.
-fn topic_pages(notebook: &Path) -> Vec<String> {
-    let prefix = file_prefix(notebook);
-    let name = |file: std::fs::DirEntry| {
-        let file = file.file_name().into_string().ok()?;
-        let stem = file.strip_prefix(&prefix)?.strip_suffix(".md")?;
-        let name = urlencoding::decode(&stem.replace("___", "/")).ok()?.into_owned();
-        (!name.contains('/') && name != KbPage::Topic.name()).then_some(name)
-    };
-    let mut names: Vec<String> =
-        std::fs::read_dir(notebook.join("pages")).into_iter().flatten().flatten().filter_map(name).collect();
-    names.sort();
-    names
-}
-
-/// Logseq percent-encodes what some file systems don't allow in a name.
+/// Logseq percent-encodes what some file systems don't allow in a name. So are the names
+/// next to the database.
 fn file_stem(name: &str) -> String {
     let encode = |c: char| if "<>:\"|?*#%".contains(c) { format!("%{:02X}", c as u32) } else { c.to_string() };
     name.chars().map(encode).collect()
@@ -475,78 +444,185 @@ fn file_stem(name: &str) -> String {
 
 /// A page property, from the lines at the top of the page.
 fn property<'a>(text: &'a str, name: &str) -> Option<&'a str> {
-    text.lines().take_while(|l| l.contains("::")).find_map(|l| l.strip_prefix(name)?.strip_prefix("::")).map(str::trim)
+    let mut lines = text.lines();
+    if text.starts_with("---\n") || text.starts_with("---\r\n") {
+        lines.next();
+        return lines.take_while(|l| *l != "---").find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
+            .map(|v| v.trim().trim_matches(['"', '\'']));
+    }
+    lines.take_while(|l| l.contains("::")).find_map(|l| l.strip_prefix(name)?.strip_prefix("::")).map(str::trim)
 }
 
-/// All generated pages that exist, `Topic` first.
-pub fn page_infos(notebook: &Path) -> Vec<PageInfo> {
-    let pages = [KbPage::Topic].into_iter().chain(topic_pages(notebook).into_iter().map(KbPage::Of));
-    pages.filter_map(|page| page_info(notebook, &page)).collect()
+/// Logseq stores a flat namespace in pages/. Obsidian uses a real folder
+/// and literal file names, including spaces and percent signs.
+pub(crate) struct Pages<'a> {
+    notebook: &'a Path,
+    dir: PathBuf,
+    prefix: String,
+    obsidian: bool,
 }
 
-/// `None` if the page doesn't exist.
-fn page_info(notebook: &Path, page: &KbPage) -> Option<PageInfo> {
-    let path = page_file(notebook, page.name())?;
-    let text = std::fs::read_to_string(&path).ok()?;
-    Some(PageInfo {
-        page: page.clone(),
-        updated: property(&text, "fsq-updated").map(str::to_string),
-        topics: property(&text, "fsq-topics").and_then(|n| n.parse().ok()),
-        entries: property(&text, ENTRIES).and_then(|n| n.parse().ok()),
-        notes: property(&text, "fsq-notes").map(str::to_string),
-        changed_at: (changed_at(&path)? / 1_000_000) as u64,
-    })
-}
+impl<'a> Pages<'a> {
+    pub(crate) fn for_app(app: &'a AppState) -> Self {
+        Self::new(Path::new(&app.server_info.notebook_path), &app.server_info.software)
+    }
 
-/// Saves the old text outside the graph, then swaps in the new one.
-fn replace_page(notebook: &Path, page: &KbPage, text: &str, backup_dir: &Path) -> std::io::Result<Written> {
-    let path = page_file(notebook, page.name()).ok_or(std::io::ErrorKind::InvalidInput)?;
-    let previous = match std::fs::read(&path) {
-        Ok(old) => {
-            std::fs::create_dir_all(backup_dir)?;
-            let copy = backup_dir.join(format!("{}-{}.md", file_stem(page.name()), now()));
-            std::fs::write(&copy, old)?;
-            Some(copy.to_string_lossy().into_owned())
+    fn new(notebook: &'a Path, software: &NotebookSoftware) -> Self {
+        let obsidian = *software == NotebookSoftware::Obsidian;
+        let dir = notebook.join(if obsidian { KB_NAMESPACE } else { "pages" });
+        let prefix = if obsidian { String::new() } else { file_prefix(notebook) };
+        Self { notebook, dir, prefix, obsidian }
+    }
+
+    fn file(&self, name: &str) -> Option<PathBuf> {
+        if name.contains(['/', '\\', '\0']) || name.is_empty() || self.leads_away(&self.dir) {
+            return None;
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
-    };
-    swap_in(notebook, &path, text)?;
-    let file = path.strip_prefix(notebook).unwrap_or(&path).to_string_lossy().replace('\\', "/");
-    Ok(Written { file, previous })
-}
-
-/// Swaps in a page with a rename, so Logseq never reads a half-written one.
-fn swap_in(notebook: &Path, path: &Path, text: &str) -> std::io::Result<()> {
-    std::fs::create_dir_all(notebook.join("pages"))?;
-    // Logseq ignores dot files.
-    let temp = notebook.join("pages").join(format!(".{KB_NAMESPACE}.tmp"));
-    std::fs::write(&temp, text)?;
-    std::fs::rename(&temp, path)
-}
-
-/// Adds the link to the page of `topic` to the `Topic` page, and to the copy of what the
-/// server wrote, so that it doesn't look like an edit. The rest of the page stays.
-fn link_from_list(notebook: &Path, copy: &Path, topic: &str) -> std::io::Result<()> {
-    let list = page_file(notebook, KbPage::Topic.name()).ok_or(std::io::ErrorKind::InvalidInput)?;
-    let with_link = |path: &Path| std::fs::read_to_string(path).ok().and_then(|t| topics::with_page_link(&t, topic));
-    if let Some(text) = with_link(&list) {
-        swap_in(notebook, &list, &text)?;
+        let stem = if self.obsidian {
+            if name.starts_with('.') || name.contains(['#', '^', '|', '[', ']', ':']) || name.chars().any(char::is_control) {
+                return None;
+            }
+            name.to_string()
+        } else {
+            file_stem(name)
+        };
+        let path = self.dir.join(format!("{}{stem}.md", self.prefix));
+        (!self.leads_away(&path)).then_some(path)
     }
-    if let Some(text) = with_link(copy) {
-        std::fs::write(copy, text)?;
-    }
-    Ok(())
-}
 
-/// Only Logseq so far: `Topic` is made of `[[links]]` between Logseq pages.
-pub fn supported(software: &NotebookSoftware) -> bool {
-    matches!(software, NotebookSoftware::Logseq)
+    /// In a vault the folder is the server's own, and it must not write anywhere else.
+    /// `pages/` of Logseq is the user's, who may have it in another place.
+    fn leads_away(&self, path: &Path) -> bool {
+        self.obsidian && path.is_symlink()
+    }
+
+    /// The file of a page. `own` are the properties the user gave it.
+    fn text(&self, model: &str, now: &str, properties: &str, own: &[String], body: &str) -> String {
+        if self.obsidian {
+            return obsidian::markdown(model, now, properties, own, body);
+        }
+        let own: String = own.iter().map(|line| format!("{line}\n")).collect();
+        format!("fsq-generated:: true\nfsq-model:: {model}\nfsq-updated:: {now}\n{properties}\n{own}\n{body}")
+    }
+
+    fn own_properties(&self, page: &str) -> Vec<String> {
+        if self.obsidian { obsidian::own_properties(page) } else { edits::own_properties(page) }
+    }
+
+    fn owns(&self, text: &str, marker: &str) -> bool {
+        property(text, marker).is_some() && (!self.obsidian || property(text, "fsq-generated") == Some("true"))
+    }
+
+    /// Never replace a user's page that happens to have the same name.
+    fn check(&self, page: &KbPage) -> Result<(), String> {
+        let name = page.name();
+        let path = self.file(name).ok_or_else(|| format!("unsafe page path for {name}"))?;
+        let marker = match page {
+            KbPage::Topic if !self.obsidian => return Ok(()),
+            KbPage::Topic => "fsq-topics",
+            KbPage::Of(_) => ENTRIES,
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(text) if !self.owns(&text, marker) => Err(format!(
+                "there already is a page {KB_NAMESPACE}/{name} in another form. Rename or delete it to get a new one"
+            )),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{} can't be read: {e}", path.display())),
+            _ => Ok(()),
+        }
+    }
+
+    fn topics(&self) -> Vec<String> {
+        if self.leads_away(&self.dir) {
+            return Vec::new();
+        }
+        let name = |file: std::fs::DirEntry| {
+            let file = file.file_name().into_string().ok()?;
+            let stem = file.strip_prefix(&self.prefix)?.strip_suffix(".md")?;
+            let name = if self.obsidian {
+                stem.to_string()
+            } else {
+                urlencoding::decode(&stem.replace("___", "/")).ok()?.into_owned()
+            };
+            (!name.eq_ignore_ascii_case(KbPage::Topic.name()) && self.file(&name).is_some()).then_some(name)
+        };
+        let mut names: Vec<String> = std::fs::read_dir(&self.dir).into_iter().flatten().flatten().filter_map(name).collect();
+        names.sort();
+        names
+    }
+
+    pub(crate) fn infos(&self) -> Vec<PageInfo> {
+        let pages = [KbPage::Topic].into_iter().chain(self.topics().into_iter().map(KbPage::Of));
+        pages.filter_map(|page| self.info(&page)).collect()
+    }
+
+    fn info(&self, page: &KbPage) -> Option<PageInfo> {
+        let path = self.file(page.name())?;
+        let text = std::fs::read_to_string(&path).ok()?;
+        Some(PageInfo {
+            page: page.clone(),
+            updated: property(&text, "fsq-updated").map(str::to_string),
+            topics: property(&text, "fsq-topics").and_then(|n| n.parse().ok()),
+            entries: property(&text, ENTRIES).and_then(|n| n.parse().ok()),
+            notes: property(&text, "fsq-notes").map(str::to_string),
+            changed_at: (changed_at(&path)? / 1_000_000) as u64,
+        })
+    }
+
+    /// Save the old text outside the notebook, then swap in the new one.
+    fn replace(&self, page: &KbPage, text: &str, backup_dir: &Path) -> std::io::Result<Written> {
+        let path = self.file(page.name()).ok_or(std::io::ErrorKind::InvalidInput)?;
+        let previous = match std::fs::read(&path) {
+            Ok(old) => {
+                std::fs::create_dir_all(backup_dir)?;
+                let copy = backup_dir.join(format!("{}-{}.md", file_stem(page.name()), now()));
+                std::fs::write(&copy, old)?;
+                Some(copy.to_string_lossy().into_owned())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        self.swap_in(&path, text)?;
+        let file = path.strip_prefix(self.notebook).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+        Ok(Written { file, previous })
+    }
+
+    /// With a rename, so that the app never reads a half-written page.
+    fn swap_in(&self, path: &Path, text: &str) -> std::io::Result<()> {
+        use std::io::Write;
+        std::fs::create_dir_all(&self.dir)?;
+        // Both apps ignore dot files.
+        let temp = self.dir.join(format!(".{KB_NAMESPACE}.tmp"));
+        let _ = std::fs::remove_file(&temp); // from a run that was interrupted
+        let mut file = std::fs::File::create_new(&temp)?;
+        let result = file.write_all(text.as_bytes()).and_then(|_| std::fs::rename(&temp, path));
+        if result.is_err() {
+            let _ = std::fs::remove_file(temp);
+        }
+        result
+    }
+
+    /// Update both the live list and the copy used to recognize hand edits.
+    fn link_from_list(&self, copy: &Path, topic: &str) -> std::io::Result<()> {
+        let list = self.file(KbPage::Topic.name()).ok_or(std::io::ErrorKind::InvalidInput)?;
+        self.check(&KbPage::Topic).map_err(std::io::Error::other)?;
+        let with_link = |path: &Path| std::fs::read_to_string(path).ok().and_then(|t| topics::with_page_link(&t, topic));
+        if let Some(text) = with_link(&list) {
+            self.swap_in(&list, &text)?;
+        }
+        if let Some(text) = with_link(copy) {
+            std::fs::write(copy, text)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pages(root: &Path) -> Pages<'_> {
+        Pages::new(root, &NotebookSoftware::Logseq)
+    }
 
     fn graph(config: &str) -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
@@ -559,13 +635,13 @@ mod tests {
     fn file_name_follows_the_graph_setting() {
         let name = |config: &str| {
             let g = graph(config);
-            let p = page_file(g.path(), "Topic").unwrap();
+            let p = pages(g.path()).file("Topic").unwrap();
             p.file_name().unwrap().to_string_lossy().into_owned()
         };
         assert_eq!(name("{:file/name-format :triple-lowbar}"), "fireSeqSearchKnowledgeBase___Topic.md");
         assert_eq!(name("{\n ;; :file/name-format :triple-lowbar\n}"), "fireSeqSearchKnowledgeBase%2FTopic.md");
         assert_eq!(name(""), "fireSeqSearchKnowledgeBase%2FTopic.md");
-        assert!(page_file(Path::new("/g"), "../../etc/passwd").is_none());
+        assert!(pages(Path::new("/g")).file("../../etc/passwd").is_none());
     }
 
     #[test]
@@ -575,16 +651,28 @@ mod tests {
         std::fs::create_dir_all(g.path().join("pages")).unwrap();
         std::fs::write(g.path().join("pages/Topic.md"), "the user's own page").unwrap();
 
-        let first = replace_page(g.path(), &KbPage::Topic, "one", backup.path()).unwrap();
+        let first = pages(g.path()).replace(&KbPage::Topic, "one", backup.path()).unwrap();
         assert_eq!(first.file, "pages/fireSeqSearchKnowledgeBase___Topic.md");
         assert!(first.previous.is_none());
         std::fs::write(g.path().join(&first.file), "edited by hand").unwrap();
 
-        let second = replace_page(g.path(), &KbPage::Topic, "two", backup.path()).unwrap();
+        let second = pages(g.path()).replace(&KbPage::Topic, "two", backup.path()).unwrap();
         assert_eq!(std::fs::read_to_string(g.path().join(&second.file)).unwrap(), "two");
         assert_eq!(std::fs::read_to_string(second.previous.unwrap()).unwrap(), "edited by hand");
         assert_eq!(std::fs::read_to_string(g.path().join("pages/Topic.md")).unwrap(), "the user's own page");
         assert_eq!(std::fs::read_dir(g.path().join("pages")).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pages_can_be_in_another_place_in_logseq() {
+        let (g, elsewhere) = (graph("{:file/name-format :triple-lowbar}"), tempfile::tempdir().unwrap());
+        std::os::unix::fs::symlink(elsewhere.path(), g.path().join("pages")).unwrap();
+        // A run was interrupted while it wrote.
+        std::fs::write(elsewhere.path().join(format!(".{KB_NAMESPACE}.tmp")), "half a p").unwrap();
+        pages(g.path()).replace(&KbPage::Of("Tea".into()), "fsq-entries:: 1\n", &g.path().join("b")).unwrap();
+        assert_eq!(pages(g.path()).topics(), ["Tea"]);
+        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 1);
     }
 
     #[test]
@@ -615,10 +703,10 @@ mod tests {
     #[test]
     fn page_info_comes_from_the_page_itself() {
         let g = graph("{:file/name-format :triple-lowbar}");
-        assert_eq!(page_info(g.path(), &KbPage::Topic), None);
+        assert_eq!(pages(g.path()).info(&KbPage::Topic), None);
         let text = "fsq-generated:: true\nfsq-updated:: 2026-01-02 03:04:05\nfsq-topics:: 32\nfsq-notes:: 7 of 9\n\n- fsq-topics:: 9\n";
-        replace_page(g.path(), &KbPage::Topic, text, &g.path().join("b")).unwrap();
-        let info = page_info(g.path(), &KbPage::Topic).unwrap();
+        pages(g.path()).replace(&KbPage::Topic, text, &g.path().join("b")).unwrap();
+        let info = pages(g.path()).info(&KbPage::Topic).unwrap();
         assert_eq!((info.updated.as_deref(), info.topics, info.notes.as_deref()), (Some("2026-01-02 03:04:05"), Some(32), Some("7 of 9")));
     }
 
@@ -651,29 +739,29 @@ mod tests {
     fn a_page_in_another_form_is_not_replaced() {
         let g = graph("{:file/name-format :triple-lowbar}");
         let page = KbPage::Of("Food".to_string());
-        assert!(check_replaceable(g.path(), "Food").is_ok());
-        replace_page(g.path(), &page, "fsq-generated:: true\nfsq-sources:: 55\n\n- fsq-entries:: 1\n", &g.path().join("b")).unwrap();
-        assert!(check_replaceable(g.path(), "Food").unwrap_err().contains("another form"));
-        replace_page(g.path(), &page, "fsq-generated:: true\nfsq-entries:: 5\n\n- tea\n", &g.path().join("b")).unwrap();
-        assert!(check_replaceable(g.path(), "Food").is_ok());
-        assert_eq!(page_info(g.path(), &page).unwrap().entries, Some(5));
-        assert!(check_replaceable(g.path(), "a/b").is_err());
+        assert!(pages(g.path()).check(&page).is_ok());
+        pages(g.path()).replace(&page, "fsq-generated:: true\nfsq-sources:: 55\n\n- fsq-entries:: 1\n", &g.path().join("b")).unwrap();
+        assert!(pages(g.path()).check(&page).unwrap_err().contains("another form"));
+        pages(g.path()).replace(&page, "fsq-generated:: true\nfsq-entries:: 5\n\n- tea\n", &g.path().join("b")).unwrap();
+        assert!(pages(g.path()).check(&page).is_ok());
+        assert_eq!(pages(g.path()).info(&page).unwrap().entries, Some(5));
+        assert!(pages(g.path()).check(&KbPage::Of("a/b".into())).is_err());
     }
 
     #[test]
     fn a_new_page_is_linked_from_the_list() {
         let g = graph("{:file/name-format :triple-lowbar}");
         let copy = g.path().join("copy.md");
-        link_from_list(g.path(), &copy, "Tea").unwrap(); // no Topic page: nothing to do
-        assert!(!copy.exists() && !page_file(g.path(), "Topic").unwrap().exists());
+        pages(g.path()).link_from_list(&copy, "Tea").unwrap(); // no Topic page: nothing to do
+        assert!(!copy.exists() && !pages(g.path()).file("Topic").unwrap().exists());
         let list = "- ## Records\n\t- **Tea**\n\t\t- 20 notes, 3 diary days · start from [[Tea]]\n";
-        replace_page(g.path(), &KbPage::Topic, &format!("{list}- mine\n"), &g.path().join("b")).unwrap();
+        pages(g.path()).replace(&KbPage::Topic, &format!("{list}- mine\n"), &g.path().join("b")).unwrap();
         std::fs::write(&copy, list).unwrap();
         for _ in 0..2 {
-            link_from_list(g.path(), &copy, "Tea").unwrap();
+            pages(g.path()).link_from_list(&copy, "Tea").unwrap();
         }
         let link = "\t\t- Page: [[fireSeqSearchKnowledgeBase/Tea]]\n";
-        assert_eq!(std::fs::read_to_string(page_file(g.path(), "Topic").unwrap()).unwrap(), format!("{list}{link}- mine\n"));
+        assert_eq!(std::fs::read_to_string(pages(g.path()).file("Topic").unwrap()).unwrap(), format!("{list}{link}- mine\n"));
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), format!("{list}{link}"));
     }
 
@@ -681,15 +769,15 @@ mod tests {
     fn the_pages_of_topics_are_found_by_their_file_names() {
         for config in ["{:file/name-format :triple-lowbar}", ""] {
             let g = graph(config);
-            assert!(topic_pages(g.path()).is_empty());
+            assert!(pages(g.path()).topics().is_empty());
             for page in [KbPage::Topic, KbPage::Of("C#: why?".to_string()), KbPage::Of("信用卡".to_string())] {
-                replace_page(g.path(), &page, "fsq-updated:: 2026-01-02\n", &g.path().join("b")).unwrap();
+                pages(g.path()).replace(&page, "fsq-updated:: 2026-01-02\n", &g.path().join("b")).unwrap();
             }
             for other in ["Food.md", "fireSeqSearchKnowledgeBase___Food___old.md", "fireSeqSearchKnowledgeBase.md"] {
                 std::fs::write(g.path().join("pages").join(other), "").unwrap();
             }
-            assert_eq!(topic_pages(g.path()), ["C#: why?", "信用卡"]);
-            let infos = page_infos(g.path());
+            assert_eq!(pages(g.path()).topics(), ["C#: why?", "信用卡"]);
+            let infos = pages(g.path()).infos();
             assert_eq!((infos.len(), &infos[0].page), (3, &KbPage::Topic));
             assert!(infos.iter().all(|i| i.changed_at > 0));
         }
@@ -698,7 +786,7 @@ mod tests {
     #[test]
     fn names_are_written_the_way_logseq_does() {
         let g = graph("{:file/name-format :triple-lowbar}");
-        let p = page_file(g.path(), "C#: why? 100%").unwrap();
+        let p = pages(g.path()).file("C#: why? 100%").unwrap();
         assert_eq!(p.file_name().unwrap().to_string_lossy(), "fireSeqSearchKnowledgeBase___C%23%3A why%3F 100%25.md");
     }
 }
