@@ -15,6 +15,10 @@ use super::topics::{Ask, Corpus, Progress, Prompt, Topic, TopicList};
 
 const PASSAGE_BATCH: usize = 8;
 const MAX_ENTRIES_PER_PASSAGE: usize = 3;
+/// For a whole note. An entry leads to a note and doesn't retell it, but a diary day can
+/// be about several things.
+const MAX_ENTRIES_PER_PAGE: usize = 3;
+const MAX_ENTRIES_PER_DAY: usize = 6;
 const FILE_BATCH: usize = 25;
 const MAX_SECTIONS: usize = 8;
 const MAX_NAME_CHARS: usize = 50;
@@ -107,13 +111,18 @@ fn answers(reply: &str) -> impl Iterator<Item = (usize, &str)> {
     })
 }
 
-fn section_names(reply: &str) -> Vec<String> {
+/// `2. Food` without the number.
+fn without_number(line: &str) -> std::borrow::Cow<'_, str> {
     lazy_static! {
-        static ref NUMBER: Regex = Regex::new(r"^\W*\d+[.)]\s*").unwrap();
+        static ref NUMBER: Regex = Regex::new(r"^\W*\d+[.)]\s+").unwrap();
     }
+    NUMBER.replace(line, "")
+}
+
+fn section_names(reply: &str) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for line in reply.lines() {
-        let Some(name) = plain(&NUMBER.replace(line, ""), "") else { continue };
+        let Some(name) = plain(&without_number(line), "") else { continue };
         let name = name.trim_end_matches([':', '：', '*', ' ']).to_string();
         let double = names.iter().any(|n| n.to_lowercase() == name.to_lowercase());
         if !double && name != OTHER && name.chars().count() < MAX_NAME_CHARS {
@@ -151,11 +160,24 @@ impl<A: Ask> Writer<'_, A> {
         let silent: Vec<&Passage> = all.iter().copied().filter(|p| !spoken.contains(&p.note)).collect();
         self.read("Looking for short mentions", MENTIONS, &silent, &mut known.mentions).await?;
 
-        // Two notes can say the same.
-        let mut found: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
+        let mut said: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
         for p in &passages {
             for e in [&known.entries, &known.mentions].into_iter().filter_map(|m| m.get(&p.key)).flatten() {
-                found.entry(e).or_default().insert(p.note);
+                let entries = said.entry(p.note).or_default();
+                if !entries.contains(&e.as_str()) {
+                    entries.push(e);
+                }
+            }
+        }
+        let combined = self.combine(&said, &mut known.combined).await?;
+        for (n, entries) in &combined {
+            said.insert(*n, entries.iter().map(String::as_str).collect());
+        }
+        // Two notes can say the same.
+        let mut found: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
+        for (n, entries) in &said {
+            for e in entries {
+                found.entry(e).or_default().insert(*n);
             }
         }
         let mut entries: Vec<&str> = found.keys().copied().collect();
@@ -244,6 +266,49 @@ impl<A: Ask> Writer<'_, A> {
         Ok(())
     }
 
+    /// A long note is read in parts, and each part gives entries of its own. So those of
+    /// one note are looked at together, and replaced if there are too many. Returns only
+    /// these notes. Without a usable answer a note keeps what it has.
+    async fn combine(
+        &self,
+        said: &BTreeMap<usize, Vec<&str>>,
+        known: &mut BTreeMap<String, Vec<String>>,
+    ) -> Result<BTreeMap<usize, Vec<String>>, String> {
+        let limit = |n: usize| match (self.c.is_clipped(n), self.c.is_day(n)) {
+            (true, _) => (1, ARTICLE),
+            (_, true) => (MAX_ENTRIES_PER_DAY, DAY),
+            _ => (MAX_ENTRIES_PER_PAGE, PAGE),
+        };
+        let key = |n: usize, entries: &[&str]| text_key(self.c.title(n), &entries.join("\n"));
+        let many: Vec<(usize, &[&str], String)> = said
+            .iter()
+            .filter(|(n, entries)| entries.len() > limit(**n).0)
+            .map(|(n, entries)| (*n, entries.as_slice(), key(*n, entries)))
+            .collect();
+        known.retain(|k, _| many.iter().any(|m| m.2 == *k));
+        let todo: Vec<_> = many.iter().filter(|m| !known.contains_key(&m.2)).collect();
+        for (i, (n, entries, key)) in todo.iter().enumerate() {
+            (self.progress)("Combining the entries of long notes", i, todo.len());
+            let (max, kind) = limit(*n);
+            let system = COMBINE
+                .replace("{kind}", kind)
+                .replace("{max}", &max.to_string())
+                .replace("{topic}", &self.t.name)
+                .replace("{title}", self.c.title(*n));
+            let reply = self.llm.ask(&system, &sample(entries), 60 + 40 * max as u32).await?;
+            let mut fewer: Vec<String> = Vec::new();
+            for e in reply.lines().filter_map(|l| plain(&without_number(l), &self.t.name)) {
+                if !fewer.contains(&e) && fewer.len() < max {
+                    fewer.push(e);
+                }
+            }
+            if !fewer.is_empty() {
+                known.insert(key.clone(), fewer);
+            }
+        }
+        Ok(many.iter().filter_map(|(n, _, key)| Some((*n, known.get(key)?.clone()))).collect())
+    }
+
     /// The entries in sections, each in the order they came. `within` is the section
     /// being divided, or `""` for the page. What was filed before stays where it is,
     /// until there is half as much again: then the sections are named anew.
@@ -324,6 +389,15 @@ Output one line per passage and nothing else: the number, "=>", and the mentions
 1 => first mention
 2 => None"#;
 
+const COMBINE: &str = r#"The index entries below all come from one note, "{title}", and stand on a page about "{topic}". They are too many: an index leads to a note, it does not retell it. Replace them by at most {max} that say what the note is about, so that its owner recognises it. {kind}
+An entry names a subject and what about it, in 3 to 12 words, for example "剑星：画面晃动" or "Costco card: price after renewal". Leave out single arguments and details. Never join two unrelated things in one entry, and do not add anything that is not in the entries. Use the language of the entries.
+Output one entry per line and nothing else."#;
+
+/// The `{kind}` of note.
+const ARTICLE: &str = "The note is an article or a paper by someone else, and its title is shown already: do not repeat the title, but name what it talks about, not what it claims.";
+const PAGE: &str = "If the note is about one thing, write one entry.";
+const DAY: &str = "The note is a day in a diary, which can be about several unrelated things: each of them keeps an entry. Only join entries about the same thing.";
+
 const SECTIONS: &str = r#"Below are the entries of one person's page about "{topic}". Name the 3 to 8 sections that a reader would look under. A section should hold several entries, and together they should cover nearly all. Use short plain names, in the language of most entries.
 Output one name per line and nothing else."#;
 
@@ -332,9 +406,10 @@ const FILE_ENTRIES: &str = r#"File each numbered entry of a page about "{topic}"
 Write "Other" if none fits. Output one line per entry and nothing else, in the form: number => section"#;
 
 /// All of them, in the order they are used. A later run asks only about what is new.
-pub const PROMPTS: [Prompt; 4] = [
+pub const PROMPTS: [Prompt; 5] = [
     Prompt { step: "Write the entries", when: "For what the notes of the topic say, 8 passages of about 600 characters at a time.", text: ENTRIES },
     Prompt { step: "Look for short mentions", when: "For the notes that gave no entry, 8 passages at a time.", text: MENTIONS },
+    Prompt { step: "Combine the entries of long notes", when: "For each page with more than 3 entries, each article or paper with more than 1, and each diary day with more than 6.", text: COMBINE },
     Prompt { step: "Name the sections", when: "Once, with the entries, and once more for each section with more than 30 of them.", text: SECTIONS },
     Prompt { step: "File the entries", when: "For all entries, 25 at a time.", text: FILE_ENTRIES },
 ];
@@ -393,6 +468,10 @@ mod tests {
                 })
             } else if system.starts_with(&MENTIONS[..40]) {
                 numbered(&|l| if l.contains("brief") { "brief pet food pickup".into() } else { "None".into() })
+            } else if system.starts_with(&COMBINE[..40]) {
+                assert!(!system.contains('{'), "{system}");
+                let max: usize = system.split("at most ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+                if self.garbled { "- \n".into() } else { (0..=max).map(|i| format!("{}. Pet: part {i} of {}\n", i + 1, user.lines().count())).collect() }
             } else if system.starts_with(&SECTIONS[..40]) {
                 "1. Walks\n- Other\nwalks\nShopping:".to_string()
             } else if system.starts_with(&FILE_ENTRIES[..40]) {
@@ -516,5 +595,37 @@ mod tests {
         let entries: Vec<String> = (0..2000).map(|i| format!("entry number {i:04}")).collect();
         let s = sample(&entries.iter().map(String::as_str).collect::<Vec<_>>());
         assert!(s.chars().count() <= MAX_ENTRIES_CHARS && s.contains("number 199"));
+    }
+
+    #[tokio::test]
+    async fn a_long_note_gets_few_entries() {
+        let long = |what: &str, n: usize| (0..n).map(|i| format!("- {what} {i} {}\n", "x".repeat(590))).collect::<String>();
+        let mut files = notes();
+        files.push(("pages/Pet___diary.md".into(), long("page", 4)));
+        files.push(("pages/Pet___toys.md".into(), long("toy", 3)));
+        files.push(("pages/Pet___@Barker.md".into(), long("not by Zotero", 1)));
+        files.push(("pages/Pet___clip.md".into(), format!("---\nsource: https://example.org/a\n---\n{}", long("article", 2))));
+        // The line of the label makes one more.
+        files.push(day(31, &format!("- [[Pet]]\n{}", long("day", 6).replace("- ", "\t- "))));
+        files.push(day(32, &format!("- [[Pet]]\n{}", long("short day", 5).replace("- ", "\t- "))));
+        let mut memory = Memory::default();
+        let s = Script::default();
+        let first = page(&files, &s, &mut memory).await;
+        let of = |title: &str| first.body.lines().filter(|l| l.trim_start().starts_with("- ") && !l.contains("Your pages") && l.contains(&format!("[[{title}]]"))).count();
+        assert_eq!((of("Pet/diary"), of("Pet/toys"), of("Pet/clip")), (3, 3, 1));
+        assert_eq!((of("Feb 4th, 2025"), of("Feb 5th, 2025")), (6, 6));
+        assert!(first.body.contains("- part 0 of 7 [[Feb 4th, 2025]]\n") && !first.body.contains(" of 6 "));
+        assert_eq!(s.asked(COMBINE).len(), 3);
+        assert_eq!((first.reached, first.notes), (26, 26));
+
+        let again = Script::default();
+        assert_eq!(page(&files, &again, &mut memory).await.body, first.body);
+        assert!(again.asked.lock().unwrap().is_empty());
+
+        // No usable answer: nothing is lost, and the next run asks again.
+        let s = Script { garbled: true, ..Default::default() };
+        let mut memory = Memory::default();
+        let all = page(&files, &s, &mut memory).await;
+        assert!(all.entries > first.entries && memory.pages["Pet"].combined.is_empty());
     }
 }

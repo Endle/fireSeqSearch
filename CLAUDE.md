@@ -138,6 +138,13 @@ as an entry point to them. Search itself needs no chat model.
 - **Generate = force regenerate.** The page is replaced, hand edits included. The
   old text is first copied next to the database (`<db>.kb_backup/`). A failed job
   leaves the page alone.
+- **Few entries for one note** (`combine`): at most 1 for an article or a paper by
+  someone else (`is_clipped`), 3 for other pages, 6 for a diary day. The model reads a
+  long note in parts and doesn't know that they belong together: a clipped article gave
+  25 entries in 4 places, and 19 notes gave 225 of the 357 entries of a page. So the
+  entries of such a note are shown to it together once more. Letting it choose the best
+  ones instead kept details and lost the subject. Days got 6 because 3 lost whole
+  subjects.
 - **No long lists of bare links.** `Topic` used to link every note found by its text:
   2,253 links, so half of all diary days had it among their linked references, each time
   with the whole block of a hundred dates. Now `Topic` and the topic pages only give the

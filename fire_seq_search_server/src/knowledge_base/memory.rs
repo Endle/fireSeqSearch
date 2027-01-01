@@ -33,6 +33,9 @@ pub(super) struct KnownPage {
     /// The same for passages that were asked about once more, for a short mention.
     #[serde(default)]
     pub mentions: BTreeMap<String, Vec<String>>,
+    /// What the many entries of one note were replaced by, by `text_key` of them.
+    #[serde(default)]
+    pub combined: BTreeMap<String, Vec<String>>,
     /// How the page is divided, under `""`, and how its long sections are.
     pub sections: BTreeMap<String, Sections>,
 }

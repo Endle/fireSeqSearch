@@ -87,6 +87,8 @@ struct Note {
     year: Option<String>,
     /// What a `[[link]]` to this note says.
     title: String,
+    /// Somebody else's text, see `is_clipped`.
+    clipped: bool,
     lines: Vec<Line>,
     /// Its text without what every day has, in parts of about `SORT_CHARS`.
     parts: Vec<String>,
@@ -241,6 +243,14 @@ fn labelled(lines: &[Line], names: &HashSet<String>) -> BTreeSet<usize> {
     found
 }
 
+/// Whether a page is an article or a paper by someone else. Web clippers put the address
+/// on top of the file, and Zotero gives a page a title like `@GhostCell`.
+fn is_clipped(title: &str, raw: &str) -> bool {
+    let top = raw.strip_prefix("---\n").and_then(|r| r.split_once("\n---")).map_or("", |(top, _)| top);
+    let address = |l: &str| (l.starts_with("source:") || l.starts_with("url:")) && l.contains("http");
+    title.starts_with('@') || top.lines().any(address)
+}
+
 /// The same lines as text. A label that stands alone belongs to the line above it, or
 /// else heads the next few, so those come along.
 fn around_labels(lines: &[Line], names: &HashSet<String>) -> Vec<String> {
@@ -335,7 +345,8 @@ impl Corpus {
                 .zip(words)
                 .map(|((depth, line), words)| Line { depth: *depth, words, labels: labels_in(line).iter().filter_map(root).collect() })
                 .collect();
-            notes.push(Note { rel_path, year, title, lines, parts });
+            let clipped = is_page && is_clipped(&title, &raw);
+            notes.push(Note { rel_path, year, title, clipped, lines, parts });
         }
 
         let mut labels: Vec<Label> = found
@@ -392,6 +403,14 @@ impl Corpus {
 
     pub(super) fn label_names<'a>(&'a self, t: &'a Topic) -> impl Iterator<Item = &'a str> {
         t.labels.iter().map(|&l| self.labels[l].name.as_str())
+    }
+
+    pub(super) fn is_clipped(&self, n: usize) -> bool {
+        self.notes[n].clipped
+    }
+
+    pub(super) fn is_day(&self, n: usize) -> bool {
+        self.notes[n].year.is_some()
     }
 
     pub(super) fn title(&self, n: usize) -> &str {
@@ -1635,6 +1654,15 @@ mod tests {
         assert_eq!(run(23, &yes).await, (false, 0)); // still counted from the 12
         assert_eq!(run(24, &yes).await, (true, 3));
         assert_eq!(run(26, &no).await, (true, 0));
+    }
+
+    #[test]
+    fn texts_by_others_are_told_from_the_users_own() {
+        assert!(is_clipped("996 - 知乎", "---\ncreated: 2021-11-11\nsource: https://www.zhihu.com/question/1\nauthor: E\n---\n# 996\n"));
+        assert!(is_clipped("@GhostCell: separating", "url:: https://dl.acm.org/\n- notes\n"));
+        assert!(!is_clipped("Wi-Fi", "---\ntags: net\n---\nsource: https://example.org\n"));
+        assert!(!is_clipped("Wi-Fi", "source:: https://example.org\n- [[Pet]]\n"));
+        assert!(!is_clipped("Wi-Fi", "---\nsource: my own head\n---\n"));
     }
 
     #[test]
