@@ -222,6 +222,11 @@ as an entry point to them. Search itself needs no chat model.
 
 - **Logseq:** `bash tests/run_logseq.sh` (defaults to `~/logseq`; override with
   `FIRE_SEQ_LOGSEQ_PATH`)
+- **Mac (Apple Silicon):** `bash run.sh`, chat on a local Ollama; `CHAT=qwen4 bash run.sh`
+  spawns Qwen4-35B-A3B (UD-IQ2_S, ~14 GB of memory) on a Metal `llama-server`. Paths are
+  set by environment variables or in `run.local.env` (not committed), see the top of the
+  script. Embeds with a bge-m3 GGUF if there is one: on an M5 the pinned llamafile ran on
+  the CPU, which is far slower. It holds that GGUF, `unzip` gets it out.
 - **Tests:** `cd fire_seq_search_server && cargo test --all-targets`
 - **/query smoke:** `.claude/agents/fsq-smoke.md` (Logseq, boots
   `tests/run_logseq.sh` against `~/logseq`). Obsidian is scripted:
