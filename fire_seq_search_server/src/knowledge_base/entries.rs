@@ -11,7 +11,7 @@ use log::debug;
 use regex::Regex;
 
 use super::memory::{text_key, KnownPage, Memory, Sections};
-use super::topics::{folded, Ask, Corpus, Progress, Prompt, Topic, TopicList};
+use super::topics::{Ask, Corpus, Progress, Prompt, Topic, TopicList};
 
 const PASSAGE_BATCH: usize = 8;
 const MAX_ENTRIES_PER_PASSAGE: usize = 3;
@@ -24,8 +24,6 @@ const LONG_SECTION: usize = 30;
 const MAX_ENTRIES_CHARS: usize = 9000;
 const LABELS_NAMED: usize = 8;
 const OTHER: &str = "Other";
-/// Heads the notes without an entry.
-pub(super) const NOTHING_FOUND: &str = "Nothing found in these notes";
 
 pub struct TopicPage {
     pub body: String,
@@ -196,7 +194,11 @@ impl<A: Ask> Writer<'_, A> {
             start += &format!("- Your pages: {}\n", self.c.links(&own));
         }
         if !silent.is_empty() {
-            body += &folded("", &format!("## {NOTHING_FOUND} ({})", silent.len()), &self.c.links(&silent));
+            // Without links, like the long lists on `Topic`. The panel shows these notes.
+            body += &match silent.len() {
+                1 => "- 1 more note has no entry\n".to_string(),
+                n => format!("- {n} more notes have no entry\n"),
+            };
         }
         Ok(TopicPage { body: start + &body, entries: found.len(), reached: reached.len(), notes: notes.len() })
     }
@@ -468,7 +470,7 @@ mod tests {
         let again = s.asked(MENTIONS).join("\n");
         assert!(again.contains("1. (Feb 3rd, 2025)") && again.contains("2. (Feb 4th, 2025)") && !again.contains("3. "), "{again}");
         assert!(page.body.contains("\t- brief pet food pickup [[Feb 4th, 2025]]\n"), "{}", page.body);
-        assert!(page.body.ends_with("- ## Nothing found in these notes (1)\n  collapsed:: true\n\t- [[Feb 3rd, 2025]]\n"), "{}", page.body);
+        assert!(page.body.ends_with("- 1 more note has no entry\n"), "{}", page.body);
     }
 
     #[tokio::test]

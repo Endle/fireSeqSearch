@@ -138,12 +138,19 @@ as an entry point to them. Search itself needs no chat model.
 - **Generate = force regenerate.** The page is replaced, hand edits included. The
   old text is first copied next to the database (`<db>.kb_backup/`). A failed job
   leaves the page alone.
+- **No long lists of bare links.** `Topic` used to link every note found by its text:
+  2,253 links, so half of all diary days had it among their linked references, each time
+  with the whole block of a hundred dates. Now `Topic` and the topic pages only give the
+  number, and the panel shows the notes. An entry on a topic page does link to its notes:
+  there the backlink says something.
+- **A new page is linked from `Topic` at once** (`with_page_link`): one line is added, and
+  the rest of `Topic`, hand edits included, stays.
 - **The page is the only store of its entries.** The panel reads them back from the
   Markdown (`view::sections`), so hand edits show up in it. It reads the prototype's form
   (Food, Games, Travel) too; those have `fixed`, and the panel has no Regenerate there.
 - **What the user edited** is told from a copy of each page as it was written
   (`<db>.kb_written/`). Folding a block is not an edit. `fresh` is the number of notes that
-  came to the topic after that.
+  came to the topic after that: neither linked there nor among the texts it was made from.
 - **A queue, not parallel jobs:** there is one chat model. Queue and failures are in memory
   only, so a restart drops them, and the plugin then says that the page was not written.
 - **The model is asked once** (`memory.rs`, `<db>.kb_memory.json`). Two runs over the
@@ -187,7 +194,7 @@ as an entry point to them. Search itself needs no chat model.
   texts that were sorted into the topic.
   A note without an entry is read once more for a short mention, in the words of the
   note (66 → 79 of 88 notes of one topic; asking the first question again gave 2).
-  What is still without one is listed at the end. Entries and sections are
+  How many are still without one is said at the end. Entries and sections are
   remembered; sections are named anew once there are half as many entries again.
   `plain()` takes out what Logseq would act on: a copied `TODO` would turn up in the
   user's task queries.

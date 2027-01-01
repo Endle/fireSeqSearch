@@ -1250,18 +1250,18 @@ impl TopicList {
                     start.join(" ")
                 );
                 if has_page(&t.name) {
-                    o += &format!("\t\t- Page: [[{KB_NAMESPACE}/{}]]\n", t.name);
+                    o += &format!("\t\t{}\n", page_link(&t.name));
                 }
                 if !more.is_empty() {
                     o += &folded("\t\t", &format!("{} more {}", more.len(), plural(more.len(), "label")), &more.join(" "));
                 }
                 if !t.by_text.is_empty() {
-                    let found: BTreeSet<usize> = t.by_text.keys().copied().collect();
-                    let title = match found.len() {
-                        1 => "1 more note, found by its text".to_string(),
-                        n => format!("{n} more notes, found by their text"),
+                    // Without links: they put a block of a hundred dates under the linked
+                    // references of every other diary day. The panel shows these notes.
+                    o += &match t.by_text.len() {
+                        1 => "\t\t- 1 more note, found by its text\n".to_string(),
+                        n => format!("\t\t- {n} more notes, found by their text\n"),
                     };
-                    o += &folded("\t\t", &title, &c.links(&found));
                 }
             }
         }
@@ -1290,6 +1290,31 @@ impl TopicList {
         }
         o
     }
+}
+
+/// The line of a topic that leads to its generated page.
+fn page_link(topic: &str) -> String {
+    format!("- Page: [[{KB_NAMESPACE}/{topic}]]")
+}
+
+/// The `Topic` page `list` with the link to the new page of `topic`, everything else as
+/// it is. `None` if there is nothing to add: it has the link, or doesn't list the topic.
+pub fn with_page_link(list: &str, topic: &str) -> Option<String> {
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let is_block = |line: &str| line.trim_start().starts_with("- ");
+    let mut lines: Vec<&str> = list.lines().collect();
+    let title = format!("- **{topic}**");
+    let at = lines.iter().position(|l| l.trim() == title)?;
+    let end = (at + 1..lines.len()).find(|&i| is_block(lines[i]) && indent(lines[i]) <= indent(lines[at])).unwrap_or(lines.len());
+    let link = page_link(topic);
+    if lines[at..end].iter().any(|l| l.contains(&link)) {
+        return None;
+    }
+    let counts = (at + 1..end).find(|&i| lines[i].contains(" · start from "))?;
+    let next = (counts + 1..end).find(|&i| is_block(lines[i])).unwrap_or(end);
+    let line = format!("{}{link}", &lines[counts][..indent(lines[counts])]);
+    lines.insert(next, &line);
+    Some(lines.join("\n") + "\n")
 }
 
 // ---------------------------------------------------------------- the prompts
@@ -1613,6 +1638,18 @@ mod tests {
     }
 
     #[test]
+    fn a_page_link_is_added_to_its_topic_only() {
+        let list = "fsq-topics:: 2\n\n- ## Records\n\t- **Pet food**\n\t\t- About Pet\n\t\t- 20 notes, 3 diary days · start from [[Pet]]\n\t- **Pet**\n\t  collapsed:: true\n\t\t- 30 notes, 9 diary days · start from [[Pet]]\n\t\t  id:: 1\n\t\t- 5 more notes, found by their text\n- ## Not used yet\n\t- Too small: [[Go]] (3)\n";
+        let linked = with_page_link(list, "Pet").unwrap();
+        let line = "\t\t- Page: [[fireSeqSearchKnowledgeBase/Pet]]\n";
+        assert_eq!(linked, list.replace("id:: 1\n", &format!("id:: 1\n{line}")));
+        assert_eq!((with_page_link(&linked, "Pet"), with_page_link(list, "Go")), (None, None));
+        // The last block of a page, as Logseq saves it: without a line break at the end.
+        let last = "\t- **Tea**\n\t\t- 20 notes, 3 diary days · start from [[Tea]]";
+        assert_eq!(with_page_link(last, "Tea").unwrap(), format!("{last}\n\t\t- Page: [[fireSeqSearchKnowledgeBase/Tea]]\n"));
+    }
+
+    #[test]
     fn long_notes_are_split_and_nothing_is_lost() {
         let line = |c: char, n: usize| c.to_string().repeat(n);
         assert_eq!(text_parts(&[], SORT_CHARS), Vec::<String>::new());
@@ -1653,7 +1690,7 @@ mod tests {
         let read: Vec<String> = c.passages(games).into_iter().filter(|p| p.0 == 3).map(|p| p.1).collect();
         assert_eq!(read, [rest]);
         let page = list.render(&c, |_| false);
-        assert!(page.contains("\t\t- 1 more note, found by its text\n\t\t  collapsed:: true\n\t\t\t- [[Jan 4th, 2025]]\n"), "{page}");
+        assert!(page.contains("\t\t- 1 more note, found by its text\n") && !page.contains("[[Jan 4th, 2025]]"), "{page}");
 
         let again = Script { merge: "", ..Default::default() };
         build(&c, &again, &mut memory, &|_, _, _| {}).await.unwrap();
@@ -1677,8 +1714,10 @@ mod tests {
         files.extend((20..36).map(|i| journal(i, &format!("- #Tea brewed batch {i} a little too long again\n"))));
         files.push(journal(40, &long));
         let c = Corpus::from_notes(files);
-        let p = build(&c, &Reader, &mut Memory::default(), &|_, _, _| {}).await.unwrap().render(&c, |_| false);
-        assert_eq!(p.matches(&format!("- 1 more note, found by its text\n\t\t  collapsed:: true\n\t\t\t- [[{}]]\n", c.notes[36].title)).count(), 2, "{p}");
+        let list = build(&c, &Reader, &mut Memory::default(), &|_, _, _| {}).await.unwrap();
+        for t in ["Games", "Tea"] {
+            assert_eq!(list.find(t).unwrap().by_text.keys().copied().collect::<Vec<_>>(), [36], "{t}");
+        }
     }
 
     #[tokio::test]
@@ -1776,10 +1815,13 @@ mod tests {
         let list = build(&c, &s, &mut Memory::default(), &|_, _, _| {}).await.unwrap();
         let p = list.render(&c, |_| false);
         let title = |i: usize| c.notes[i].title.clone();
-        // Note 1 of both batches and of the second round, the newest day first.
-        let links = format!("[[{}]] [[{}]] [[{}]]", title(46), title(39), title(36));
-        let expected = format!("\t\t- 3 more notes, found by their text\n\t\t  collapsed:: true\n\t\t\t- {links}\n");
-        assert_eq!(p.matches(&expected).count(), 2, "{p}");
+        // Note 1 of both batches and of the second round.
+        for t in ["Games", "Tea"] {
+            assert_eq!(list.find(t).unwrap().by_text.keys().copied().collect::<Vec<_>>(), [36, 39, 46], "{t}");
+        }
+        // Counted, but without links: each would be a backlink on a diary day.
+        assert_eq!(p.matches("\t\t- 3 more notes, found by their text\n").count(), 2, "{p}");
+        assert!([36, 39, 46].iter().all(|&i| !p.contains(&title(i))), "{p}");
         assert_eq!(title(36), "Feb 9th, 2025");
         assert!(p.contains("\t- Loose notes that fit no listed topic: 12\n\t  collapsed:: true\n") && !p.contains("Astronomy"), "{p}");
         assert_eq!(list.reach(&c), (39, 51));

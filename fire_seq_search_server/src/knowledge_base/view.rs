@@ -2,17 +2,18 @@
 //! page. It is put together from the notes, the remembered answers and the generated
 //! pages, so it is there at once: no model is asked.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use regex::Regex;
 
-use super::entries::NOTHING_FOUND;
-use super::memory::Memory;
+use super::memory::{text_key, Memory};
 use super::topics::{Corpus, Kind, Topic};
 use super::KB_NAMESPACE;
 
 const SNIPPET_CHARS: usize = 300;
 const OWN_PAGES: &str = "Your pages";
+/// Headed the notes without an entry, until 2027-01-01.
+const NOTHING_FOUND: &str = "Nothing found in these notes";
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub struct TopicRow {
@@ -84,13 +85,16 @@ pub struct Snapshot {
     topics: Vec<Topic>,
     /// Notes by their title in lowercase.
     titles: HashMap<String, usize>,
+    /// Topic → the texts its page was made from, by `text_key`.
+    read: HashMap<String, HashSet<String>>,
 }
 
 impl Snapshot {
     pub fn new(corpus: Corpus, memory: &Memory) -> Self {
         let topics = corpus.recall(memory);
         let titles = (0..corpus.len()).map(|n| (corpus.title(n).to_lowercase(), n)).collect();
-        Snapshot { corpus, topics, titles }
+        let read = memory.pages.iter().map(|(name, p)| (name.clone(), p.entries.keys().cloned().collect())).collect();
+        Snapshot { corpus, topics, titles, read }
     }
 
     /// The topics on the `Topic` page, and the `pages` of topics that are no longer on it.
@@ -119,7 +123,11 @@ impl Snapshot {
             return None;
         }
         let mut said: BTreeMap<usize, String> = BTreeMap::new();
+        let mut unread: BTreeSet<usize> = BTreeSet::new();
         for (n, text) in topic.map(|t| self.corpus.passages(t)).unwrap_or_default() {
+            if !self.read.get(name).is_some_and(|r| r.contains(&text_key(self.corpus.title(n), &text))) {
+                unread.insert(n);
+            }
             let s = said.entry(n).or_default();
             if s.chars().count() < SNIPPET_CHARS {
                 *s += if s.is_empty() { "" } else { " / " };
@@ -128,7 +136,7 @@ impl Snapshot {
         }
         let own = topic.map(|t| self.corpus.own_pages(t)).unwrap_or_default();
         let notes = topic.map(|t| self.corpus.all_notes(t)).unwrap_or_default();
-        let page = page.map(|p| self.page(name, p, topic.is_some(), &notes));
+        let page = page.map(|p| self.page(name, p, topic.is_some(), &notes, &unread));
 
         // A page can lead to notes that are not, or no longer, in the topic.
         let on_page = page.iter().flat_map(|p| &p.sections).flat_map(|s| &s.entries).flat_map(|e| &e.notes);
@@ -153,7 +161,8 @@ impl Snapshot {
         self.titles.get(&title.to_lowercase()).copied()
     }
 
-    fn page(&self, name: &str, p: PageText, is_topic: bool, notes: &BTreeSet<usize>) -> PageView {
+    /// `unread` are the notes that say something the page was not made from.
+    fn page(&self, name: &str, p: PageText, is_topic: bool, notes: &BTreeSet<usize>, unread: &BTreeSet<usize>) -> PageView {
         let mut sections = sections(&p.text, name, |title| self.find(title).is_some());
         for title in sections.iter_mut().flat_map(|s| &mut s.entries).flat_map(|e| &mut e.notes) {
             if let Some(n) = self.find(title) {
@@ -163,7 +172,7 @@ impl Snapshot {
         let fresh = if p.ours {
             let known: BTreeSet<usize> =
                 links(p.original.as_ref().unwrap_or(&p.text)).iter().filter_map(|t| self.find(t)).collect();
-            notes.difference(&known).count()
+            notes.difference(&known).filter(|n| unread.contains(n)).count()
         } else {
             // It never listed the notes it left out. So only what is newer for sure.
             notes.iter().filter(|&&n| self.corpus.date(n).is_some_and(|d| d > p.written)).count()
@@ -292,13 +301,13 @@ fn edited_lines(now: &str, original: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::super::memory::{text_key, KnownTopic};
+    use super::super::memory::{KnownPage, KnownTopic};
     use super::*;
 
     const WALK: &str = "we walked along the river for an hour and came back with very wet shoes";
 
     /// Sixteen days labelled `Pet`, a page under it, and a day that only talks about it.
-    fn snapshot() -> Snapshot {
+    fn notes() -> (Corpus, Memory) {
         let mut files: Vec<(String, String)> = (1..=16)
             .map(|d| (format!("journals/2026_01_{d:02}.md"), format!("- rent paid\n- [[Pet]] walk number {d} in the park\n- called home")))
             .collect();
@@ -310,7 +319,12 @@ mod tests {
         memory.topics = vec![topic("Pet", Kind::Record), topic("Tea", Kind::Personal)];
         let list = memory.list_id(&["Pet".to_string()]);
         memory.sorted(text_key("Feb 1st, 2026", WALK), list, vec!["Pet".to_string()]);
-        Snapshot::new(Corpus::from_notes(files), &memory)
+        (Corpus::from_notes(files), memory)
+    }
+
+    fn snapshot() -> Snapshot {
+        let (corpus, memory) = notes();
+        Snapshot::new(corpus, &memory)
     }
 
     fn page(text: &str, original: Option<&str>) -> Option<PageText> {
@@ -365,6 +379,13 @@ mod tests {
         assert_eq!(t.page.as_ref().unwrap().edited, 2);
         assert_eq!((t.notes, t.list.len()), (18, 19)); // the page leads to a note outside the topic
         assert_eq!(t.page.unwrap().sections[1].entries[1], Entry { text: "Old shoes".into(), notes: vec!["Shoes".into()] });
+
+        // The page was made from the text of Feb 1st too, which gave no entry.
+        let (corpus, mut memory) = notes();
+        let read = KnownPage { entries: BTreeMap::from([(text_key("Feb 1st, 2026", WALK), vec![])]), ..Default::default() };
+        memory.pages.insert("Pet".to_string(), read);
+        let t = Snapshot::new(corpus, &memory).topic("Pet", page(&written, Some(&written))).unwrap();
+        assert_eq!(t.page.unwrap().fresh, 1);
 
         // From an earlier version: what it left out can't be told from what is new.
         let old = of("fsq-sources:: 2\n- ## Walks\n\t- Park [[Jan 2nd, 2026]]\n", None).page.unwrap();

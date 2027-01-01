@@ -382,6 +382,11 @@ async fn generate(app: Arc<AppState>, job: Arc<KbJob>, page: KbPage, start_over:
         warn!("knowledge base: later edits of {} can't be noticed, {} was not saved: {e}", page.name(), copy.display());
         let _ = std::fs::remove_file(&copy); // an older copy would make the new text look like edits
     }
+    if let KbPage::Of(topic) = &page {
+        if let Err(e) = link_from_list(&notebook, &job.written_file(KbPage::Topic.name()), topic) {
+            warn!("knowledge base: Topic has no link to {topic} until it is regenerated: {e}");
+        }
+    }
     if let Err(e) = memory.save(&job.memory_file) {
         warn!("knowledge base: the next run has to start over, {} was not saved: {e}", job.memory_file.display());
     }
@@ -474,8 +479,7 @@ fn page_info(notebook: &Path, page: &KbPage) -> Option<PageInfo> {
     })
 }
 
-/// Saves the old text outside the graph, then swaps in the new one with a
-/// rename, so Logseq never reads a half-written page.
+/// Saves the old text outside the graph, then swaps in the new one.
 fn replace_page(notebook: &Path, page: &KbPage, text: &str, backup_dir: &Path) -> std::io::Result<Written> {
     let path = page_file(notebook, page.name()).ok_or(std::io::ErrorKind::InvalidInput)?;
     let previous = match std::fs::read(&path) {
@@ -488,13 +492,32 @@ fn replace_page(notebook: &Path, page: &KbPage, text: &str, backup_dir: &Path) -
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
+    swap_in(notebook, &path, text)?;
+    let file = path.strip_prefix(notebook).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+    Ok(Written { file, previous })
+}
+
+/// Swaps in a page with a rename, so Logseq never reads a half-written one.
+fn swap_in(notebook: &Path, path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(notebook.join("pages"))?;
     // Logseq ignores dot files.
     let temp = notebook.join("pages").join(format!(".{KB_NAMESPACE}.tmp"));
     std::fs::write(&temp, text)?;
-    std::fs::rename(&temp, &path)?;
-    let file = path.strip_prefix(notebook).unwrap_or(&path).to_string_lossy().replace('\\', "/");
-    Ok(Written { file, previous })
+    std::fs::rename(&temp, path)
+}
+
+/// Adds the link to the page of `topic` to the `Topic` page, and to the copy of what the
+/// server wrote, so that it doesn't look like an edit. The rest of the page stays.
+fn link_from_list(notebook: &Path, copy: &Path, topic: &str) -> std::io::Result<()> {
+    let list = page_file(notebook, KbPage::Topic.name()).ok_or(std::io::ErrorKind::InvalidInput)?;
+    let with_link = |path: &Path| std::fs::read_to_string(path).ok().and_then(|t| topics::with_page_link(&t, topic));
+    if let Some(text) = with_link(&list) {
+        swap_in(notebook, &list, &text)?;
+    }
+    if let Some(text) = with_link(copy) {
+        std::fs::write(copy, text)?;
+    }
+    Ok(())
 }
 
 /// Only Logseq so far: `Topic` is made of `[[links]]` between Logseq pages.
@@ -616,6 +639,23 @@ mod tests {
         assert!(check_replaceable(g.path(), "Food").is_ok());
         assert_eq!(page_info(g.path(), &page).unwrap().entries, Some(5));
         assert!(check_replaceable(g.path(), "a/b").is_err());
+    }
+
+    #[test]
+    fn a_new_page_is_linked_from_the_list() {
+        let g = graph("{:file/name-format :triple-lowbar}");
+        let copy = g.path().join("copy.md");
+        link_from_list(g.path(), &copy, "Tea").unwrap(); // no Topic page: nothing to do
+        assert!(!copy.exists() && !page_file(g.path(), "Topic").unwrap().exists());
+        let list = "- ## Records\n\t- **Tea**\n\t\t- 20 notes, 3 diary days · start from [[Tea]]\n";
+        replace_page(g.path(), &KbPage::Topic, &format!("{list}- mine\n"), &g.path().join("b")).unwrap();
+        std::fs::write(&copy, list).unwrap();
+        for _ in 0..2 {
+            link_from_list(g.path(), &copy, "Tea").unwrap();
+        }
+        let link = "\t\t- Page: [[fireSeqSearchKnowledgeBase/Tea]]\n";
+        assert_eq!(std::fs::read_to_string(page_file(g.path(), "Topic").unwrap()).unwrap(), format!("{list}{link}- mine\n"));
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), format!("{list}{link}"));
     }
 
     #[test]

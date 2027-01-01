@@ -84,7 +84,7 @@ to copy. You can set your own in the plugin's settings.
 
 The server can write a page into your graph, `fireSeqSearchKnowledgeBase/Topic`:
 the subjects your notes are about, with counts and links to start from. Notes that talk
-about a subject without a link or tag for it are listed under it as well.
+about a subject without a link or tag for it are counted as well, and the panel lists them.
 It never changes your own pages, and generated pages are never searched or used as
 sources.
 
@@ -118,9 +118,8 @@ curl -X POST -H 'Content-Type: application/json' -d '{"page":"Poker"}' http://12
 ```
 
 It reads like the index at the back of a book: short entries sorted into sections, each
-with links to the notes it comes from, and at the end the notes that gave no entry. The
-first time takes one or two minutes for a hundred notes. Regenerate `Topic` afterwards
-and it links to the page.
+with links to the notes it comes from. The first time takes one or two minutes for a
+hundred notes. `Topic` then links to the page.
 
 
 Chat backends
