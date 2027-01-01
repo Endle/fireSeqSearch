@@ -55,6 +55,13 @@ as an entry point to them. Search itself needs no chat model.
   without them the right page is in the top 5 in 72% of searches instead of 64%.
   They lose detail, and most notes are one chunk anyway. The `summary*` columns of
   older databases are left alone and unused.
+- **Snippets are embedded in advance** (`indexer/snippets.rs`, table `snippets`). A search
+  shows the bullet of a chunk that is closest to the question, and embedding the 25 to 48
+  bullets of ten hits took 3 to 5 s on a CPU. They are prepared after each scan, in small
+  batches so that a search needn't wait long, and a new scan stops this. Keys are hashes of
+  the text, so nothing needs a version. What isn't ready yet is embedded by the search.
+  Choosing by the words of the question instead was faster too, but picked another bullet
+  in 10 of 51 cases.
 - **`CHUNKER_VERSION`** in `store.rs` — bump it when chunker logic changes.
   Stale chunks otherwise hash-match and skip re-embedding forever.
 

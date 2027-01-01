@@ -1,6 +1,7 @@
 pub mod store;
 pub mod chunker;
 pub mod pipeline;
+pub mod snippets;
 
 use std::sync::Arc;
 use tokio::sync::RwLock;

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -8,6 +8,7 @@ use tokio::time::Duration;
 use walkdir::WalkDir;
 
 use crate::indexer::chunker::chunk_note;
+use crate::indexer::snippets::{embed_snippets, snippets, Key, Snippet};
 use crate::indexer::store::{Store, CHUNKER_VERSION};
 use crate::indexer::{IndexerError, IndexerHandle};
 use crate::llm_backend::{clip, LlmBackend};
@@ -221,6 +222,48 @@ impl Indexer {
         walk_notebook_at(&self.notebook_path, &self.software)
     }
 
+    /// Embeds what a search can show of each note, and forgets what is no longer there.
+    /// It can be stopped at any time and goes on from there.
+    pub async fn prepare_snippets(&self) -> Result<(), IndexerError> {
+        // Small, because a search has to wait for the batch that is being embedded.
+        const BATCH: usize = 8;
+        const BATCH_TOKENS: usize = 1000;
+
+        let mut wanted: HashMap<Key, Snippet> = HashMap::new();
+        let mut order: Vec<Key> = Vec::new();
+        for (title, text) in self.store.get_titled_chunks()? {
+            let all = snippets(&self.software, &title, &text);
+            if all.len() > 1 {
+                for s in all {
+                    order.push(s.key);
+                    wanted.insert(s.key, s);
+                }
+            }
+        }
+        let have = self.store.snippet_keys()?;
+        self.store.drop_snippets(have.iter().filter(|k| !wanted.contains_key(*k)))?;
+        let mut seen = have;
+        let missing: Vec<&Snippet> = order.iter().filter(|k| seen.insert(**k)).map(|k| &wanted[k]).collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+
+        info!("Preparing {} of {} snippets for the search", missing.len(), wanted.len());
+        let mut rest = missing.as_slice();
+        while !rest.is_empty() {
+            let mut tokens = 0;
+            let fits = |s: &&&Snippet| {
+                tokens += embed_token_estimate(&s.shown);
+                tokens <= BATCH_TOKENS
+            };
+            let (batch, later) = rest.split_at(rest.iter().take(BATCH).take_while(fits).count().max(1));
+            self.store.add_snippets(&embed_snippets(&self.backend, batch).await.map_err(IndexerError::Embed)?)?;
+            rest = later;
+        }
+        info!("All {} snippets are ready", wanted.len());
+        Ok(())
+    }
+
     pub async fn run(self) {
         loop {
             if let Err(e) = self.scan_once().await {
@@ -229,7 +272,15 @@ impl Indexer {
                 s.in_flight = false;
                 s.error = Some(clip(&e.to_string(), 300));
             }
+            // The first time this takes minutes on a CPU, and a new scan doesn't wait for it.
+            let prepare = async {
+                if let Err(e) = self.prepare_snippets().await {
+                    error!("Snippets for the search could not be prepared: {}", e);
+                }
+                std::future::pending::<()>().await
+            };
             tokio::select! {
+                _ = prepare => {},
                 _ = tokio::time::sleep(Duration::from_secs(600)) => {},
                 _ = self.handle.reindex_notify.notified() => {
                     info!("Reindex triggered manually");
@@ -248,7 +299,7 @@ impl Indexer {
 /// token/char, so a "600-token" Chinese chunk is really ~2400. `embed_token_
 /// estimate` is the CJK-aware upper bound used for the budget; the chunker's
 /// own estimate is intentionally left alone so chunk boundaries don't change.
-async fn embed_chunks(backend: &LlmBackend, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+pub(crate) async fn embed_chunks(backend: &LlmBackend, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
     // Headroom under the 8192 window; a single chunk (<= CAP_TOKENS, <= ~2400
     // real CJK tokens) always fits even when it has to go out alone.
     const BATCH_TOKEN_BUDGET: usize = 7000;

@@ -1,10 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 
 use log::warn;
 use rusqlite::{params, Connection};
 
+use crate::indexer::snippets::Key;
 use crate::indexer::IndexerError;
 
 pub const CHUNKER_VERSION: i64 = 6;
@@ -54,7 +55,11 @@ impl Store {
                embedding BLOB    NOT NULL,
                UNIQUE(note_id, ord)
              );
-             CREATE INDEX IF NOT EXISTS idx_chunks_note_id ON chunks(note_id);",
+             CREATE INDEX IF NOT EXISTS idx_chunks_note_id ON chunks(note_id);
+             CREATE TABLE IF NOT EXISTS snippets (
+               key       BLOB PRIMARY KEY,
+               embedding BLOB NOT NULL
+             );",
         )?;
         Ok(Self { conn: Mutex::new(conn) })
     }
@@ -177,6 +182,58 @@ impl Store {
         Ok(out)
     }
 
+    /// `(page title, text)` of every chunk.
+    pub fn get_titled_chunks(&self) -> Result<Vec<(String, String)>, IndexerError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT notes.page_title, chunks.text FROM chunks JOIN notes ON notes.id = chunks.note_id ORDER BY chunks.id DESC",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn snippet_keys(&self) -> Result<HashSet<Key>, IndexerError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT key FROM snippets")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Those of them that are prepared.
+    pub fn get_snippets(&self, keys: &[Key]) -> Result<HashMap<Key, Vec<f32>>, IndexerError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT embedding FROM snippets WHERE key = ?1")?;
+        let mut out = HashMap::new();
+        for key in keys {
+            let mut rows = stmt.query(params![key])?;
+            if let Some(row) = rows.next()? {
+                let bytes: Vec<u8> = row.get(0)?;
+                let floats = bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap()));
+                out.insert(*key, floats.collect());
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn add_snippets(&self, new: &HashMap<Key, Vec<f32>>) -> Result<(), IndexerError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for (key, embedding) in new {
+            let bytes: Vec<u8> = embedding.iter().flat_map(|f| f.to_le_bytes()).collect();
+            tx.execute("INSERT OR REPLACE INTO snippets (key, embedding) VALUES (?1, ?2)", params![key, bytes])?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    pub fn drop_snippets<'a>(&self, keys: impl Iterator<Item = &'a Key>) -> Result<(), IndexerError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for key in keys {
+            tx.execute("DELETE FROM snippets WHERE key = ?1", params![key])?;
+        }
+        Ok(tx.commit()?)
+    }
+
     pub fn get_chunks_by_ids(&self, ids: &[i64]) -> Result<Vec<ChunkDetail>, IndexerError> {
         if ids.is_empty() {
             return Ok(vec![]);
@@ -287,6 +344,16 @@ mod tests {
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded[0].1[0], 0.0);
         assert!((loaded[1].1[1] - 1.0 / 512.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn snippets_come_back_as_they_were_stored() {
+        let store = open_memory();
+        let new: HashMap<Key, Vec<f32>> = [([1; 32], vec![0.25, -1.5]), ([2; 32], vec![3.0])].into();
+        store.add_snippets(&new).unwrap();
+        assert_eq!(store.get_snippets(&[[1; 32], [2; 32], [3; 32]]).unwrap(), new);
+        store.drop_snippets([[1; 32]].iter()).unwrap();
+        assert_eq!(store.snippet_keys().unwrap(), HashSet::from([[2; 32]]));
     }
 
     #[test]

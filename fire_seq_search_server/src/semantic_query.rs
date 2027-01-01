@@ -3,11 +3,11 @@ use std::collections::HashMap;
 use log::info;
 
 use crate::config::ServerInformation;
-use crate::indexer::chunker::split_into_obsidian_units;
+use crate::indexer::snippets::{embed_snippets, snippets, Key, Snippet};
 use crate::indexer::store::{ChunkDetail, NoteDetail};
 use crate::indexer::{IndexerHandle, Store};
 use crate::llm_backend::LlmBackend;
-use crate::note_intake::{is_stub_unit, split_into_top_level_units, NotebookSoftware};
+use crate::note_intake::NotebookSoftware;
 use crate::post_query::app_uri::generate_uri_v2;
 
 /// Hard cap on displayed snippet length. Long enough for a parent bullet plus
@@ -194,15 +194,14 @@ pub async fn semantic_query(
     let note_map: HashMap<i64, &NoteDetail> =
         note_details.iter().map(|n| (n.id, n)).collect();
 
-    // Per-chunk snippet selection: split each anchor chunk back into the
-    // top-level bullet units the chunker packed in, score each unit against
-    // the query, pick the best. One batched embed call covers every
-    // candidate across all hits, so cost scales with K (≤10) not corpus.
+    // Split each anchor chunk back into the top-level bullets the chunker packed in,
+    // and show the one that is closest to the query.
     let snippet_map = select_snippets(
         &note_hits,
         &id_to_detail,
         &note_map,
         backend,
+        store,
         &query_emb,
         &server_info.software,
     )
@@ -323,32 +322,6 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 /// Pick the first non-empty line from `text` that isn't the `# {title}` prefix
 /// the chunker prepends. Falls back to the first non-empty line, then "".
 /// Used as a last-resort when snippet selection has no candidates.
-/// True if `unit` is either a single ATX heading line, or a heading line
-/// followed only by blank lines. Used to discard heading-only sections from
-/// snippet candidates in the Obsidian path.
-fn heading_only(unit: &str) -> bool {
-    let mut saw_heading = false;
-    for line in unit.lines() {
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        if !saw_heading {
-            let after_hashes = t.trim_start_matches('#');
-            let is_heading = after_hashes.len() < t.len()
-                && matches!(after_hashes.chars().next(), Some(' ') | Some('\t'));
-            if !is_heading {
-                return false;
-            }
-            saw_heading = true;
-        } else {
-            // Any non-blank line after the heading means there's a body.
-            return false;
-        }
-    }
-    saw_heading
-}
-
 fn first_content_line(text: &str, page_title: &str) -> String {
     let title_line = format!("# {}", page_title);
     for line in text.lines() {
@@ -361,109 +334,52 @@ fn first_content_line(text: &str, page_title: &str) -> String {
     String::new()
 }
 
-/// Strip the `# {page_title}\n\n` prefix the chunker prepends, returning the
-/// raw body. Falls back to the original string if the prefix isn't present.
-fn strip_title_prefix<'a>(chunk_text: &'a str, page_title: &str) -> &'a str {
-    let prefix = format!("# {}\n\n", page_title);
-    chunk_text.strip_prefix(&prefix).unwrap_or(chunk_text)
-}
-
-/// For each anchor chunk in `note_hits`, split its body into top-level bullet
-/// units, drop stubs, batch-embed every candidate (with `# {title}\n\n` prefix
-/// to mirror the stored chunk embeddings), and return the highest-scoring
-/// unit per chunk_id. A page-title match thus naturally wins for short
-/// bullets, which is what we want.
+/// The bullet or section of each anchor chunk that fits the question best, by chunk id.
+/// The indexer prepares their embeddings (`Indexer::prepare_snippets`); what it hasn't
+/// come to yet is embedded here, and kept. That takes seconds on a CPU.
 async fn select_snippets(
     note_hits: &[(f32, i64, i64)],
     id_to_detail: &HashMap<i64, ChunkDetail>,
     note_map: &HashMap<i64, &NoteDetail>,
     backend: &LlmBackend,
+    store: &Store,
     query_emb: &[f32],
     software: &NotebookSoftware,
 ) -> Result<HashMap<i64, String>, String> {
-    // Each candidate carries (chunk_id, embed_text, display_text). We flatten
-    // across all hits so one HTTP call covers everything.
-    let mut candidates: Vec<(i64, String, String)> = Vec::new();
+    let mut best: HashMap<i64, String> = HashMap::new();
+    let mut open: Vec<(i64, Vec<Snippet>)> = Vec::new();
     for (_, note_id, chunk_id) in note_hits {
-        let chunk = match id_to_detail.get(chunk_id) {
-            Some(c) => c,
-            None => continue,
-        };
-        let note = match note_map.get(note_id) {
-            Some(n) => n,
-            None => continue,
-        };
-        let body = strip_title_prefix(&chunk.text, &note.page_title);
-        match software {
-            NotebookSoftware::Logseq => {
-                for unit in split_into_top_level_units(body) {
-                    if is_stub_unit(&unit) {
-                        continue;
-                    }
-                    let display = unit.join("\n");
-                    let embed_text = format!("# {}\n\n{}", note.page_title, display);
-                    candidates.push((*chunk_id, embed_text, display));
-                }
-            }
-            NotebookSoftware::Obsidian => {
-                // Obsidian chunks aren't bullet trees. Split on `#` headings;
-                // if the chunk has none, the whole body is the unit.
-                let units = split_into_obsidian_units(body);
-                let units: Vec<String> = if units.is_empty() {
-                    vec![body.to_string()]
-                } else {
-                    units
-                };
-                for unit in units {
-                    let display = unit.trim_end().to_string();
-                    if display.trim().is_empty() {
-                        continue;
-                    }
-                    // Skip units whose post-heading body is empty — otherwise
-                    // top_snippet shows a bare `## Some Heading` line because
-                    // the next paragraph was an image embed (now stripped in
-                    // preprocess) or fell into the next unit. The display
-                    // would carry no information beyond the heading itself,
-                    // which the page title already conveys.
-                    if heading_only(&display) {
-                        continue;
-                    }
-                    let embed_text = format!("# {}\n\n{}", note.page_title, display);
-                    candidates.push((*chunk_id, embed_text, display));
-                }
-            }
+        let (Some(chunk), Some(note)) = (id_to_detail.get(chunk_id), note_map.get(note_id)) else { continue };
+        let mut all = snippets(software, &note.page_title, &chunk.text);
+        match all.len() {
+            0 => {}
+            1 => drop(best.insert(*chunk_id, all.remove(0).shown)),
+            _ => open.push((*chunk_id, all)),
         }
     }
 
-    if candidates.is_empty() {
-        return Ok(HashMap::new());
+    let keys: Vec<Key> = open.iter().flat_map(|(_, all)| all.iter().map(|s| s.key)).collect();
+    let mut ready = store.get_snippets(&keys).map_err(|e| e.to_string())?;
+    let missing: Vec<&Snippet> = open.iter().flat_map(|(_, all)| all).filter(|s| !ready.contains_key(&s.key)).collect();
+    if !missing.is_empty() {
+        info!("{} of {} snippets were not prepared yet", missing.len(), keys.len());
+        let new = embed_snippets(backend, &missing).await?;
+        store.add_snippets(&new).map_err(|e| e.to_string())?;
+        ready.extend(new);
     }
 
-    let inputs: Vec<String> = candidates.iter().map(|(_, e, _)| e.clone()).collect();
-    let embs = backend
-        .embed(&inputs)
-        .await
-        .map_err(|e| e.to_string())?;
-    if embs.len() != candidates.len() {
-        return Err(format!(
-            "snippet embed count mismatch: got {}, expected {}",
-            embs.len(),
-            candidates.len()
-        ));
+    for (chunk_id, all) in open {
+        let score = |s: &Snippet| ready.get(&s.key).map_or(0.0, |e| dot(e, query_emb));
+        let mut top: Option<(f32, Snippet)> = None;
+        for s in all {
+            let score = score(&s);
+            if top.as_ref().is_none_or(|t| score > t.0) {
+                top = Some((score, s));
+            }
+        }
+        best.extend(top.map(|(_, s)| (chunk_id, s.shown)));
     }
-
-    let mut best: HashMap<i64, (f32, String)> = HashMap::new();
-    for ((chunk_id, _, display), emb) in candidates.iter().zip(embs.iter()) {
-        let score = dot(emb, query_emb);
-        best.entry(*chunk_id)
-            .and_modify(|cur| {
-                if score > cur.0 {
-                    *cur = (score, display.clone());
-                }
-            })
-            .or_insert_with(|| (score, display.clone()));
-    }
-    Ok(best.into_iter().map(|(k, (_, v))| (k, v)).collect())
+    Ok(best)
 }
 
 #[cfg(test)]
@@ -512,21 +428,5 @@ mod tests {
         assert!(should_run_lexical("日本"));
         assert!(should_run_lexical("japan"));
         assert!(should_run_lexical("ab"));
-    }
-
-    #[test]
-    fn heading_only_detects_heading_with_no_body() {
-        assert!(heading_only("## Calculations from Transit Observations"));
-        assert!(heading_only("## Calculations\n\n"));
-        assert!(heading_only("   ### Heading with leading ws  "));
-        // Heading + body line → not heading-only.
-        assert!(!heading_only("## H\nbody text"));
-        assert!(!heading_only("## H\n\nbody text"));
-        // Not a heading at all.
-        assert!(!heading_only("body text"));
-        assert!(!heading_only("#tag is not a heading"));
-        // Empty.
-        assert!(!heading_only(""));
-        assert!(!heading_only("   \n\n"));
     }
 }
