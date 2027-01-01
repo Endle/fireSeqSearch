@@ -149,6 +149,12 @@ as an entry point to them. Search itself needs no chat model.
   me to …"), and its answers are remembered. So a reply that is taken over as free text
   needs a check like `usable` and `usable_entries`, for new and for remembered answers,
   and is asked for again in another order: the same question gets the same answer.
+- **A section has an explanation** (`Sections::about`, not on the page), and an entry is
+  filed with the title of its note, even if that is a date. With the bare names 71 of 200
+  entries of one page were in the wrong place, and "Other" was almost never used: 茶饭, a
+  website, was taken for small talk and got films, news and an article about 996. Of 77
+  wrong ones (the same question again), titles alone left 60, explanations alone 56, the
+  stricter question alone 47, all three 21. Names the model explains itself left about 10.
 - **No long lists of bare links.** `Topic` used to link every note found by its text:
   2,253 links, so half of all diary days had it among their linked references, each time
   with the whole block of a hundred dates. Now `Topic` and the topic pages only give the

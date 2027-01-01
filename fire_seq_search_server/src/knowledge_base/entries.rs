@@ -32,6 +32,10 @@ const LONG_SECTION: usize = 30;
 const MAX_ENTRIES_CHARS: usize = 9000;
 const LABELS_NAMED: usize = 8;
 const OTHER: &str = "Other";
+/// What the model calls a section for what fits nowhere, in lower case.
+const LEFTOVERS: [&str; 7] = ["other", "others", "misc", "miscellaneous", "其他", "其它", "杂项"];
+/// Of the title of a note, next to its entry.
+const MAX_TITLE_CHARS: usize = 60;
 
 pub struct TopicPage {
     pub body: String,
@@ -129,24 +133,31 @@ fn without_number(line: &str) -> std::borrow::Cow<'_, str> {
     NUMBER.replace(line, "")
 }
 
-fn section_names(reply: &str) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
+/// `name: what belongs in it` lines. One without the second half is no section: a name
+/// alone can be misread, and the model's own thoughts have none.
+fn section_names(reply: &str) -> (Vec<String>, Vec<String>) {
+    let (mut names, mut about) = (Vec::<String>::new(), Vec::new());
     for line in reply.lines() {
-        let Some(name) = plain(&without_number(line), "") else { continue };
-        let name = name.trim_end_matches([':', '：', '*', ' ']).to_string();
-        let double = names.iter().any(|n| n.to_lowercase() == name.to_lowercase());
-        if !double && name != OTHER && name.chars().count() < MAX_NAME_CHARS {
+        let line = without_number(line);
+        let Some((name, what)) = line.split_once([':', '：']) else { continue };
+        let (Some(name), Some(what)) = (plain(name, ""), plain(what, "")) else { continue };
+        let lower = name.to_lowercase();
+        let double = names.iter().any(|n| n.to_lowercase() == lower);
+        if !double && !LEFTOVERS.contains(&lower.as_str()) && name.chars().count() < MAX_NAME_CHARS {
             names.push(name);
+            about.push(what);
         }
     }
     names.truncate(MAX_SECTIONS);
-    names
+    about.truncate(MAX_SECTIONS);
+    (names, about)
 }
 
 /// Sometimes the model thinks out loud instead, and is cut off: "The entries cover these
 /// major themes: * Growing up** - turning thirty,". Those would be kept as names for good.
-fn usable(names: &[String]) -> bool {
-    names.len() > 1 && !names.iter().any(|n| n.contains("**") || n.ends_with([',', '，', '、']))
+fn usable(s: &Sections) -> bool {
+    let cut_off = |n: &String| n.contains("**") || n.ends_with([',', '，', '、']);
+    s.names.len() > 1 && s.names.len() == s.about.len() && !s.names.iter().any(cut_off)
 }
 
 /// The same for the entries of one note: "The user wants me to condense these entries …".
@@ -156,10 +167,10 @@ fn usable_entries(entries: &[String]) -> bool {
 }
 
 /// Evenly spread, so that the names fit the end of a long list as well.
-fn sample(entries: &[&str]) -> String {
-    let size: usize = entries.iter().map(|e| e.chars().count() + 1).sum();
+fn sample<S: AsRef<str>>(entries: &[S]) -> String {
+    let size: usize = entries.iter().map(|e| e.as_ref().chars().count() + 1).sum();
     let step = size.div_ceil(MAX_ENTRIES_CHARS).max(1);
-    entries.iter().step_by(step).copied().collect::<Vec<_>>().join("\n")
+    entries.iter().step_by(step).map(AsRef::as_ref).collect::<Vec<&str>>().join("\n")
 }
 
 impl<A: Ask> Writer<'_, A> {
@@ -210,10 +221,10 @@ impl<A: Ask> Writer<'_, A> {
         let rows = |entries: &[&str], indent: &str| -> String {
             entries.iter().map(|e| format!("{indent}- {e} {}\n", self.c.links(&found[e]))).collect()
         };
-        for (section, inside) in self.divide("", &entries, &mut known.sections, &mut used).await? {
+        for (section, inside) in self.divide("", &entries, &found, &mut known.sections, &mut used).await? {
             body += &format!("- ## {section} ({})\n", inside.len());
             let parts = if inside.len() > LONG_SECTION {
-                self.divide(&section, &inside, &mut known.sections, &mut used).await?
+                self.divide(&section, &inside, &found, &mut known.sections, &mut used).await?
             } else {
                 Vec::new()
             };
@@ -346,30 +357,38 @@ impl<A: Ask> Writer<'_, A> {
         &self,
         within: &str,
         entries: &[&'e str],
+        found: &BTreeMap<&str, BTreeSet<usize>>,
         before: &mut BTreeMap<String, Sections>,
         used: &mut BTreeMap<String, Sections>,
     ) -> Result<Vec<(String, Vec<&'e str>)>, String> {
         let mut s = before.remove(within).unwrap_or_default();
         let title = if within.is_empty() { self.t.name.clone() } else { format!("{}: {within}", self.t.name) };
-        if !entries.is_empty() && (!usable(&s.names) || 2 * entries.len() >= 3 * s.named_at) {
+        // "规模比2小很多" says little by itself. The title of its note tells more, even if it
+        // is only a date: the entries of one day often belong together.
+        let from = |e: &str| {
+            let title: String = found[e].last().map_or("", |n| self.c.title(*n)).chars().take(MAX_TITLE_CHARS).collect();
+            format!("{e} (from \"{title}\")")
+        };
+        if !entries.is_empty() && (!usable(&s) || 2 * entries.len() >= 3 * s.named_at) {
             s = Sections { named_at: entries.len(), ..Default::default() };
             // The same question gets the same answer, so it is asked in another order.
-            let mut order = entries.to_vec();
+            let mut order: Vec<String> = entries.iter().map(|e| from(e)).collect();
             for i in 0..TRIES {
                 (self.progress)("Naming the sections", i, TRIES);
-                let reply = self.llm.ask(&SECTIONS.replace("{topic}", &title), &sample(&order), 150).await?;
-                let mut names = section_names(&reply);
-                names.retain(|n| *n != self.t.name && n != within);
-                if usable(&names) {
-                    s.names = names;
+                let reply = self.llm.ask(&SECTIONS.replace("{topic}", &title), &sample(&order), 500).await?;
+                let (names, about) = section_names(&reply);
+                let pairs = names.into_iter().zip(about).filter(|(n, _)| *n != self.t.name && n != within);
+                (s.names, s.about) = pairs.unzip();
+                if usable(&s) {
                     break;
                 }
+                (s.names, s.about) = Default::default();
                 debug!("no usable sections for {title}: {reply:?}");
                 order.rotate_left(entries.len() / TRIES);
             }
         }
         s.filed.retain(|e, _| entries.contains(&e.as_str()));
-        let list: Vec<String> = s.names.iter().map(|n| format!("- {n}")).collect();
+        let list: Vec<String> = s.names.iter().zip(&s.about).map(|(n, what)| format!("- {n}: {what}")).collect();
         let system = FILE_ENTRIES.replace("{topic}", &title).replace("{sections}", &list.join("\n"));
         for size in [FILE_BATCH, FILE_BATCH / 2] {
             let todo: Vec<&str> = entries.iter().copied().filter(|e| !s.filed.contains_key(*e)).collect();
@@ -379,8 +398,8 @@ impl<A: Ask> Writer<'_, A> {
             let batches: Vec<_> = todo.chunks(size).collect();
             for (b, batch) in batches.iter().enumerate() {
                 (self.progress)("Filing the entries", b, batches.len());
-                let numbered: Vec<String> = batch.iter().enumerate().map(|(k, e)| format!("{}. {e}", k + 1)).collect();
-                let reply = self.llm.ask(&system, &numbered.join("\n"), 500).await?;
+                let numbered: Vec<String> = batch.iter().enumerate().map(|(k, e)| format!("{}. {}", k + 1, from(e))).collect();
+                let reply = self.llm.ask(&system, &numbered.join("\n"), 700).await?;
                 let mut lost = batch.len();
                 let mut given: Vec<(usize, &str)> = answers(&reply).collect();
                 if given.is_empty() && batch.len() == 1 {
@@ -390,7 +409,9 @@ impl<A: Ask> Writer<'_, A> {
                     let Some(entry) = batch.get(k) else { continue };
                     let answer = plain(answer, "").unwrap_or_default().to_lowercase();
                     let other = OTHER.to_string();
-                    let to = s.names.iter().chain([&other]).find(|n| n.to_lowercase() == answer);
+                    // Some answers repeat what belongs in the section.
+                    let name = answer.split([':', '：']).next().unwrap_or_default().trim();
+                    let to = s.names.iter().chain([&other]).find(|n| n.to_lowercase() == name);
                     if let Some(to) = to.cloned() {
                         s.filed.insert(entry.to_string(), to);
                         lost = lost.saturating_sub(1);
@@ -440,12 +461,12 @@ const ARTICLE: &str = "The note is an article or a paper by someone else, and it
 const PAGE: &str = "If the note is about one thing, write one entry.";
 const DAY: &str = "The note is a day in a diary, which can be about several unrelated things: each of them keeps an entry. Only join entries about the same thing.";
 
-const SECTIONS: &str = r#"Below are the entries of one person's page about "{topic}". Name the 3 to 8 sections that a reader would look under. A section should hold several entries, and together they should cover nearly all. Use short plain names, in the language of most entries.
-Output one name per line and nothing else."#;
+const SECTIONS: &str = r#"Below are the entries of one person's page about "{topic}", each with the note it is from. Name the 3 to 8 sections that a reader would look under. A section should hold several entries, and together they should cover nearly all. Use short plain names, in the language of most entries. A name alone can be misread, so say for each section what kind of thing belongs in it, in 5 to 15 words. Describe the kind, do not list single entries. Do not make a section for mixed or leftover things: those go under "Other" by themselves.
+Output one section per line and nothing else, in the form: name: what belongs in it"#;
 
 const FILE_ENTRIES: &str = r#"File each numbered entry of a page about "{topic}" under exactly one of these sections:
 {sections}
-Write "Other" if none fits. Output one line per entry and nothing else, in the form: number => section"#;
+A section holds only what its name says: file an entry there only if somebody who looks for it would open that section. Write "Other" for all the rest, even if that is many. Output one line per entry and nothing else, in the form: number => section"#;
 
 /// All of them, in the order they are used. A later run asks only about what is new.
 pub const PROMPTS: [Prompt; 5] = [
@@ -525,7 +546,7 @@ mod tests {
                 if self.loud && self.asked(SECTIONS).len() == 1 {
                     return Ok("The entries cover these major themes:\n\n*   **Growing up/time** - adult, turning thirty,".to_string());
                 }
-                "1. Walks\n- Other\nPet\nwalks\nShopping:".to_string()
+                "1. Walks: going out with the dog\n- Other: the rest\nPet: all about her\nwalks: again\n**Shopping：** food and toys\n其他：零散".to_string()
             } else if system.starts_with(&FILE_ENTRIES[..40]) {
                 if self.garbled {
                     return Ok("I would put them all under Walks".to_string());
@@ -533,7 +554,7 @@ mod tests {
                 if self.bare && !user.contains('\n') {
                     return Ok("Other".to_string());
                 }
-                numbered(&|l| if l.contains("walk") { "Walks" } else if l.contains("buy") { "shopping" } else { "Other" }.into())
+                numbered(&|l| if l.contains("walk") { "Walks" } else if l.contains("buy") { "shopping: food and toys" } else { "Other" }.into())
             } else if system.starts_with("Each numbered") {
                 (1..=10).map(|i| format!("{i} => Pet\n")).collect()
             } else if system.starts_with("You see excerpts") {
@@ -569,7 +590,9 @@ mod tests {
     fn replies_are_read_in_all_their_forms() {
         let a: Vec<_> = answers("1 => a; b\n**2.** c\n3. (Jan 5th, 2025) => d => e\n4: f\n\nnote\n5 dogs\n0 => x").collect();
         assert_eq!(a, [(0, "a; b"), (1, "c"), (2, "d => e"), (3, "f")]);
-        assert_eq!(section_names("1. Walks\n- **Food**:\nOther\nfood\n2) 健康："), ["Walks", "Food", "健康"]);
+        let (names, about) = section_names("1. Walks: in the park\n- **Food**: brands\nOther: rest\nfood: again\nToys\n2) 健康：看病：吃药\n**Gym:** hours\n其他：零散");
+        assert_eq!(names, ["Walks", "Food", "健康", "Gym"]);
+        assert_eq!(about, ["in the park", "brands", "看病：吃药", "hours"]);
     }
 
     #[tokio::test]
@@ -617,14 +640,14 @@ mod tests {
         files.push(day(31, "- [[Pet]] a late walk under the stars\n"));
         let second = page(&files, &s, &mut memory).await;
         assert_eq!((s.asked(ENTRIES).len(), s.asked(SECTIONS).len(), s.asked(FILE_ENTRIES).len()), (1, 0, 1));
-        assert_eq!(s.asked(FILE_ENTRIES), ["1. Pet a late walk under the stars"]);
+        assert_eq!(s.asked(FILE_ENTRIES), ["1. Pet a late walk under the stars (from \"Feb 4th, 2025\")"]);
         assert!(second.body.contains("- ## Walks (17)\n\t- Pet a late walk under the stars [[Feb 4th, 2025]]\n"), "{}", second.body);
 
         files.push(day(32, "- [[Pet]] something else entirely happened to her today\n"));
         let s = Script { bare: true, ..Default::default() };
         page(&files, &s, &mut memory).await;
         page(&files, &s, &mut memory).await;
-        assert_eq!(s.asked(FILE_ENTRIES), ["1. Pet something else entirely happened to her today"]);
+        assert_eq!(s.asked(FILE_ENTRIES), ["1. Pet something else entirely happened to her today (from \"Feb 5th, 2025\")"]);
 
         memory.forget_page("Pet");
         let s = Script::default();
@@ -659,9 +682,10 @@ mod tests {
         let asked = s.asked(SECTIONS);
         assert!(asked.len() == 2 && asked[0] != asked[1], "{asked:?}");
 
-        // Such names from an earlier version are not kept either.
+        // Names from an earlier version, which have no explanation, are not kept either.
         let sections = memory.pages.get_mut("Pet").unwrap().sections.get_mut("").unwrap();
-        sections.names = vec!["The entries cover these major themes".into(), "Growing up/time** - adult, turning thirty,".into()];
+        sections.names = vec!["The entries cover these major themes".into(), "Growing up/time".into()];
+        sections.about.clear();
         let s = Script::default();
         assert_eq!(page(&notes(), &s, &mut memory).await.body, body);
         assert_eq!(s.asked(SECTIONS).len(), 1);

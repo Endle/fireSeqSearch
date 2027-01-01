@@ -43,6 +43,9 @@ pub(super) struct KnownPage {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Sections {
     pub names: Vec<String>,
+    /// What belongs in each of them. Earlier versions didn't ask for it.
+    #[serde(default)]
+    pub about: Vec<String>,
     /// How many entries there were when the names were chosen.
     pub named_at: usize,
     /// Entry → name of its section.
