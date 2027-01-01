@@ -286,7 +286,7 @@ impl<A: Ask> Writer<'_, A> {
             (_, true) => (MAX_ENTRIES_PER_DAY, DAY),
             _ => (MAX_ENTRIES_PER_PAGE, PAGE),
         };
-        let key = |n: usize, entries: &[&str]| text_key(self.c.title(n), &entries.join("\n"));
+        let key = |n: usize, entries: &[&str]| text_key(self.c.title(n), &format!("{}\n{}", limit(n).0, entries.join("\n")));
         let many: Vec<(usize, &[&str], String)> = said
             .iter()
             .filter(|(n, entries)| entries.len() > limit(**n).0)
@@ -662,6 +662,13 @@ mod tests {
         let again = Script::default();
         assert_eq!(page(&files, &again, &mut memory).await.body, first.body);
         assert!(again.asked.lock().unwrap().is_empty());
+
+        // The same text turns out to be an article.
+        for f in files.iter_mut().filter(|f| f.0.ends_with("___diary.md")) {
+            f.1 = format!("---\nsource: https://example.org/b\n---\n{}", f.1);
+        }
+        let less = page(&files, &again, &mut memory).await;
+        assert_eq!(less.body.matches("[[Pet/diary]]").count(), 2, "one entry, and the link at the top");
 
         // No usable answer: nothing is lost, and the next run asks again.
         let s = Script { garbled: true, ..Default::default() };
