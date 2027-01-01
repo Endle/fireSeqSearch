@@ -41,7 +41,10 @@ const SORT_CHARS: usize = 600;
 const SORT_BATCH: usize = 10;
 /// Shorter notes, such as a lone to-do, say too little to be sorted.
 const SORT_MIN_CHARS: usize = 40;
-const MAX_TOPICS_PER_PART: usize = 3;
+/// Days that have a label are read in smaller parts: what is left of them is a mix of
+/// short lines, and a lone to-do is easily passed over in a long text.
+const DAY_CHARS: usize = 300;
+const MAX_TOPICS_PER_PART: usize = 4;
 /// How often the model is asked if a label is a subject; the majority counts.
 /// One answer tips over with small changes in the notes.
 const VOTES: usize = 5;
@@ -194,7 +197,7 @@ fn content_lines(raw: &str) -> Vec<(usize, String)> {
 
 /// The user's words, as the model gets to see them: a few lines joined into one
 /// for each part.
-fn text_parts(lines: &[String]) -> Vec<String> {
+fn text_parts(lines: &[String], max_chars: usize) -> Vec<String> {
     lazy_static! {
         static ref NOISE: Regex =
             Regex::new(r"(?i)^(journal template|(\[\[|#)habit\b.{0,20}|quick capture)$").unwrap();
@@ -207,11 +210,11 @@ fn text_parts(lines: &[String]) -> Vec<String> {
         let line = URL.replace_all(&BLOCK_REF.replace_all(line, ""), "$1").trim().to_string();
         let chars: Vec<char> = line.chars().collect();
         // A line that is too long on its own is cut wherever the size is reached.
-        for piece in chars.chunks(SORT_CHARS) {
+        for piece in chars.chunks(max_chars) {
             let text: String = piece.iter().collect();
             match parts.last_mut() {
-                // A short rest says nothing by itself, so it may go over the size.
-                Some(last) if size + piece.len() <= SORT_CHARS || piece.len() < SORT_MIN_CHARS => {
+                // A short rest says nothing by itself, so one may go over the size.
+                Some(last) if size + piece.len() <= max_chars || (size <= max_chars && piece.len() < SORT_MIN_CHARS) => {
                     last.push_str(" / ");
                     last.push_str(&text);
                     size += piece.len() + 3;
@@ -226,21 +229,31 @@ fn text_parts(lines: &[String]) -> Vec<String> {
     parts
 }
 
-/// The lines with one of these labels and what is nested under them. A label that
-/// stands alone belongs to the line above it, or else heads the next few.
-fn around_labels(lines: &[Line], names: &HashSet<String>) -> Vec<String> {
-    let mut take = BTreeSet::new();
+/// The line numbers with one of these labels, and what is nested under them.
+fn labelled(lines: &[Line], names: &HashSet<String>) -> BTreeSet<usize> {
+    let mut found = BTreeSet::new();
     for (i, line) in lines.iter().enumerate() {
-        if !line.labels.iter().any(|l| names.contains(l)) {
+        if line.labels.iter().any(|l| names.contains(l)) {
+            let nested = (i + 1..lines.len()).take_while(|&k| lines[k].depth > line.depth);
+            found.extend(nested.chain([i]));
+        }
+    }
+    found
+}
+
+/// The same lines as text. A label that stands alone belongs to the line above it, or
+/// else heads the next few, so those come along.
+fn around_labels(lines: &[Line], names: &HashSet<String>) -> Vec<String> {
+    let mut take = labelled(lines, names);
+    for i in take.clone() {
+        let line = &lines[i];
+        let bare = without_labels(&line.words).chars().count() < 4 && line.labels.iter().any(|l| names.contains(l));
+        if !bare || lines.get(i + 1).is_some_and(|next| next.depth > line.depth) {
             continue;
         }
-        let nested = (i + 1..lines.len()).take_while(|&k| lines[k].depth > line.depth).count();
-        take.extend(i..=i + nested);
-        if nested == 0 && without_labels(&line.words).chars().count() < 4 {
-            match (0..i).rev().find(|&k| lines[k].depth < line.depth) {
-                Some(parent) => take.extend([parent]),
-                None => take.extend((i + 1..lines.len()).take(3)),
-            }
+        match (0..i).rev().find(|&k| lines[k].depth < line.depth) {
+            Some(parent) => take.extend([parent]),
+            None => take.extend((i + 1..lines.len()).take(3)),
         }
     }
     take.into_iter().map(|i| lines[i].words.clone()).filter(|w| !w.is_empty()).collect()
@@ -315,7 +328,7 @@ impl Corpus {
                     add(&label, &text);
                 }
             }
-            let parts = text_parts(&words);
+            let parts = text_parts(&words, SORT_CHARS);
             let root = |l: &String| split_label(l).map(|(root, _)| root.to_lowercase());
             let lines = lines
                 .iter()
@@ -352,23 +365,25 @@ impl Corpus {
         self.notes_of(&t.labels).into_iter().filter(|&n| self.is_own_page(t, n)).collect()
     }
 
+    /// The labels of a topic in lowercase, as they are in `Line`.
+    fn lowercase_labels(&self, t: &Topic) -> HashSet<String> {
+        self.label_names(t).map(str::to_lowercase).collect()
+    }
+
     /// What the notes of a topic say about it, as `(note, text)`: all of the pages
-    /// the user filed there, the lines around a label in other notes, and the parts
-    /// of loose notes that were sorted into it.
-    pub(super) fn passages(&self, t: &Topic, memory: &Memory) -> Vec<(usize, String)> {
-        let names: HashSet<String> = t.labels.iter().map(|&l| self.labels[l].name.to_lowercase()).collect();
+    /// the user filed there, the lines around a label in other notes, and the texts
+    /// that were sorted into it.
+    pub(super) fn passages(&self, t: &Topic) -> Vec<(usize, String)> {
+        let names = self.lowercase_labels(t);
         let mut found = Vec::new();
         for n in self.all_notes(t) {
             let note = &self.notes[n];
             let texts = if self.is_own_page(t, n) {
                 note.parts.clone()
-            } else if t.loose.contains(&n) {
-                let sorted_here = |p: &&String| {
-                    memory.texts.get(&text_key(&note.title, p)).is_some_and(|text| text.topics.contains(&t.name))
-                };
-                note.parts.iter().filter(sorted_here).cloned().collect()
+            } else if let Some(texts) = t.by_text.get(&n) {
+                texts.clone()
             } else {
-                text_parts(&around_labels(&note.lines, &names))
+                text_parts(&around_labels(&note.lines, &names), SORT_CHARS)
             };
             found.extend(texts.into_iter().map(|text| (n, text)));
         }
@@ -396,9 +411,9 @@ impl Corpus {
         self.notes_of(labels).len()
     }
 
-    /// The notes a topic leads to: through its labels, and the loose ones.
+    /// The notes a topic leads to: through its labels, and by their text.
     pub(super) fn all_notes(&self, t: &Topic) -> BTreeSet<usize> {
-        self.notes_of(&t.labels).into_iter().chain(t.loose.iter().copied()).collect()
+        self.notes_of(&t.labels).into_iter().chain(t.by_text.keys().copied()).collect()
     }
 
     /// Big enough for a section of its own on the page.
@@ -464,8 +479,8 @@ pub(super) struct Topic {
     pub(super) about: String,
     kind: Kind,
     labels: Vec<usize>,
-    /// Notes without one of the labels, put here for what they say.
-    loose: BTreeSet<usize>,
+    /// Notes without one of the labels, with the texts that put them here.
+    by_text: BTreeMap<usize, Vec<String>>,
     /// How many labelled notes it had when it was described.
     described_at: usize,
 }
@@ -550,7 +565,7 @@ impl<A: Ask> Builder<'_, A> {
             .collect();
         topics.sort_by(|a, b| self.c.count(&b.labels).cmp(&self.c.count(&a.labels)).then_with(|| a.name.cmp(&b.name)));
         self.remember(&topics, &bookkeeping, memory);
-        let unplaced_notes = self.sort_loose(&mut topics, memory).await?;
+        let unplaced_notes = self.sort_by_text(&mut topics, memory).await?;
         Ok(TopicList { topics, unplaced, bookkeeping, unplaced_notes })
     }
 
@@ -616,7 +631,7 @@ impl<A: Ask> Builder<'_, A> {
                     about: k.about.clone(),
                     kind: k.kind,
                     labels,
-                    loose: BTreeSet::new(),
+                    by_text: BTreeMap::new(),
                     described_at: k.described_at,
                 });
             }
@@ -693,75 +708,109 @@ impl<A: Ask> Builder<'_, A> {
             .collect();
     }
 
-    /// Sorts the loose notes, those that no listed topic reaches through a label, by
-    /// their text. Topics that are still too small for the page take part: `Health`
-    /// can have ten labelled notes and many more that only talk about it. Returns the
-    /// notes that end up in no listed topic. Texts it knows are not sorted again,
-    /// unless there is a topic they could not choose then.
-    async fn sort_loose(&self, topics: &mut [Topic], memory: &mut Memory) -> Result<BTreeSet<usize>, String> {
+    /// Adds the notes to topics whose label they don't have, by what they say:
+    ///
+    /// - the loose notes, those that no listed topic reaches through a label. Topics
+    ///   that are still too small for the page take part: `Health` can have ten
+    ///   labelled notes and many more that only talk about it;
+    /// - the other diary days, without the lines around their labels. A day labelled
+    ///   `Gym` can go on about something else. Pages are mostly about one thing.
+    ///
+    /// Returns the notes that end up in no listed topic.
+    async fn sort_by_text(&self, topics: &mut [Topic], memory: &mut Memory) -> Result<BTreeSet<usize>, String> {
         let open: Vec<usize> =
             (0..topics.len()).filter(|&t| self.c.count(&topics[t].labels) >= OWN_TOPIC_MIN_NOTES).collect();
         let reached = |topics: &[Topic]| -> BTreeSet<usize> {
             topics.iter().filter(|t| self.c.is_listed(t)).flat_map(|t| self.c.all_notes(t)).collect()
         };
+        let enough = |parts: &[String]| parts.iter().map(|p| p.chars().count()).sum::<usize>() >= SORT_MIN_CHARS;
         let by_label = reached(topics);
-        let mut loose: BTreeSet<usize> = (0..self.c.notes.len())
-            .filter(|n| !by_label.contains(n) && self.c.notes[*n].parts.iter().map(|p| p.chars().count()).sum::<usize>() >= SORT_MIN_CHARS)
-            .collect();
-        if open.is_empty() || loose.is_empty() {
+        let listed_labels: HashSet<String> =
+            topics.iter().filter(|t| self.c.is_listed(t)).flat_map(|t| self.c.lowercase_labels(t)).collect();
+        let (mut loose, mut loose_texts, mut day_texts) = (BTreeSet::new(), Vec::new(), Vec::new());
+        for (n, note) in self.c.notes.iter().enumerate() {
+            if !by_label.contains(&n) {
+                if enough(&note.parts) {
+                    loose.insert(n);
+                    loose_texts.extend(note.parts.iter().map(|p| (n, p.clone())));
+                }
+            } else if note.year.is_some() {
+                let under_label = labelled(&note.lines, &listed_labels);
+                let rest = note.lines.iter().enumerate().filter(|(i, l)| !under_label.contains(i) && !l.words.is_empty());
+                let rest = text_parts(&rest.map(|(_, l)| l.words.clone()).collect::<Vec<_>>(), DAY_CHARS);
+                if enough(&rest) {
+                    day_texts.extend(rest.into_iter().map(|p| (n, p)));
+                }
+            }
+        }
+        if open.is_empty() {
             return Ok(loose);
         }
         let list: Vec<String> = open.iter().map(|&t| format!("- {}: {}", topics[t].name, topics[t].about)).collect();
-        let system = SORT.replace("{topics}", &list.join("\n"));
         let names: Vec<String> = open.iter().map(|&t| topics[t].name.clone()).collect();
-        let key = |n: usize, p: usize| text_key(&self.c.notes[n].title, &self.c.notes[n].parts[p]);
-        let texts: Vec<(usize, usize)> =
-            loose.iter().flat_map(|&n| (0..self.c.notes[n].parts.len()).map(move |p| (n, p))).collect();
-        let mut unanswered: BTreeSet<(usize, usize)> =
-            texts.iter().copied().filter(|&(n, p)| !memory.knows(&key(n, p), &names)).collect();
-        let choice = memory.list_id(&names);
+        for (step, prompt, texts) in
+            [("Sorting loose notes", SORT, &loose_texts), ("Sorting labelled days", SORT_DAYS, &day_texts)]
+        {
+            self.sort_texts(step, &prompt.replace("{topics}", &list.join("\n")), texts, &names, memory).await?;
+        }
+
+        let key = |n: usize, text: &str| text_key(&self.c.notes[n].title, text);
+        for (n, text) in loose_texts.into_iter().chain(day_texts.iter().cloned()) {
+            let Some(sorted) = memory.texts.get(&key(n, &text)) else { continue };
+            for &t in &open {
+                let topic = &mut topics[t];
+                if sorted.topics.contains(&topic.name) && !topic.labels.iter().any(|&l| self.c.labels[l].notes.contains(&n)) {
+                    topic.by_text.entry(n).or_default().push(text.clone());
+                }
+            }
+        }
+        // Also what is not asked about now: a label can come and go.
+        let all = self.c.notes.iter().enumerate().flat_map(|(n, note)| note.parts.iter().map(move |p| (n, p)));
+        memory.keep_only(&all.chain(day_texts.iter().map(|(n, p)| (*n, p))).map(|(n, p)| key(n, p)).collect());
+        let listed = reached(topics);
+        loose.retain(|n| !listed.contains(n));
+        Ok(loose)
+    }
+
+    /// Asks which of the topics `names` the `(note, text)` belong to, and remembers the
+    /// answers. Texts it knows are not sorted again, unless there is a topic they could
+    /// not choose then.
+    async fn sort_texts(
+        &self,
+        step: &str,
+        system: &str,
+        texts: &[(usize, String)],
+        names: &[String],
+        memory: &mut Memory,
+    ) -> Result<(), String> {
+        let key = |i: usize| text_key(&self.c.notes[texts[i].0].title, &texts[i].1);
+        let mut unanswered: BTreeSet<usize> = (0..texts.len()).filter(|&i| !memory.knows(&key(i), names)).collect();
+        let choice = memory.list_id(names);
         // The model sometimes skips a part or garbles a whole reply: ask again, once.
         for _ in 0..2 {
-            let todo: Vec<(usize, usize)> = unanswered.iter().copied().collect();
+            let todo: Vec<usize> = unanswered.iter().copied().collect();
             let batches: Vec<_> = todo.chunks(SORT_BATCH).collect();
-            for (i, batch) in batches.iter().enumerate() {
-                (self.progress)("Sorting loose notes", i, batches.len());
-                let pages: Vec<String> = batch
+            for (b, batch) in batches.iter().enumerate() {
+                (self.progress)(step, b, batches.len());
+                let parts: Vec<String> = batch
                     .iter()
                     .enumerate()
-                    .map(|(k, &(n, p))| {
-                        let note = &self.c.notes[n];
-                        let part = if note.parts.len() > 1 { format!(", part {}", p + 1) } else { String::new() };
-                        format!("{}. ({}{part}) {}", k + 1, note.title, note.parts[p])
-                    })
+                    .map(|(k, &i)| format!("{}. ({}) {}", k + 1, self.c.notes[texts[i].0].title, texts[i].1))
                     .collect();
-                let reply = self.llm.ask(&system, &pages.join("\n\n"), 500).await?;
+                let reply = self.llm.ask(system, &parts.join("\n\n"), 500).await?;
                 for (number, answer) in numbered(&reply) {
-                    let Some(&(n, p)) = number.checked_sub(1).and_then(|k| batch.get(k)) else { continue };
-                    unanswered.remove(&(n, p));
+                    let Some(&i) = number.checked_sub(1).and_then(|k| batch.get(k)) else { continue };
+                    unanswered.remove(&i);
                     let answer: Vec<String> = answer
                         .iter()
                         .take(MAX_TOPICS_PER_PART)
                         .filter_map(|a| names.iter().find(|n| n.to_lowercase() == *a).cloned())
                         .collect();
-                    memory.sorted(key(n, p), choice, answer);
+                    memory.sorted(key(i), choice, answer);
                 }
             }
         }
-        for &(n, p) in &texts {
-            let Some(text) = memory.texts.get(&key(n, p)) else { continue };
-            for &t in &open {
-                let topic = &mut topics[t];
-                if text.topics.contains(&topic.name) && !topic.labels.iter().any(|&l| self.c.labels[l].notes.contains(&n)) {
-                    topic.loose.insert(n);
-                }
-            }
-        }
-        let all = (0..self.c.notes.len()).flat_map(|n| (0..self.c.notes[n].parts.len()).map(move |p| (n, p)));
-        memory.keep_only(&all.map(|(n, p)| key(n, p)).collect());
-        let listed = reached(topics);
-        loose.retain(|n| !listed.contains(n));
-        Ok(loose)
+        Ok(())
     }
 
     /// Every label with enough notes is a candidate, unless its notes show that
@@ -919,7 +968,7 @@ impl<A: Ask> Builder<'_, A> {
         };
         let about = clip(field("ABOUT").unwrap_or_default().trim_end_matches('.'), 240);
         let described_at = self.c.count(&labels);
-        Ok(Topic { name: name.to_string(), about, kind, labels, loose: BTreeSet::new(), described_at })
+        Ok(Topic { name: name.to_string(), about, kind, labels, by_text: BTreeMap::new(), described_at })
     }
 
     fn quote(&self, l: usize, n: usize) -> String {
@@ -1146,8 +1195,13 @@ impl TopicList {
                 if !more.is_empty() {
                     o += &folded("\t\t", &format!("{} more {}", more.len(), plural(more.len(), "label")), &more.join(" "));
                 }
-                if !t.loose.is_empty() {
-                    o += &folded("\t\t", &format!("{} loose {}", t.loose.len(), plural(t.loose.len(), "note")), &c.links(&t.loose));
+                if !t.by_text.is_empty() {
+                    let found: BTreeSet<usize> = t.by_text.keys().copied().collect();
+                    let title = match found.len() {
+                        1 => "1 more note, found by its text".to_string(),
+                        n => format!("{n} more notes, found by their text"),
+                    };
+                    o += &folded("\t\t", &title, &c.links(&found));
                 }
             }
         }
@@ -1215,6 +1269,16 @@ Output one line per page and nothing else: the page's number, "=>", and the topi
 1 => Topic A
 2 => Topic B; Topic C"#;
 
+const SORT_DAYS: &str = r#"Each numbered text is a part of a diary day from a person's private notes: thoughts, records and to-dos about different things. Say which of these topics it says something about.
+Topics:
+{topics}
+
+Go through it line by line: one line or a single to-do about a topic is enough, for example "DONE book the dentist" for a topic about health. Name every such topic, at most four. Do not name a topic that is only from a similar field, or that you would have to guess. Write "None" if there is none.
+Output one line per text and nothing else: the text's number, "=>", and the topics separated by ";". For example:
+1 => Topic A
+2 => None
+3 => Topic B; Topic C"#;
+
 /// A question the model is asked, for showing it to the user.
 #[derive(serde::Serialize)]
 pub struct Prompt {
@@ -1224,7 +1288,7 @@ pub struct Prompt {
 }
 
 /// All of them, in the order they are used. A later run asks only about what is new.
-pub const PROMPTS: [Prompt; 8] = [
+pub const PROMPTS: [Prompt; 9] = [
     Prompt { step: "Is it a subject?", when: "For each label with 10 or more notes, sent with up to 10 lines from them. Asked three to five times with other lines; the majority counts.", text: SUBJECT },
     Prompt { step: "Sort the small labels", when: "For the labels with 5 to 9 notes, 20 at a time. Sent with their counts.", text: FILE },
     Prompt { step: "Merge topics", when: "Once, with the names of all topics. Two topics with 20 or more notes are never merged.", text: MERGE },
@@ -1233,6 +1297,7 @@ pub const PROMPTS: [Prompt; 8] = [
     Prompt { step: "Place what is left over", when: "Once, if some labels did not belong to their topic.", text: PLACE },
     Prompt { step: "Find doubles", when: "Once, with the descriptions of all topics.", text: DOUBLES },
     Prompt { step: "Sort loose notes", when: "For the notes no topic reaches through a label, 10 at a time. Long notes are sent in parts of 600 characters.", text: SORT },
+    Prompt { step: "Sort labelled days", when: "For diary days that have the label of a topic, 10 parts of 300 characters at a time. The lines around the labels are left out.", text: SORT_DAYS },
 ];
 
 #[cfg(test)]
@@ -1440,7 +1505,7 @@ mod tests {
         };
 
         let first = run(&files, &mut memory).await;
-        assert!(first.contains("**Games**") && first.contains("\t\t- 1 loose note\n") && first.contains("bookkeeping: Habit"), "{first}");
+        assert!(first.contains("**Games**") && first.contains("\t\t- 1 more note, found by its text\n") && first.contains("bookkeeping: Habit"), "{first}");
         assert!(llm.asked().len() > 5);
 
         // Nothing is new: no question, the same page.
@@ -1450,14 +1515,14 @@ mod tests {
         // One more day: one question.
         files.push(journal(61, "- the last boss is really hard, tried it all evening\n"));
         let p = run(&files, &mut memory).await;
-        assert_eq!(p.matches("\t\t- 1 loose note\n").count(), 2, "{p}");
+        assert_eq!(p.matches("\t\t- 1 more note, found by its text\n").count(), 2, "{p}");
         assert_eq!(llm.asked(), ["sort"]);
 
         // A new subject. The old texts are asked about once more, now with Health.
         files.extend((70..81).map(health));
         files.extend((90..94).map(|i| journal(i, &format!("- called the dentist again about the bill of day {i}\n"))));
         let p = run(&files, &mut memory).await;
-        assert!(p.contains("**Health**") && p.contains("\t\t- 11 notes, ") && p.contains("\t\t- 5 loose notes\n"), "{p}");
+        assert!(p.contains("**Health**") && p.contains("\t\t- 11 notes, ") && p.contains("\t\t- 5 more notes, found by their text\n"), "{p}");
         let asked = llm.asked();
         assert_eq!(asked.iter().filter(|k| **k == "subject").count(), 3, "{asked:?}");
         assert_eq!(asked.iter().filter(|k| **k == "describe").count(), 1, "{asked:?}");
@@ -1490,13 +1555,49 @@ mod tests {
     #[test]
     fn long_notes_are_split_and_nothing_is_lost() {
         let line = |c: char, n: usize| c.to_string().repeat(n);
-        assert_eq!(text_parts(&[]), Vec::<String>::new());
-        assert_eq!(text_parts(&["Journal Template".into(), "[[Habit/WakeUp]] ✔️".into(), "买菜".into()]), ["买菜"]);
+        assert_eq!(text_parts(&[], SORT_CHARS), Vec::<String>::new());
+        assert_eq!(text_parts(&["Journal Template".into(), "[[Habit/WakeUp]] ✔️".into(), "买菜".into()], SORT_CHARS), ["买菜"]);
         // 400 + 300 don't fit together, 300 + 200 do; 1300 is cut, its short rest isn't left alone.
-        let parts = text_parts(&[line('一', 400), line('b', 300), line('c', 200), line('d', 1230)]);
+        let parts = text_parts(&[line('一', 400), line('b', 300), line('c', 200), line('d', 1230)], SORT_CHARS);
         assert_eq!(parts.len(), 4);
         assert_eq!(parts[1], format!("{} / {}", line('b', 300), line('c', 200)));
         assert_eq!(parts[2..], [line('d', 600), format!("{} / {}", line('d', 600), line('d', 30))]);
+    }
+
+    #[test]
+    fn a_long_list_of_short_lines_is_split_too() {
+        let todos: Vec<String> = (0..100).map(|i| format!("DONE errand number {i}")).collect();
+        let parts = text_parts(&todos, SORT_CHARS);
+        assert!(parts.len() >= 3 && parts.iter().all(|p| p.chars().count() < SORT_CHARS + SORT_MIN_CHARS + 3), "{parts:?}");
+        assert_eq!(parts.join(" / "), todos.join(" / "));
+    }
+
+    #[tokio::test]
+    async fn a_labelled_day_is_found_for_what_else_it_says() {
+        let day = |i: usize, label: &str| journal(i, &format!("- [[{label}]] number {i}, a longer line about it\n"));
+        let mut files: Vec<_> = (0..20).map(|i| day(i, "Tea")).chain((30..50).map(|i| day(i, "Games"))).collect();
+        files[3].1 += "\t- brewed it with cold water\n- played until midnight, and it was worth every minute\n- DONE call the bank\n";
+        files.push(("pages/Tea.md".into(), "- notes on tea\n- a game is mentioned on this page too, in a line of its own\n".into()));
+        let c = Corpus::from_notes(files);
+        let s = Script { merge: "", sort: "1 => Games; Tea", ..Default::default() };
+        let mut memory = Memory::default();
+        let list = build(&c, &s, &mut memory, &|_, _, _| {}).await.unwrap();
+
+        let asked = s.asked.lock().unwrap().iter().filter(|u| u.starts_with("1. (")).cloned().collect::<Vec<_>>();
+        let rest = "played until midnight, and it was worth every minute / DONE call the bank";
+        assert_eq!(asked, [format!("1. (Jan 4th, 2025) {rest}")]);
+        let games = list.find("Games").unwrap();
+        assert_eq!(games.by_text, BTreeMap::from([(3, vec![rest.to_string()])]));
+        assert!(list.find("Tea").unwrap().by_text.is_empty());
+        // Its own page gets to read that part of the day, and nothing else of it.
+        let read: Vec<String> = c.passages(games).into_iter().filter(|p| p.0 == 3).map(|p| p.1).collect();
+        assert_eq!(read, [rest]);
+        let page = list.render(&c, |_| false);
+        assert!(page.contains("\t\t- 1 more note, found by its text\n\t\t  collapsed:: true\n\t\t\t- [[Jan 4th, 2025]]\n"), "{page}");
+
+        let again = Script { merge: "", ..Default::default() };
+        build(&c, &again, &mut memory, &|_, _, _| {}).await.unwrap();
+        assert!(again.asked.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1517,7 +1618,7 @@ mod tests {
         files.push(journal(40, &long));
         let c = Corpus::from_notes(files);
         let p = build(&c, &Reader, &mut Memory::default(), &|_, _, _| {}).await.unwrap().render(&c, |_| false);
-        assert_eq!(p.matches(&format!("- 1 loose note\n\t\t  collapsed:: true\n\t\t\t- [[{}]]\n", c.notes[36].title)).count(), 2, "{p}");
+        assert_eq!(p.matches(&format!("- 1 more note, found by its text\n\t\t  collapsed:: true\n\t\t\t- [[{}]]\n", c.notes[36].title)).count(), 2, "{p}");
     }
 
     #[tokio::test]
@@ -1541,7 +1642,7 @@ mod tests {
             build(&c, &Reader, &mut Memory::default(), &|_, _, _| {}).await.unwrap().render(&c, |_| false)
         };
         let p = page(5).await;
-        assert!(p.contains("\t- **Health**\n") && p.contains("\t\t- 10 notes, ") && p.contains("\t\t- 5 loose notes\n"), "{p}");
+        assert!(p.contains("\t- **Health**\n") && p.contains("\t\t- 10 notes, ") && p.contains("\t\t- 5 more notes, found by their text\n"), "{p}");
         assert!(!p.contains("Not used yet"), "{p}");
         // Too few: the topic is only named, and its notes are listed as the rest.
         let p = page(4).await;
@@ -1617,7 +1718,7 @@ mod tests {
         let title = |i: usize| c.notes[i].title.clone();
         // Note 1 of both batches and of the second round, the newest day first.
         let links = format!("[[{}]] [[{}]] [[{}]]", title(46), title(39), title(36));
-        let expected = format!("\t\t- 3 loose notes\n\t\t  collapsed:: true\n\t\t\t- {links}\n");
+        let expected = format!("\t\t- 3 more notes, found by their text\n\t\t  collapsed:: true\n\t\t\t- {links}\n");
         assert_eq!(p.matches(&expected).count(), 2, "{p}");
         assert_eq!(title(36), "Feb 9th, 2025");
         assert!(p.contains("\t- Loose notes that fit no listed topic: 12\n\t  collapsed:: true\n") && !p.contains("Astronomy"), "{p}");

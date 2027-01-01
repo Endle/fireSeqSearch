@@ -44,7 +44,7 @@ pub async fn write<A: Ask>(
     progress: Progress<'_>,
 ) -> Result<Option<TopicPage>, String> {
     let Some(topic) = list.find(name) else { return Ok(None) };
-    let passages = corpus.passages(topic, memory);
+    let passages = corpus.passages(topic);
     let mut known = memory.pages.remove(name).unwrap_or_default();
     let w = Writer { c: corpus, t: topic, llm, progress };
     let page = w.run(&passages, &mut known).await;

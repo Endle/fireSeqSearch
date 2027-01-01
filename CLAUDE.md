@@ -155,16 +155,22 @@ as an entry point to them. Search itself needs no chat model.
 - **Recall before precision.** `Topic` is an entry point: a missing note is worse
   than an extra one. Links and tags are right about nearly every note that has them,
   but over a third of the notes with text have none that name a subject. So loose
-  notes are sorted by their text (`sort_loose`), all of it, in parts of 600
+  notes are sorted by their text (`sort_by_text`), all of it, in parts of 600
   characters, and what fits nowhere is listed too. Topics too small to be listed take
   part, and their loose notes count towards the 15. `fsq-notes` on the page says how
   many notes it leads to.
+- **Labelled diary days are sorted by their text too**, without the lines around their
+  labels: a day labelled `Gym` can go on about the dog. In parts of 300 characters with
+  a question of its own (`SORT_DAYS`): a sample of 40 days gained 62 topics, of which
+  about 42 right and 6 wrong, against 38 and 14 of 76 with the question for loose notes
+  on the whole day. Not done for pages: of 20, 6 gained one, nearly all a neighbouring
+  subject.
 - **The page of a topic is an index** (`entries.rs`), like at the back of a book, not a
   summary: the model writes entries of 3 to 12 words for each passage, names sections
   and files the entries; code adds the links. Approved by the author on two pages.
   Read are all of the user's own pages under the topic (`Pet/food`), which are linked
   at the top whatever the model says, the lines around a label in other notes, and the
-  parts of loose notes that were sorted into the topic.
+  texts that were sorted into the topic.
   A note without an entry is read once more for a short mention, in the words of the
   note (66 → 79 of 88 notes of one topic; asking the first question again gave 2).
   What is still without one is listed at the end. Entries and sections are
