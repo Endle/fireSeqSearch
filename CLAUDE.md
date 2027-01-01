@@ -145,6 +145,10 @@ as an entry point to them. Search itself needs no chat model.
   entries of such a note are shown to it together once more. Letting it choose the best
   ones instead kept details and lost the subject. Days got 6 because 3 lost whole
   subjects.
+- **The model sometimes thinks out loud** even with thinking turned off ("The user wants
+  me to …"), and its answers are remembered. So a reply that is taken over as free text
+  needs a check like `usable` and `usable_entries`, for new and for remembered answers,
+  and is asked for again in another order: the same question gets the same answer.
 - **No long lists of bare links.** `Topic` used to link every note found by its text:
   2,253 links, so half of all diary days had it among their linked references, each time
   with the whole block of a hundred dates. Now `Topic` and the topic pages only give the
