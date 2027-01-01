@@ -21,6 +21,7 @@ const MAX_ENTRIES_PER_PAGE: usize = 3;
 const MAX_ENTRIES_PER_DAY: usize = 6;
 const FILE_BATCH: usize = 25;
 const MAX_SECTIONS: usize = 8;
+const NAMING_TRIES: usize = 3;
 const MAX_NAME_CHARS: usize = 50;
 /// A longer section is divided once more.
 const LONG_SECTION: usize = 30;
@@ -131,6 +132,12 @@ fn section_names(reply: &str) -> Vec<String> {
     }
     names.truncate(MAX_SECTIONS);
     names
+}
+
+/// Sometimes the model thinks out loud instead, and is cut off: "The entries cover these
+/// major themes: * Growing up** - turning thirty,". Those would be kept as names for good.
+fn usable(names: &[String]) -> bool {
+    names.len() > 1 && !names.iter().any(|n| n.contains("**") || n.ends_with([',', '，', '、']))
 }
 
 /// Evenly spread, so that the names fit the end of a long list as well.
@@ -321,10 +328,22 @@ impl<A: Ask> Writer<'_, A> {
     ) -> Result<Vec<(String, Vec<&'e str>)>, String> {
         let mut s = before.remove(within).unwrap_or_default();
         let title = if within.is_empty() { self.t.name.clone() } else { format!("{}: {within}", self.t.name) };
-        if !entries.is_empty() && (s.names.is_empty() || 2 * entries.len() >= 3 * s.named_at) {
-            (self.progress)("Naming the sections", 0, 1);
-            let reply = self.llm.ask(&SECTIONS.replace("{topic}", &title), &sample(entries), 150).await?;
-            s = Sections { names: section_names(&reply), named_at: entries.len(), filed: BTreeMap::new() };
+        if !entries.is_empty() && (!usable(&s.names) || 2 * entries.len() >= 3 * s.named_at) {
+            s = Sections { named_at: entries.len(), ..Default::default() };
+            // The same question gets the same answer, so it is asked in another order.
+            let mut order = entries.to_vec();
+            for i in 0..NAMING_TRIES {
+                (self.progress)("Naming the sections", i, NAMING_TRIES);
+                let reply = self.llm.ask(&SECTIONS.replace("{topic}", &title), &sample(&order), 150).await?;
+                let mut names = section_names(&reply);
+                names.retain(|n| *n != self.t.name && n != within);
+                if usable(&names) {
+                    s.names = names;
+                    break;
+                }
+                debug!("no usable sections for {title}: {reply:?}");
+                order.rotate_left(entries.len() / NAMING_TRIES);
+            }
         }
         s.filed.retain(|e, _| entries.contains(&e.as_str()));
         let list: Vec<String> = s.names.iter().map(|n| format!("- {n}")).collect();
@@ -441,6 +460,8 @@ mod tests {
         asked: Mutex<Vec<(String, String)>>,
         /// Answers the filing question in a form nobody can read.
         garbled: bool,
+        /// Thinks out loud when it is first asked for the sections.
+        loud: bool,
         /// Answers it without a number if there is only one entry.
         bare: bool,
     }
@@ -473,7 +494,10 @@ mod tests {
                 let max: usize = system.split("at most ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
                 if self.garbled { "- \n".into() } else { (0..=max).map(|i| format!("{}. Pet: part {i} of {}\n", i + 1, user.lines().count())).collect() }
             } else if system.starts_with(&SECTIONS[..40]) {
-                "1. Walks\n- Other\nwalks\nShopping:".to_string()
+                if self.loud && self.asked(SECTIONS).len() == 1 {
+                    return Ok("The entries cover these major themes:\n\n*   **Growing up/time** - adult, turning thirty,".to_string());
+                }
+                "1. Walks\n- Other\nPet\nwalks\nShopping:".to_string()
             } else if system.starts_with(&FILE_ENTRIES[..40]) {
                 if self.garbled {
                     return Ok("I would put them all under Walks".to_string());
@@ -595,6 +619,23 @@ mod tests {
         let entries: Vec<String> = (0..2000).map(|i| format!("entry number {i:04}")).collect();
         let s = sample(&entries.iter().map(String::as_str).collect::<Vec<_>>());
         assert!(s.chars().count() <= MAX_ENTRIES_CHARS && s.contains("number 199"));
+    }
+
+    #[tokio::test]
+    async fn thinking_out_loud_gives_no_sections() {
+        let s = Script { loud: true, ..Default::default() };
+        let mut memory = Memory::default();
+        let body = page(&notes(), &s, &mut memory).await.body;
+        assert!(body.contains("- ## Walks (16)\n") && !body.contains("themes") && !body.contains("Growing"), "{body}");
+        let asked = s.asked(SECTIONS);
+        assert!(asked.len() == 2 && asked[0] != asked[1], "{asked:?}");
+
+        // Such names from an earlier version are not kept either.
+        let sections = memory.pages.get_mut("Pet").unwrap().sections.get_mut("").unwrap();
+        sections.names = vec!["The entries cover these major themes".into(), "Growing up/time** - adult, turning thirty,".into()];
+        let s = Script::default();
+        assert_eq!(page(&notes(), &s, &mut memory).await.body, body);
+        assert_eq!(s.asked(SECTIONS).len(), 1);
     }
 
     #[tokio::test]
