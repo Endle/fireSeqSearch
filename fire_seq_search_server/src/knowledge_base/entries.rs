@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use log::debug;
 use regex::Regex;
 
+use super::edits;
 use super::memory::{text_key, KnownPage, Memory, Sections};
 use super::topics::{Ask, Corpus, Progress, Prompt, Topic, TopicList};
 
@@ -40,11 +41,33 @@ const LEFTOVERS: [&str; 7] = ["other", "others", "misc", "miscellaneous", "å…¶ä»
 const MAX_TITLE_CHARS: usize = 60;
 
 pub struct TopicPage {
+    /// As the server would have it.
+    pub body: String,
+    /// The titles of the topic's notes, in lowercase.
+    notes: BTreeSet<String>,
+}
+
+pub struct Finished {
     pub body: String,
     pub entries: usize,
     /// Notes it leads to by an entry or as one of the user's pages.
     pub reached: usize,
     pub notes: usize,
+}
+
+impl TopicPage {
+    /// Counts what is in the `body`, which can have the user's edits.
+    pub fn finish(&self, mut body: String) -> Finished {
+        let (entries, links) = edits::entries_and_links(&body);
+        let (notes, reached) = (self.notes.len(), self.notes.iter().filter(|n| links.contains(*n)).count());
+        // Without links, like the long lists on `Topic`. The panel shows these notes.
+        body += &match notes - reached {
+            0 => String::new(),
+            1 => "- 1 more note has no entry\n".to_string(),
+            n => format!("- {n} more notes have no entry\n"),
+        };
+        Finished { body, entries, reached, notes }
+    }
 }
 
 /// Asks only about passages and entries `memory` doesn't know, and adds the answers.
@@ -240,9 +263,7 @@ impl<A: Ask> Writer<'_, A> {
         }
         known.sections = used;
 
-        let notes = self.c.all_notes(self.t);
-        let reached: BTreeSet<usize> = found.values().flatten().chain(&own).copied().collect();
-        let silent: BTreeSet<usize> = notes.difference(&reached).copied().collect();
+        let notes = self.c.all_notes(self.t).into_iter().map(|n| self.c.title(n).to_lowercase()).collect();
         let mut start = String::new();
         if !self.t.about.is_empty() {
             start += &format!("- {}\n", self.t.about);
@@ -250,14 +271,7 @@ impl<A: Ask> Writer<'_, A> {
         if !own.is_empty() {
             start += &format!("- Your pages: {}\n", self.c.links(&own));
         }
-        if !silent.is_empty() {
-            // Without links, like the long lists on `Topic`. The panel shows these notes.
-            body += &match silent.len() {
-                1 => "- 1 more note has no entry\n".to_string(),
-                n => format!("- {n} more notes have no entry\n"),
-            };
-        }
-        Ok(TopicPage { body: start + &body, entries: found.len(), reached: reached.len(), notes: notes.len() })
+        Ok(TopicPage { body: start + &body, notes })
     }
 
     /// Asks for the entries of the `passages` that `known` doesn't have, and adds them.
@@ -571,10 +585,11 @@ mod tests {
         }
     }
 
-    async fn page(files: &[(String, String)], s: &Script, memory: &mut Memory) -> TopicPage {
+    async fn page(files: &[(String, String)], s: &Script, memory: &mut Memory) -> Finished {
         let c = Corpus::from_notes(files.iter().cloned());
         let list = topics::build(&c, s, memory, &|_, _, _| {}).await.unwrap();
-        write(&c, &list, "Pet", s, memory, &|_, _, _| {}).await.unwrap().unwrap()
+        let page = write(&c, &list, "Pet", s, memory, &|_, _, _| {}).await.unwrap().unwrap();
+        page.finish(page.body.clone())
     }
 
     #[test]

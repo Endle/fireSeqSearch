@@ -8,6 +8,7 @@
 //! button is for — but the previous text is copied out of the graph first, and
 //! a job that fails leaves the page as it was.
 
+mod edits;
 pub mod entries;
 pub mod memory;
 pub mod topics;
@@ -357,33 +358,46 @@ async fn generate(app: Arc<AppState>, job: Arc<KbJob>, page: KbPage, start_over:
         KbPage::Of(topic) if start_over => memory.forget_page(topic),
         _ => {}
     }
+    let anew = !matches!(&page, KbPage::Of(topic) if memory.pages.contains_key(topic));
     let llm = ChatModel(&app.backend);
     // Also for the page of one topic: new notes may belong to it.
     let list = topics::build(&corpus, &llm, &mut memory, &progress).await?;
-    let (properties, body) = match &page {
+    // The page, and what it would be without the user's edits.
+    let (properties, body, ours) = match &page {
         KbPage::Topic => {
             if list.listed(&corpus) == 0 {
                 return Err("no topic has enough notes for a list, so the page was left alone".to_string());
             }
             let body = list.render(&corpus, |topic| page_file(&notebook, topic).is_some_and(|p| p.exists()));
             let (reached, all) = list.reach(&corpus);
-            (format!("fsq-topics:: {}\nfsq-notes:: {reached} of {all}", list.listed(&corpus)), body)
+            (format!("fsq-topics:: {}\nfsq-notes:: {reached} of {all}", list.listed(&corpus)), body.clone(), body)
         }
         KbPage::Of(topic) => {
             let page = entries::write(&corpus, &list, topic, &llm, &mut memory, &progress).await?;
             let page = page.ok_or_else(|| format!("{topic} is no longer a topic. Regenerate Topic to see the new list"))?;
-            if page.entries == 0 {
+            let ours = page.finish(page.body.clone());
+            if ours.entries == 0 {
                 return Err(format!("nothing about {topic} was found in its notes, so there is no page"));
             }
-            (format!("{ENTRIES}:: {}\nfsq-notes:: {} of {}", page.entries, page.reached, page.notes), page.body)
+            // Read now and not before the questions, which take minutes.
+            let read = |path: Option<PathBuf>| std::fs::read_to_string(path?).ok();
+            let (now, mut own) = match (read(Some(job.written_file(topic))), read(page_file(&notebook, topic))) {
+                (Some(base), Some(yours)) => {
+                    (page.finish(edits::merge(&base, &yours, &page.body, anew)), edits::own_properties(&yours))
+                }
+                _ => (page.finish(page.body.clone()), Vec::new()),
+            };
+            own.insert(0, format!("{ENTRIES}:: {}\nfsq-notes:: {} of {}", now.entries, now.reached, now.notes));
+            (own.join("\n"), now.body, ours.body)
         }
     };
     let now = timestamp(&jiff::Zoned::now());
-    let text = format!("fsq-generated:: true\nfsq-model:: {model}\nfsq-updated:: {now}\n{properties}\n\n{body}");
+    let start = format!("fsq-generated:: true\nfsq-model:: {model}\nfsq-updated:: {now}\n{properties}\n\n");
+    let text = start.clone() + &body;
     let written = replace_page(&notebook, &page, &text, &job.backup_dir).map_err(|e| format!("could not write the page: {e}"))?;
     let copy = job.written_file(page.name());
-    if let Err(e) = std::fs::create_dir_all(&job.written_dir).and_then(|_| std::fs::write(&copy, &text)) {
-        warn!("knowledge base: later edits of {} can't be noticed, {} was not saved: {e}", page.name(), copy.display());
+    if let Err(e) = std::fs::create_dir_all(&job.written_dir).and_then(|_| std::fs::write(&copy, start + &ours)) {
+        warn!("knowledge base: edits of {} will be lost the next time, {} was not saved: {e}", page.name(), copy.display());
         let _ = std::fs::remove_file(&copy); // an older copy would make the new text look like edits
     }
     if let KbPage::Of(topic) = &page {

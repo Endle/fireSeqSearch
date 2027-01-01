@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use regex::Regex;
 
+use super::edits;
 use super::memory::{text_key, Memory};
 use super::topics::{Corpus, Kind, SubTopic, Topic};
 use super::KB_NAMESPACE;
@@ -62,8 +63,10 @@ pub struct PageView {
     pub written: String,
     /// Notes the topic got since then.
     pub fresh: usize,
-    /// Lines changed by hand since then.
+    /// Lines changed by hand, also before that.
     pub edited: usize,
+    /// They stay when it is written again.
+    pub keeps_edits: bool,
     /// Why the server won't write it again, if it won't.
     pub fixed: Option<&'static str>,
     pub sections: Vec<Section>,
@@ -86,7 +89,7 @@ pub struct Entry {
 pub struct PageText {
     pub text: String,
     pub written: String,
-    /// The text the server wrote, without the user's edits. `None` for older pages.
+    /// The page as the server would have it, without any edits. `None` for older pages.
     pub original: Option<String>,
     /// Written in the form of `entries.rs`, so the server may replace it.
     pub ours: bool,
@@ -212,7 +215,8 @@ impl Snapshot {
         };
         PageView {
             title: format!("{KB_NAMESPACE}/{name}"),
-            edited: p.original.as_ref().map_or(0, |o| edited_lines(&p.text, o)),
+            edited: p.original.as_ref().map_or(0, |o| edits::count(o, &p.text)),
+            keeps_edits: p.original.is_some(),
             written: p.written,
             fresh,
             fixed: if !p.ours {
@@ -229,10 +233,13 @@ impl Snapshot {
 
 lazy_static! {
     static ref LINK: Regex = Regex::new(r"\[\[([^\[\]]+)\]\]").unwrap();
-    static ref PROPERTY: Regex = Regex::new(r"^[A-Za-z][\w/-]*::(\s|$)").unwrap();
+    pub(super) static ref PROPERTY: Regex = Regex::new(r"^[A-Za-z][\w/-]*::(\s|$)").unwrap();
+    /// After a heading.
+    pub(super) static ref COUNT: Regex = Regex::new(r"\s*[（(]\d+[)）]$").unwrap();
+    pub(super) static ref LINKS_AT_END: Regex = Regex::new(r"[\s·]*(\[\[[^\[\]]+\]\]\s*)+$").unwrap();
 }
 
-fn links(text: &str) -> Vec<String> {
+pub(super) fn links(text: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     for c in LINK.captures_iter(text) {
         if !found.iter().any(|f| f == &c[1]) {
@@ -259,7 +266,7 @@ fn blocks(page: &str) -> Vec<(usize, String)> {
 }
 
 /// Words without Logseq's markup.
-fn plain(text: &str) -> String {
+pub(super) fn plain(text: &str) -> String {
     LINK.replace_all(text, "$1").replace("**", "").trim_matches([' ', '·', '—', ':', '：']).to_string()
 }
 
@@ -268,10 +275,6 @@ fn plain(text: &str) -> String {
 /// The notes without an entry are left out. A heading that links to a page leads there,
 /// if the page `exists`.
 fn sections(page: &str, topic: &str, exists: impl Fn(&str) -> bool) -> Vec<Section> {
-    lazy_static! {
-        static ref COUNT: Regex = Regex::new(r"\s*[（(]\d+[)）]$").unwrap();
-        static ref LINKS_AT_END: Regex = Regex::new(r"[\s·]*(\[\[[^\[\]]+\]\]\s*)+$").unwrap();
-    }
     let name = |text: &str| plain(&COUNT.replace(text, ""));
     let blocks = blocks(page);
     let mut found: Vec<Section> = Vec::new();
@@ -318,18 +321,6 @@ fn sections(page: &str, topic: &str, exists: impl Fn(&str) -> bool) -> Vec<Secti
         }
     }
     found
-}
-
-/// How many lines the user changed, added or removed. Folding a block doesn't count.
-fn edited_lines(now: &str, original: &str) -> usize {
-    let mut lines: HashMap<String, i64> = HashMap::new();
-    for (page, by) in [(now, 1), (original, -1)] {
-        for (_, text) in blocks(page).into_iter().filter(|(_, t)| !t.is_empty()) {
-            *lines.entry(text).or_default() += by;
-        }
-    }
-    let sum = |sign: i64| lines.values().map(|n| (n * sign).max(0)).sum::<i64>();
-    sum(1).max(sum(-1)) as usize // a changed line is one more and one less
 }
 
 #[cfg(test)]

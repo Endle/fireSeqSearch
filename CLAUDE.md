@@ -142,9 +142,17 @@ as an entry point to them. Search itself needs no chat model.
   (`KbJob::find`), never a path.
 - **A topic's page is only replaced if it has `fsq-entries`.** The author's Food, Games
   and Travel pages come from a prototype and are corrected by hand.
-- **Generate = force regenerate.** The page is replaced, hand edits included. The
+- **Generate = force regenerate.** `Topic` is replaced, hand edits included. The
   old text is first copied next to the database (`<db>.kb_backup/`). A failed job
   leaves the page alone.
+- **The page of a topic keeps the user's edits** (`edits.rs`), as in a merge: `<db>.kb_written/`
+  has the page as the server alone would have it, so what differs is from the user and is
+  done to the new version. Nothing else is stored, so the edits survive another model and a
+  start over. Deleting an entry is how the user says "not about this": it stays away, and the
+  note stays in the topic. In doubt the user's line is kept, even next to a similar one.
+  Sections are followed by what is in them, if the user or the server names them anew.
+  Read the page after the model has answered, not before: that takes minutes.
+  Changing `edits.rs`? Try random edits on real pages, that found what the tests didn't.
 - **Few entries for one note** (`combine`): at most 1 for an article or a paper by
   someone else (`is_clipped`), 3 for other pages, 6 for a diary day, 12 for a page that
   lists things by date (`is_log`). The model reads a
@@ -175,9 +183,9 @@ as an entry point to them. Search itself needs no chat model.
 - **The page is the only store of its entries.** The panel reads them back from the
   Markdown (`view::sections`), so hand edits show up in it. It reads the prototype's form
   (Food, Games, Travel) too; those have `fixed`, and the panel has no Regenerate there.
-- **What the user edited** is told from a copy of each page as it was written
-  (`<db>.kb_written/`). Folding a block is not an edit. `fresh` is the number of notes that
-  came to the topic after that: neither linked there nor among the texts it was made from.
+- **`edited`** is the number of lines that the user changed, also before the last run. Folding
+  a block is not an edit. `fresh` is the number of notes that came to the topic after it was
+  written: neither linked in `<db>.kb_written/` nor among the texts it was made from.
 - **A queue, not parallel jobs:** there is one chat model. Queue and failures are in memory
   only, so a restart drops them, and the plugin then says that the page was not written.
 - **The model is asked once** (`memory.rs`, `<db>.kb_memory.json`). Two runs over the

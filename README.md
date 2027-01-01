@@ -90,8 +90,8 @@ sources.
 
 **Make topic list** in the panel writes it, and **Regenerate** writes it again. The
 first time can take 15 minutes, and you can close the panel meanwhile. Later runs only
-ask the model about new and changed notes. It **replaces the whole page, including your
-edits**. The previous text is saved next to the server's database, in
+ask the model about new and changed notes. It **replaces the whole `Topic` page, including
+your edits**. The previous text is saved next to the server's database, in
 `~/.cache/fire_seq_search/<notebook>.kb_backup/`.
 
 A click on the two lines about the models shows the rest. **Start over** forgets the
@@ -112,8 +112,11 @@ it has at least 5 notes. Click it to see only those. The search field finds it b
 
 **Make page** writes a **page of its own** for a topic. You can ask for several, they are
 written one after the other. Once there is a page, Logseq shows it and the panel becomes its
-index. The panel says how many newer notes aren't on it yet, and **Regenerate** asks first if
-you have edited the page. Without the plugin:
+index. The panel says how many newer notes aren't on it yet, and **Regenerate** adds them.
+
+**Correct a topic's page in Logseq as you like, your changes stay** when it is written again:
+entries you deleted don't come back, and what you reworded, moved, renamed or added is kept.
+A note whose entry you deleted is still listed in the panel. Without the plugin:
 
 ```bash
 curl -X POST -H 'Content-Type: application/json' -d '{"page":"Poker"}' http://127.0.0.1:3030/kb/generate
