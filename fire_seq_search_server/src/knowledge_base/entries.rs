@@ -12,6 +12,7 @@ use regex::Regex;
 
 use super::edits;
 use super::memory::{text_key, KnownPage, Memory, Sections};
+use super::repeats::{self, REPEATED};
 use super::topics::{Ask, Corpus, Progress, Prompt, Topic, TopicList};
 
 const PASSAGE_BATCH: usize = 8;
@@ -240,6 +241,15 @@ impl<A: Ask> Writer<'_, A> {
         }
         let mut entries: Vec<&str> = found.keys().copied().collect();
         entries.sort_by_key(|e| self.c.age(&found[e]));
+        // One of them is filed for the whole group, if possible one that was filed before.
+        let filed = known.sections.get("").map(|s| &s.filed);
+        let was_filed = |e: &&&str| filed.is_some_and(|f| f.contains_key(**e));
+        let repeats: BTreeMap<&str, (String, Vec<&str>)> = repeats::find(&entries)
+            .into_iter()
+            .filter_map(|g| Some((*g.1.iter().rev().find(was_filed).or(g.1.last())?, g)))
+            .collect();
+        let others: HashSet<&str> = repeats.iter().flat_map(|(one, g)| g.1.iter().filter(move |e| *e != one)).copied().collect();
+        entries.retain(|e| !others.contains(e));
 
         let mut used = BTreeMap::new();
         let mut body = String::new();
@@ -247,7 +257,9 @@ impl<A: Ask> Writer<'_, A> {
             entries.iter().map(|e| format!("{indent}- {e} {}\n", self.c.links(&found[e]))).collect()
         };
         for (section, inside) in self.divide("", &entries, &found, &mut known.sections, &mut used).await? {
-            body += &format!("- ## {section} ({})\n", inside.len());
+            let (groups, inside): (Vec<&str>, Vec<&str>) = inside.into_iter().partition(|e| repeats.contains_key(e));
+            let repeated: usize = groups.iter().map(|g| repeats[g].1.len()).sum();
+            body += &format!("- ## {section} ({})\n", inside.len() + repeated);
             let parts = if inside.len() > LONG_SECTION {
                 self.divide(&section, &inside, &found, &mut known.sections, &mut used).await?
             } else {
@@ -255,10 +267,14 @@ impl<A: Ask> Writer<'_, A> {
             };
             if parts.len() < 3 {
                 body += &rows(&inside, "\t");
-                continue;
+            } else {
+                for (part, inside) in parts {
+                    body += &format!("\t- **{part}** ({})\n{}", inside.len(), rows(&inside, "\t\t"));
+                }
             }
-            for (part, inside) in parts {
-                body += &format!("\t- **{part}** ({})\n{}", inside.len(), rows(&inside, "\t\t"));
+            for (name, same) in groups.iter().map(|g| &repeats[g]) {
+                let count = same.len();
+                body += &format!("\t- **{REPEATED}{name}** ({count})\n\t  collapsed:: true\n{}", rows(same, "\t\t"));
             }
         }
         known.sections = used;
@@ -505,10 +521,14 @@ mod tests {
         (format!("journals/2025_{:02}_{:02}.md", i / 28 + 1, i % 28 + 1), body.to_string())
     }
 
+    /// So that the walks are no repeats.
+    const MET: [&str; 16] =
+        ["Ada", "Ben", "Cleo", "Dan", "Eve", "Finn", "Gus", "Hana", "Ian", "Jo", "Kai", "Lena", "Max", "Nora", "Otto", "Pia"];
+
     /// `Pet` with 16 diary days, two pages of the user's, a price list that mentions
     /// it once, and a day that only talks about it.
     fn notes() -> Vec<(String, String)> {
-        let mut files: Vec<_> = (0..16).map(|i| day(i, &format!("- [[Pet]] walk number {i} in the park near the river\n- paid the rent\n"))).collect();
+        let mut files: Vec<_> = (0..16).map(|i| day(i, &format!("- [[Pet]] walk number {i} in the park with {}\n- paid the rent\n", MET[i]))).collect();
         files.push(day(20, "- the vet looked at her paw for a long time and found nothing at all\n"));
         files.push(("pages/Pet___food.md".into(), "- TODO buy the blue bag of food again, she liked it\n".into()));
         files.push(("pages/Pet___license.md".into(), "- silent page about the license and what it costs\n".into()));
@@ -672,6 +692,34 @@ mod tests {
         let s = Script::default();
         page(&files, &s, &mut memory).await;
         assert_eq!((s.asked(ENTRIES).len(), s.asked("Each numbered text is a page, or part of a page").len()), (3, 0));
+    }
+
+    #[tokio::test]
+    async fn repeats_are_folded_at_the_end_of_their_section() {
+        let mut files = notes();
+        files.extend((0..9).map(|i| day(40 + i, &format!("- [[Pet]] walk number {i} round the block\n"))));
+        let mut memory = Memory::default();
+        let s = Script::default();
+        let first = page(&files, &s, &mut memory).await;
+        let fold = "\t- **Repeated: Pet walk number round the block** (9)\n\t  collapsed:: true\n\t\t- Pet walk number 8 round the block [[";
+        assert!(first.body.contains("- ## Walks (25)\n\t- Pet walk number 15 in") && first.body.contains(fold), "{}", first.body);
+        assert!(first.body.find("with Ada").unwrap() < first.body.find(fold).unwrap());
+        assert_eq!((first.entries, first.reached, first.notes), (19 - 1 + 9 + 1, 29, 29));
+        // One stands for all when they are filed.
+        assert_eq!(s.asked(FILE_ENTRIES).join("\n").matches("round the block").count(), 1);
+
+        // Another one joins them without a question about its place.
+        files.push(day(50, "- [[Pet]] walk number 9 round the block\n"));
+        let s = Script::default();
+        let second = page(&files, &s, &mut memory).await;
+        assert!(second.body.contains("round the block** (10)\n") && s.asked(FILE_ENTRIES).is_empty(), "{}", second.body);
+
+        // The user opened the fold, and deleted a line of it.
+        let yours = first.body.replace("\t  collapsed:: true\n", "");
+        let line = yours.lines().find(|l| l.contains("number 4 round")).unwrap();
+        let merged = edits::merge(&first.body, &yours.replace(&format!("{line}\n"), ""), &second.body, false);
+        assert!(merged.contains("round the block** (9)\n\t\t- Pet walk number 9 round") && !merged.contains("number 4 round"), "{merged}");
+        assert_eq!(edits::count(&first.body, &yours), 0);
     }
 
     #[tokio::test]

@@ -8,8 +8,9 @@
                           page: true if a page was generated. notes can be null for kind 3
                           subs: what was filed below it, like Restaurant for [[Food/Restaurant]], biggest first
      topic(name, sub)  -> {name, sub, notes, subs, list:[note], page: null or
-                           {title, written:'2026-09-20', fresh: 3, edited: 4, sections:[{name, entries:[{text, notes:[title]}]}]}}
+                           {title, written:'2026-09-20', fresh: 3, edited: 4, sections:[{name, repeated, entries:[{text, notes:[title]}]}]}}
                           list: pages first, the topic's own before others, then days, newest first
+                          repeated: its entries say the same again and again, so it opens folded
                           fresh: notes added since it was written. edited: lines changed by hand.
                           keeps_edits: they stay when it is written again. If not, the panel asks first
                           title: the page in Logseq. It opens when the topic is clicked
@@ -375,10 +376,13 @@ window.fsqPanel = function (root, { source, host = {}, onview = () => {} }) {
     S.topic = T; foldLong(T); if (T.page) showPage(sidebar, { top: true }); else render({ top: true });
     const e = main.querySelector('.fsq-scroll [data-step]'); if (e) focus(e);
   }
-  /* The first time a long page is opened, its sections are the overview. */
+  /* The first time a long page is opened, its sections are the overview. Of a shorter one only the repeats are folded. */
   function foldLong(T) {
-    if (!T.page || S.met.has(T.name) || T.page.sections.reduce((n, s) => n + s.entries.length, 0) <= LONG_PAGE) return;
-    S.met.add(T.name); [...T.page.sections.keys(), 'rest'].forEach(i => S.folded.add(T.name + '|' + i));
+    if (!T.page || S.met.has(T.name)) return;
+    const L = T.page.sections, long = L.reduce((n, s) => n + s.entries.length, 0) > LONG_PAGE;
+    const shut = long ? [...L.keys(), 'rest'] : [...L.keys()].filter(i => L[i].repeated);
+    if (!shut.length) return;
+    S.met.add(T.name); shut.forEach(i => S.folded.add(T.name + '|' + i));
   }
   /* Logseq shows the page of the topic, and the panel stays beside it as the index. */
   function showPage(sidebar, o) {

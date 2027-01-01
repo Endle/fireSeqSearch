@@ -11,6 +11,7 @@
 mod edits;
 pub mod entries;
 pub mod memory;
+mod repeats;
 pub mod topics;
 pub mod view;
 

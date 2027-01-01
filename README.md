@@ -123,7 +123,8 @@ curl -X POST -H 'Content-Type: application/json' -d '{"page":"Poker"}' http://12
 ```
 
 It reads like the index at the back of a book: short entries sorted into sections, each
-with links to the notes it comes from. The first time takes one or two minutes for a
+with links to the notes it comes from. Entries that say the same again and again, such as
+"3rd reload in April", are folded at the end of their section. The first time takes one or two minutes for a
 hundred notes. `Topic` then links to the page.
 
 

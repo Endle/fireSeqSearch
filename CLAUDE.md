@@ -162,6 +162,11 @@ as an entry point to them. Search itself needs no chat model.
   ones instead kept details and lost the subject. Days got 6 because 3 lost whole
   subjects. Lists got 12 because 3 turned a page of trips into "北美各地行程记录". A higher
   limit alone gives only categories there; the prompt has to ask for names.
+- **Repeats are folded** (`repeats.rs`): "3rd reload in April" and 51 more like it came first in
+  a section and buried what mattered. They are the last part of their section now, `collapsed::`, with
+  all their links; one of them is filed for all. Found by code alone: without numbers and dates, every
+  word of an entry has to be in 3 of a group of 8 or more. In 1,841 entries of six real pages that found one
+  group, all 52 right. Embeddings found 66, but hid entries that said something more.
 - **The model sometimes thinks out loud** even with thinking turned off ("The user wants
   me to …"), and its answers are remembered. So a reply that is taken over as free text
   needs a check like `usable` and `usable_entries`, for new and for remembered answers,
@@ -203,6 +208,8 @@ as an entry point to them. Search itself needs no chat model.
   *Sub-topic*: what the user filed below a topic (`Travel/Cruise`), with ≥5 notes.
 - **Sub-topics are only shown in the panel**, in its search and at the top of their topic,
   not on its first screen: that would add 124 rows to 39. The model isn't asked about them and they get no page.
+  Looked into 2027-01-01 for the biggest five (30 to 85 notes): the page of the topic has all their
+  notes already, mostly in one section. And the number of notes says little: the biggest was one event, 85 times.
   Searching "restaurant" used to give 10 of the 44 notes of `Food/Restaurant`. Notes
   found by their text count for the topic only.
 - **Code counts, the model judges.** Every candidate is asked about; the model only

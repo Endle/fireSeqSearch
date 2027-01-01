@@ -8,6 +8,7 @@ use regex::Regex;
 
 use super::edits;
 use super::memory::{text_key, Memory};
+use super::repeats::REPEATED;
 use super::topics::{Corpus, Kind, SubTopic, Topic};
 use super::KB_NAMESPACE;
 
@@ -75,6 +76,8 @@ pub struct PageView {
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Section {
     pub name: String,
+    /// Its entries say the same again and again.
+    pub repeated: bool,
     pub entries: Vec<Entry>,
 }
 
@@ -280,7 +283,11 @@ fn sections(page: &str, topic: &str, exists: impl Fn(&str) -> bool) -> Vec<Secti
     let mut found: Vec<Section> = Vec::new();
     let mut add = |section: &str, entry: Entry| match found.iter_mut().find(|s| s.name == section) {
         Some(s) => s.entries.push(entry),
-        None => found.push(Section { name: section.to_string(), entries: vec![entry] }),
+        None => found.push(Section {
+            name: section.to_string(),
+            repeated: section.contains(&format!("· {REPEATED}")),
+            entries: vec![entry],
+        }),
     };
     let itself = |title: String| Entry { text: title.clone(), notes: vec![title] };
     let mut heading = topic.to_string();
@@ -452,6 +459,9 @@ mod tests {
                 ("Food".to_string(), strings(&["Blue bag > Pet/food"])),
             ]
         );
+        let text = "- ## Walks (3)\n\t- Park [[Jan 2nd, 2026]]\n\t- **Repeated: round the block** (2)\n\t  collapsed:: true\n\t\t- 1st [[Jan 3rd, 2026]]\n\t\t- 2nd [[Jan 4th, 2026]]\n";
+        let found: Vec<_> = sections(text, "Pet", |_| true).into_iter().map(|s| (s.name, s.repeated, s.entries.len())).collect();
+        assert_eq!(found, [("Walks".to_string(), false, 1), ("Walks · Repeated: round the block".to_string(), true, 2)]);
     }
 
     #[test]
