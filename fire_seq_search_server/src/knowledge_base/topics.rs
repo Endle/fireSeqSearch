@@ -246,9 +246,9 @@ fn labelled(lines: &[Line], names: &HashSet<String>) -> BTreeSet<usize> {
 /// Whether a page is an article or a paper by someone else. Web clippers put the address
 /// on top of the file, and Zotero gives a page a title like `@GhostCell`.
 fn is_clipped(title: &str, raw: &str) -> bool {
-    let top = raw.strip_prefix("---\n").and_then(|r| r.split_once("\n---")).map_or("", |(top, _)| top);
     let address = |l: &str| (l.starts_with("source:") || l.starts_with("url:")) && l.contains("http");
-    title.starts_with('@') || top.lines().any(address)
+    let mut lines = raw.lines(); // also those that end in `\r\n`
+    title.starts_with('@') || (lines.next() == Some("---") && lines.take_while(|l| *l != "---").any(address))
 }
 
 /// The same lines as text. A label that stands alone belongs to the line above it, or
@@ -1659,6 +1659,7 @@ mod tests {
     #[test]
     fn texts_by_others_are_told_from_the_users_own() {
         assert!(is_clipped("996 - 知乎", "---\ncreated: 2021-11-11\nsource: https://www.zhihu.com/question/1\nauthor: E\n---\n# 996\n"));
+        assert!(is_clipped("996 - 知乎", "---\r\ncreated: 2021-11-11\r\nsource: https://www.zhihu.com/question/1\r\n---\n\n- # 996"));
         assert!(is_clipped("@GhostCell: separating", "url:: https://dl.acm.org/\n- notes\n"));
         assert!(!is_clipped("Wi-Fi", "---\ntags: net\n---\nsource: https://example.org\n"));
         assert!(!is_clipped("Wi-Fi", "source:: https://example.org\n- [[Pet]]\n"));
