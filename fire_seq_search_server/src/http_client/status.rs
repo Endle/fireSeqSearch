@@ -1,5 +1,5 @@
 //! `GET /status`: everything a control panel shows, in one call. `/server_info`
-//! stays the small, stable answer the browser addon checks before a search.
+//! stays small and stable: it tells the plugins an old server from none.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

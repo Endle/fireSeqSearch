@@ -10,8 +10,8 @@
 #         proves the plumbing: walker parity, URI integrity.
 #         It CANNOT judge ranking — with 2 notes there is nothing to outrank.
 #   full  the real AstroWiki_2.0 vault (~366 notes; cloned + cached on first run,
-#         ~1GB on disk). The only mode that can test whether score priority and /ask
-#         answers are actually CORRECT: it grades both against
+#         ~1GB on disk). The only mode that can test whether score priority
+#         is actually CORRECT: it grades it against
 #         tests/astro_wiki_eval.json, whose queries all have near-miss
 #         neighbours in the corpus. Takes minutes — it cold-embeds 366 notes.
 #

@@ -1,6 +1,6 @@
 ---
 name: obsidian-smoke
-description: Run a live smoke test of fire_seq_search_server against an Obsidian vault. Drives tests/run_smoke.sh in one of two modes — lite (committed astro-wiki-lite fixture; fast, proves the plumbing) or full (the real ~366-note AstroWiki_2.0 vault; the only mode that can grade whether score priority and /ask answers are correct). Judges the snippet quality the script can't assert, and reports. Use when the user wants to validate the Obsidian path end-to-end.
+description: Run a live smoke test of fire_seq_search_server against an Obsidian vault. Drives tests/run_smoke.sh in one of two modes — lite (committed astro-wiki-lite fixture; fast, proves the plumbing) or full (the real ~366-note AstroWiki_2.0 vault; the only mode that can grade whether score priority is correct). Judges the snippet quality the script can't assert, and reports. Use when the user wants to validate the Obsidian path end-to-end.
 model: sonnet
 tools: Bash, Read
 ---
@@ -14,9 +14,9 @@ The mechanics are scripted — `tests/run_smoke.sh` does the booting, waiting, a
 `bash tests/run_smoke.sh [llamacpp|ollama] [lite|full] [query]`
 
 - **`lite`** — the committed `tests/astro-wiki-lite` fixture (2 notes + a `trash/` decoy). Hermetic, well under two minutes even CPU-only. It proves the *plumbing*: the walker skips what it should, URIs resolve, nothing panics. **It cannot say anything about ranking or answer correctness** — with two notes, the top hit is top by default, and there is nothing for a wrong answer to be wrong *about*. Never report a lite run as evidence that retrieval quality is good.
-- **`full`** — the real `AstroWiki_2.0` vault (~366 notes across 14 topic dirs), cloned and cached at `~/.cache/fire_seq_search/AstroWiki_2.0`, pinned to the revision the gold set was tuned against. First run downloads ~500MB; later runs reuse the cache. **This is the only mode that can test whether score priority and answers are correct**, because it's the only corpus with real near-misses to outrank: `Compton Scattering` vs. `Inverse-Compton Scattering` vs. `Thomson Scattering`; `Oort Cloud` vs. `Oort Constants`. It grades both against `tests/astro_wiki_eval.json` via `tests/eval_retrieval.py` and emits a **GOLD** block. Budget 10-20 minutes — it cold-embeds 366 notes and runs several `/ask` questions.
+- **`full`** — the real `AstroWiki_2.0` vault (~366 notes across 14 topic dirs), cloned and cached at `~/.cache/fire_seq_search/AstroWiki_2.0`, pinned to the revision the gold set was tuned against. First run downloads ~500MB; later runs reuse the cache. **This is the only mode that can test whether score priority is correct**, because it's the only corpus with real near-misses to outrank: `Compton Scattering` vs. `Inverse-Compton Scattering` vs. `Thomson Scattering`; `Oort Cloud` vs. `Oort Constants`. It grades that against `tests/astro_wiki_eval.json` via `tests/eval_retrieval.py` and emits a **GOLD** block. Budget 10-20 minutes — it cold-embeds 366 notes and grades the gold queries.
 
-Pick the mode the user asked for. If they didn't say, and they're asking about *plumbing* (URIs, walker, frontmatter, "did I break Obsidian?"), run `lite`. If they're asking about *quality* (ranking, scores, `/ask` answers, "did my chunker change hurt retrieval?"), run `full` — and say so.
+Pick the mode the user asked for. If they didn't say, and they're asking about *plumbing* (URIs, walker, frontmatter, "did I break Obsidian?"), run `lite`. If they're asking about *quality* (ranking, scores, "did my chunker change hurt retrieval?"), run `full` — and say so.
 
 ## What the script covers
 
@@ -24,7 +24,7 @@ Three composed parts: a **vault provisioner** (`vault_lite.sh` / `vault_full.sh`
 
 It emits a **RESULTS** block (each hit: title, score, URI, snippet), a **GOLD** block (full mode only), and a **CHECKS** block (`PASS`/`WARN`/`FAIL` per named check), and exits 0 iff every hard check passed.
 
-Hard checks already automated — do not redo them: `vault`, `boot`, `indexed`, `walker_parity` (indexed notes vs. the `find` count, mirroring the dot-dir and `trash/` skips), `query_hits`, `snippet_nonempty`, `top_score`, `frontmatter` (no leading `---` fence), `uri_resolves` (every hit's `file=` param, url-decoded, must resolve to a real vault file — the guard against the `%2F` directory-prefix regression), `gold` (full mode: ranking + `/ask` grading; in lite mode it WARNs to remind you nothing was graded), `log_panic`, `log_errors`.
+Hard checks already automated — do not redo them: `vault`, `boot`, `indexed`, `walker_parity` (indexed notes vs. the `find` count, mirroring the dot-dir and `trash/` skips), `query_hits`, `snippet_nonempty`, `top_score`, `frontmatter` (no leading `---` fence), `uri_resolves` (every hit's `file=` param, url-decoded, must resolve to a real vault file — the guard against the `%2F` directory-prefix regression), `gold` (full mode: ranking; in lite mode it WARNs to remind you nothing was graded), `log_panic`, `log_errors`.
 
 ## Procedure
 
@@ -42,8 +42,6 @@ Hard checks already automated — do not redo them: `vault`, `boot`, `indexed`, 
    - **Known baseline at the pinned revision: 13/13 pass, with exactly 2 standing WARNs** — `lyman alpha forest` lands at rank 4 (the nucleosynthesis "alpha" cluster outranks it) and `gravitational lensing` at rank 3. Those are recorded in the eval set's `_baseline` fields. Report them as *unchanged*, not as new findings. A **third** warn, or any FAIL, is a regression and is the headline of your report.
    - A gold `FAIL` means the expected page was nowhere in the top-5: retrieval is broken for that query, not merely mis-ordered. Name the query and what came back instead.
    - A gold `WARN` means the right page was retrieved but *outranked* — a score-priority slip. Name what beat it. `Inverse-Compton Scattering` outranking `Compton Scattering` is exactly the failure this mode exists to catch, and it is invisible in lite mode.
-   - An `/ask` `FAIL` distinguishes three causes and says which: the expected source wasn't retrieved (retrieval's fault), `answered=false` (the model refused), or invalid citations (the model invented a `[N]`). Report the cause, not just the failure.
-   - Judge the `/ask` answers on substance too, not just the pass/fail: the vault has real physics in it, so a wrong number (the Chandrasekhar limit is ~1.4 M☉) is a finding even if every citation validated.
 
 5. **Interpret the CHECKS block.** For any `FAIL`, name the check and what it implies (e.g. `uri_resolves` failing means the `%2F` prefix bug is back and nested notes won't open). For a `WARN`, say whether it's benign. Read `tests/fixtures/server.log` if a failure needs explaining.
 

@@ -1,28 +1,22 @@
 #!/usr/bin/env python3
-"""Tiny retrieval + /ask eval set.
+"""Tiny retrieval eval set, run against a live server.
 
-Two checks, both run against a live server:
-
-1. Retrieval — hits /query for each (query, expected_titles) pair and
-   checks whether any expected page title appears in the top-K results,
-   and (if the entry names a `max_rank`) whether it appears that high.
-2. /ask grounding — POSTs each question to /ask, reads the `meta` event,
-   and checks that an expected source page was retrieved AND that the
-   `done` event reports `answered: true` with no invalid citations.
+Hits /query for each (query, expected_titles) pair and checks whether any
+expected page title appears in the top-K results, and (if the entry names a
+`max_rank`) whether it appears that high.
 
 Designed to be re-run after every change so regressions are visible
-instead of vibes-based. Edit EVAL_SET / ASK_SET with queries you
+instead of vibes-based. Edit EVAL_SET with queries you
 remember the answers to; each value is a list of acceptable page titles
 (any match counts as a pass).
 
-The built-in sets below are the author's Logseq corpus. `--set FILE`
+The built-in set below is the author's Logseq corpus. `--set FILE`
 loads a portable set instead — that's how the Obsidian smoke test grades
 ranking against the AstroWiki vault (tests/astro_wiki_eval.json):
 
     {"top_k": 5,
      "retrieval": {"oort cloud": {"expect": ["Oort Cloud"], "max_rank": 1},
-                   "loose query": ["Any Of", "These Titles"]},
-     "ask":       {"what is X?": ["X"]}}
+                   "loose query": ["Any Of", "These Titles"]}}
 
 A retrieval entry may be a bare list (in top-K anywhere = pass) or an
 object with `max_rank` — landing inside top-K but below `max_rank` is a
@@ -37,7 +31,6 @@ import urllib.request
 BASE = "http://127.0.0.1:3030"
 TOP_K = 5
 TIMEOUT = 30
-ASK_TIMEOUT = 600
 
 
 # Personal eval set. Add more entries as you find queries that should
@@ -45,23 +38,16 @@ ASK_TIMEOUT = 600
 # titles passes that query.
 EVAL_SET = {
     "softmax": ["Softmax"],
+    "what is softmax?": ["Softmax"],
     "coffee machine": [
         "Home In Canada/Electronics/CoffeeMachine",
         "Home In Canada___Electronics___CoffeeMachine",
     ],
-    "cruise": ["Travel/Cruise", "Travel___Cruise"],
-    # add more pairs here
-}
-
-# /ask eval: question -> acceptable source page titles. A pass requires
-# (a) one of these titles in the streamed `meta` sources, (b) the `done`
-# event reporting answered=true, and (c) no invalid citations.
-ASK_SET = {
-    "what is softmax?": ["Softmax"],
     "what coffee machine do I have at home?": [
         "Home In Canada/Electronics/CoffeeMachine",
         "Home In Canada___Electronics___CoffeeMachine",
     ],
+    "cruise": ["Travel/Cruise", "Travel___Cruise"],
     # add more pairs here
 }
 
@@ -72,48 +58,6 @@ def fetch_query(term):
         f"{BASE}/query/{encoded}", timeout=TIMEOUT
     ) as resp:
         return json.loads(resp.read())
-
-
-def _iter_sse(resp):
-    event, data_lines = "message", []
-    for raw in resp:
-        line = raw.decode("utf-8", "replace").rstrip("\n").rstrip("\r")
-        if line == "":
-            if data_lines:
-                payload = "\n".join(data_lines)
-                try:
-                    payload = json.loads(payload)
-                except json.JSONDecodeError:
-                    pass
-                yield event, payload
-            event, data_lines = "message", []
-        elif line.startswith(":"):
-            continue
-        elif line.startswith("event:"):
-            event = line[len("event:"):].strip()
-        elif line.startswith("data:"):
-            data_lines.append(line[len("data:"):].lstrip())
-
-
-def fetch_ask(question):
-    """Return (source_titles, done_dict). done_dict is {} if no done event."""
-    body = json.dumps({"question": question}).encode("utf-8")
-    req = urllib.request.Request(
-        f"{BASE}/ask",
-        data=body,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    titles, done = [], {}
-    with urllib.request.urlopen(req, timeout=ASK_TIMEOUT) as resp:
-        for event, data in _iter_sse(resp):
-            if event == "meta" and isinstance(data, dict):
-                titles = [s["title"] for s in data.get("sources", [])]
-            elif event == "done" and isinstance(data, dict):
-                done = data
-            elif event == "error":
-                raise RuntimeError(data.get("message") if isinstance(data, dict) else data)
-    return titles, done
 
 
 def parse_entry(value):
@@ -164,46 +108,12 @@ def run_retrieval_eval():
     return passed, failed
 
 
-def run_ask_eval():
-    passed = failed = 0
-    print(f"/ask: {len(ASK_SET)} questions against {BASE}\n")
-    for question, expected in ASK_SET.items():
-        try:
-            titles, done = fetch_ask(question)
-        except Exception as e:
-            print(f"  ERROR  {question!r}: {e}")
-            failed += 1
-            continue
-        match = next((t for t in titles if t in expected), None)
-        invalid = done.get("invalid") or []
-        answered = bool(done.get("answered"))
-        if match and answered and not invalid:
-            print(
-                f"  PASS   {question!r}: source {match!r}, "
-                f"cited {done.get('cited')}, {done.get('chars')} chars"
-            )
-            passed += 1
-        else:
-            reasons = []
-            if not match:
-                reasons.append(f"no expected source in {titles}")
-            if not answered:
-                reasons.append("answered=false")
-            if invalid:
-                reasons.append(f"invalid citations {invalid}")
-            print(f"  FAIL   {question!r}: {'; '.join(reasons)}")
-            failed += 1
-    print(f"\n/ask: {passed}/{passed + failed} passed\n")
-    return passed, failed
-
-
 def load_set(path):
-    """Replace the built-in Logseq sets with a portable one from JSON."""
-    global EVAL_SET, ASK_SET, TOP_K
+    """Replace the built-in Logseq set with a portable one from JSON."""
+    global EVAL_SET, TOP_K
     with open(path) as f:
         spec = json.load(f)
     EVAL_SET = spec.get("retrieval", {})
-    ASK_SET = spec.get("ask", {})
     TOP_K = spec.get("top_k", TOP_K)
 
 
@@ -213,17 +123,13 @@ def main():
     ap_.add_argument("--set", metavar="FILE",
                      help="JSON eval set (default: the built-in Logseq one)")
     ap_.add_argument("--base", default=BASE, help=f"server base URL (default: {BASE})")
-    ap_.add_argument("--retrieval-only", action="store_true",
-                     help="skip /ask (fast; no chat backend needed)")
     args = ap_.parse_args()
 
     BASE = args.base.rstrip("/")
     if args.set:
         load_set(args.set)
 
-    rp, rf = run_retrieval_eval()
-    ap, af = (0, 0) if args.retrieval_only else run_ask_eval()
-    passed, failed = rp + ap, rf + af
+    passed, failed = run_retrieval_eval()
     total = passed + failed
     print(f"total: {passed}/{total} passed", end="")
     if failed:

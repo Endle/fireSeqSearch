@@ -1,21 +1,16 @@
 fireSeqSearch
 =============
 
-Local semantic search and RAG over your **Logseq** or **Obsidian** notes,
-surfaced in your search engine.
+Local semantic search over your **Logseq** or **Obsidian** notes, in a side panel
+of the app.
 
-When you google, fireSeqSearch appends hits from your personal notebook to the
-search results — ranked by meaning as well as keywords, each with the lines of
-your note that match. Ask a question and `/ask` answers it with citations back to your own notes. Everything runs on
-your machine; no note ever leaves it.
+The panel finds notes by meaning as well as by keywords, and shows the lines of each
+that match. A local LLM can also sort your notes into topics, and write a page for a
+topic that leads to its notes like the index of a book. Everything runs on
+your machine, unless you choose a hosted chat model.
 
-> Works the same on Bing, DuckDuckGo, Searx, and Metager — "google" is just
-> shorthand.
-
-[AstroWiki-RAG-2026-05-24.webm](https://github.com/user-attachments/assets/9de7c1f1-d4d2-4ee0-af1c-3a8b81fdd956)
-
-Notebook shown: [AYelland/AstroWiki_2.0](https://github.com/AYelland/AstroWiki_2.0).
-More examples in [`docs/examples.md`](docs/examples.md).
+> **Upgrading from 1.0.1:** the browser extension is discontinued, and `/ask` is gone,
+> as the answers it wrote were not good enough. Use the side panel instead.
 
 
 Quick start
@@ -63,14 +58,7 @@ The server comes up on `http://127.0.0.1:3030` immediately and indexes in the
 background. On the first launch it downloads the bge-m3 embedding model
 (~723 MB, one-time) into `~/.cache/fire_seq_search`.
 
-### 4. Browser extension
-
-Firefox: <https://addons.mozilla.org/en-US/firefox/addon/fireseqsearch/>
-
-Search for something you've written about. Notebook hits appear alongside the
-engine's results.
-
-### 5. Side panel and generated pages (optional)
+### 4. Side panel
 
 The panel lists topics, searches as you type, and shows the server and model status.
 Start the server separately. The plugin settings let you change the server address
@@ -145,12 +133,12 @@ it has at least 5 notes. Click it to see only those. The search field finds it b
 written one after the other. Once there is a page, the app opens it and the panel becomes its
 index. The panel says how many newer notes aren't on it yet, and **Regenerate** adds them.
 
-**Ask your notes:** type a question into the search field and press Enter. The chat model
+**Find notes by describing them:** type what you are looking for and press Enter. The chat model
 reads the page of the topic it is about, and the panel lists the entries that fit, each with
 its notes. Then it picks those that fit from the 60 best search results, and they move to the
-top. Each takes 5 to 10 seconds. It can only point at your notes, so it may miss something, but it
-doesn't make anything up. Questions about many notes, like "which restaurants do I want to go
-back to?", work best if the topic has a page. Without one you still get the picked notes.
+top. Each takes 5 to 10 seconds. It writes no answer, it only points at your notes, so it may miss
+something but doesn't make anything up. Looking for many notes at once, like "restaurants I want to
+go back to", works best if the topic has a page. Without one you still get the picked notes.
 
 **Correct a topic's page as you like, your changes stay** when it is written again:
 entries you deleted don't come back, and what you reworded, moved, renamed or added is kept,
@@ -181,7 +169,7 @@ Chat backends
 -------------
 
 `--chat` takes a preset: `local` (spawn llama-server), `ollama[:MODEL]`, or
-`openai[:MODEL]`. One chat backend serves both `/ask` and the
+`openai[:MODEL]`. One chat backend picks notes and writes the
 generated pages. Search doesn't need it.
 
 ### llama.cpp — best quality
@@ -225,7 +213,7 @@ cargo build --release
 The binary lands at `target/release/fire_seq_search_server`.
 
 > Want the pre-LLM, keyword-search version? Backend release `0.9` with the
-> latest addon — see [`docs/README-pre-llm.md`](docs/README-pre-llm.md).
+> old browser extension — see [`docs/README-pre-llm.md`](docs/README-pre-llm.md).
 
 
 How it works
@@ -242,10 +230,10 @@ How it works
   SQLite store ──► in-memory cosine        │
         │                                  │
         ▼                                  │
-   /query  /ask  ◄───────── chat ──────────┘
+   /query  /pick  /kb/*  ◄──── chat ───────┘
         │
         ▼
-  browser extension appends to search results
+  side panel in Logseq or Obsidian
 ```
 
 **Retrieval.** Two rankings of the same chunks — by embedding similarity and by
@@ -281,12 +269,9 @@ blocks HTTP: the server binds first, hydrates from SQLite, then scans in a
 background task. Refresh is a 10-minute periodic rescan plus `POST /reindex`;
 there's no filesystem watcher.
 
-**Endpoints.** `/query/:term` returns ranked page hits. `POST /ask` streams
-SSE — sources and confidence first, then answer deltas, then a done frame;
-`[N]` citation markers are validated against the retrieved set and anything
-invented is reported back rather than shown. `/server_info` exposes config,
-version, and capabilities, which the extension uses to hard-floor on a minimum
-backend version and soft-gate its UI.
+**Endpoints.** `/query/:term` returns ranked page hits. `POST /pick` lets the chat model choose from the best 60 of them: it
+answers with numbers, so it can't return a note that isn't there. `/kb/*` has the topics and
+their pages, and `/status` what the panel shows about the models and the index.
 
 [`CLAUDE.md`](CLAUDE.md) records these as locked decisions, with the rationale
 and the alternatives that were considered and rejected.
@@ -310,14 +295,14 @@ Similar projects
 ----------------
 
 - [karlicoss/promnesia](https://github.com/karlicoss/promnesia) — broader
-  scope; fireSeqSearch only appends notebook hits to search results.
+  scope; fireSeqSearch only looks at your notebook.
 - [Logseq Copilot](https://chrome.google.com/webstore/detail/logseq-copilot/hihgfcgbmnbomabfdbajlbpnacndeihl)
 
 
 License
 -------
 
-MIT (both server and addon). Third-party libraries may have their own
+MIT. Third-party libraries may have their own
 licenses; see source.
 
 LOGO: <https://www.flaticon.com/free-icon/web-browser_7328762> — Flaticon

@@ -1,7 +1,6 @@
 //! Application configuration surfaced to both the server's internal code and
-//! the browser addon over `/server_info`. The struct's JSON shape is part of
-//! the contract with the addon — adding fields is safe (older addons ignore
-//! unknown keys), removing or renaming them is a breaking change.
+//! to clients over `/server_info`. Adding fields is safe, removing or renaming
+//! them is a breaking change.
 
 use crate::note_intake::NotebookSoftware;
 
@@ -15,11 +14,9 @@ pub struct ServerInformation {
     pub software: NotebookSoftware,
     pub convert_underline_hierarchy: bool,
     pub host: String,
-    /// Server version (`crate::VERSION`). Lets a freshly-upgraded
-    /// addon notice it's talking to an older backend.
+    /// Server version (`crate::VERSION`).
     pub version: String,
-    /// Feature list the addon can gate UI on, e.g. `["query", "ask"]`. Older
-    /// backends omit this field entirely — the addon must treat "absent" as
-    /// "only the original `/query` path is guaranteed".
+    /// Feature list a client can go by, e.g. `["query", "kb"]`. Servers before it
+    /// was added only have `/query` for certain.
     pub capabilities: Vec<String>,
 }

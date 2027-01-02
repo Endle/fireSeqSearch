@@ -1,3 +1,5 @@
+These show the browser extension, which was discontinued with version 2.0.
+
 ## LLM
 
 2024 Sept 22

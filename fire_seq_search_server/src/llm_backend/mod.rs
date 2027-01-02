@@ -218,16 +218,6 @@ struct ChatChoice {
     message: Message,
 }
 
-#[derive(Serialize)]
-struct StreamChatRequest<'a> {
-    model: &'a str,
-    messages: Vec<Message>,
-    stream: bool,
-    // Omitted entirely for non-llama-server flavours, which may 400 on the field.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    chat_template_kwargs: Option<ChatTemplateKwargs>,
-}
-
 // Disables the Qwen3-family thinking trace via the jinja chat template.
 // Without this, every chat call generates thousands of reasoning tokens
 // before the actual answer — a one-sentence reply then takes ~100s. The `/no_think` magic string in
@@ -239,24 +229,6 @@ struct ChatTemplateKwargs {
 }
 
 const NO_THINK: ChatTemplateKwargs = ChatTemplateKwargs { enable_thinking: false };
-
-#[derive(Deserialize)]
-struct StreamChunk {
-    #[serde(default)]
-    choices: Vec<StreamChoice>,
-}
-
-#[derive(Deserialize)]
-struct StreamChoice {
-    #[serde(default)]
-    delta: StreamDelta,
-}
-
-#[derive(Deserialize, Default)]
-struct StreamDelta {
-    #[serde(default)]
-    content: Option<String>,
-}
 
 impl LlmBackend {
     pub async fn launch(cfg: LlmBackendConfig) -> Result<Self, LlmError> {
@@ -346,8 +318,7 @@ impl LlmBackend {
             .client
             .post(&url)
             // Override the client-wide 60s timeout: answering a long prompt on
-            // CPU/limited-GPU can take longer than that. Same rationale as
-            // chat_stream below.
+            // CPU/limited-GPU can take longer than that.
             .timeout(Duration::from_secs(600))
             .json(&req);
         if let Some(key) = &self.chat.api_key {
@@ -368,100 +339,6 @@ impl LlmBackend {
             .next()
             .map(|c| strip_think_artifact(&c.message.content))
             .ok_or_else(|| LlmError::Decode("no choices in chat response".into()))
-    }
-
-    /// Streaming chat completion. Returns a channel receiver yielding content
-    /// deltas as they arrive from llama-server (`stream: true`). The terminal
-    /// `data: [DONE]` sentinel ends the stream; transport errors are delivered
-    /// as the final `Err` item. Used by `/ask`.
-    pub async fn chat_stream(
-        &self,
-        messages: Vec<Message>,
-    ) -> Result<futures::channel::mpsc::Receiver<Result<String, LlmError>>, LlmError> {
-        let result = self.chat_stream_request(messages).await;
-        self.chat_last.record(&result);
-        result
-    }
-
-    async fn chat_stream_request(
-        &self,
-        messages: Vec<Message>,
-    ) -> Result<futures::channel::mpsc::Receiver<Result<String, LlmError>>, LlmError> {
-        use futures::{SinkExt, StreamExt};
-
-        let url = format!("{}/v1/chat/completions", self.chat.url);
-        let req = StreamChatRequest {
-            model: &self.chat_model_name,
-            messages,
-            stream: true,
-            chat_template_kwargs: self.chat_template_kwargs(),
-        };
-        let mut rb = self
-            .client
-            .post(&url)
-            // Override the client-wide 60s timeout: a streamed answer can take
-            // longer than that to finish on CPU, and the timeout covers the
-            // whole response body.
-            .timeout(Duration::from_secs(600))
-            .json(&req);
-        if let Some(key) = &self.chat.api_key {
-            rb = rb.bearer_auth(key);
-        }
-        let resp = rb.send().await?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(LlmError::from_status("chat stream", status, &body));
-        }
-
-        let (mut tx, rx) = futures::channel::mpsc::channel::<Result<String, LlmError>>(64);
-        tokio::spawn(async move {
-            let mut byte_stream = resp.bytes_stream();
-            let mut buf: Vec<u8> = Vec::new();
-            'outer: while let Some(chunk) = byte_stream.next().await {
-                let bytes = match chunk {
-                    Ok(b) => b,
-                    Err(e) => {
-                        let _ = tx.send(Err(LlmError::Http(e))).await;
-                        return;
-                    }
-                };
-                buf.extend_from_slice(&bytes);
-                while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-                    let line: Vec<u8> = buf.drain(..=pos).collect();
-                    // A complete SSE line; it's UTF-8 (JSON from the server).
-                    let line = String::from_utf8_lossy(&line);
-                    let line = line.trim();
-                    let payload = match line.strip_prefix("data:") {
-                        Some(p) => p.trim(),
-                        None => continue, // comment/keepalive/blank line
-                    };
-                    if payload.is_empty() {
-                        continue;
-                    }
-                    if payload == "[DONE]" {
-                        break 'outer;
-                    }
-                    match serde_json::from_str::<StreamChunk>(payload) {
-                        Ok(sc) => {
-                            if let Some(choice) = sc.choices.into_iter().next() {
-                                if let Some(content) = choice.delta.content {
-                                    if !content.is_empty()
-                                        && tx.send(Ok(content)).await.is_err()
-                                    {
-                                        return; // receiver dropped (client gone)
-                                    }
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            // Non-JSON data line — ignore rather than abort.
-                        }
-                    }
-                }
-            }
-        });
-        Ok(rx)
     }
 
     /// The `enable_thinking=false` kwarg, but only for chat flavours that accept
@@ -684,31 +561,6 @@ mod tests {
         let s = serde_json::to_string(&req).unwrap();
         assert!(!s.contains("chat_template_kwargs"));
         assert!(!s.contains("temperature") && !s.contains("max_tokens"));
-    }
-
-    #[test]
-    fn stream_request_carries_stream_flag_and_conditional_kwargs() {
-        // chat_stream builds a *separate* struct from chat(); guard it too so the
-        // streaming path can't regress the flavour handling independently.
-        let with = StreamChatRequest {
-            model: "default",
-            messages: vec![],
-            stream: true,
-            chat_template_kwargs: Some(NO_THINK),
-        };
-        let s = serde_json::to_string(&with).unwrap();
-        assert!(s.contains(r#""stream":true"#));
-        assert!(s.contains(r#""chat_template_kwargs":{"enable_thinking":false}"#));
-
-        let without = StreamChatRequest {
-            model: "default",
-            messages: vec![],
-            stream: true,
-            chat_template_kwargs: None,
-        };
-        let s = serde_json::to_string(&without).unwrap();
-        assert!(s.contains(r#""stream":true"#));
-        assert!(!s.contains("chat_template_kwargs"));
     }
 
     #[test]

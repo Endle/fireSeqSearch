@@ -3,7 +3,7 @@
 # Part 0, mode: full. The real AstroWiki_2.0 vault — ~366 notes across 14
 # topic dirs, with genuine near-miss neighbours (Compton Scattering vs.
 # Inverse-Compton vs. Thomson; Oort Cloud vs. Oort Constants). That corpus is
-# what makes ranking and /ask answers *falsifiable*: the lite fixture can only
+# what makes ranking *falsifiable*: the lite fixture can only
 # prove the plumbing works, this one can prove the right page wins.
 #
 # The vault is a git clone, cached at ~/.cache/fire_seq_search/AstroWiki_2.0 and

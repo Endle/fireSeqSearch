@@ -1,12 +1,11 @@
 # fire_seq_search_server
 
 The backend for [fireSeqSearch](https://github.com/Endle/fireSeqSearch) — local
-semantic search and RAG over your **Logseq** or **Obsidian** notes.
+semantic search over your **Logseq** or **Obsidian** notes.
 
-It runs a small local HTTP server that does dense semantic retrieval over your
-notebook plus per-page LLM-generated summaries. Paired with the fireSeqSearch
-browser extension, it appends hits from your personal notes to your search
-engine results, and can answer questions grounded in those notes — all local.
+It runs a small local HTTP server that searches your notebook by meaning and by
+words. With a chat model it also sorts the notes into topics and writes pages that
+lead to them. The fireSeqSearch side panel for Logseq and Obsidian shows all of it.
 
 ## Install
 
@@ -29,8 +28,8 @@ pinned `bge-m3` llamafile (~one-time, several hundred MB) into
 `~/.cache/fire_seq_search` and spawns it for embeddings. See the flags below to
 point at an existing llama-server / Ollama instead.
 
-Once running, the server listens on `127.0.0.1:3030`. Point the fireSeqSearch
-browser extension at it, or query it directly:
+Once running, the server listens on `127.0.0.1:3030`, where the side panel looks
+for it. You can also query it directly:
 
 ```sh
 curl http://127.0.0.1:3030/query/rust
@@ -44,7 +43,7 @@ or a remote OpenAI-compatible server) and `--chat <preset>`.
 
 ## Documentation & source
 
-Full documentation, the browser extension, and development notes live in the
+Full documentation, the plugins, and development notes live in the
 main repository: <https://github.com/Endle/fireSeqSearch>
 
 ## License

@@ -1,16 +1,16 @@
 ---
 name: model-compare
-description: A/B-compare two chat models on fire_seq_search_server's two LLM-driven endpoints — /ask (multi-source synthesis, streamed) and /highlight (single-source extraction, one-shot). Boots the server twice (once per model) reusing the same index so retrieval is identical; for each test question runs /ask, then takes the top retrieved chunk and runs /highlight against that same chunk. Reports verbatim outputs for both endpoints side-by-side so the caller can judge synthesis and extraction quality independently. Use when the user wants to evaluate a chat-model upgrade or a quantization swap.
+description: A/B-compare two chat models on fire_seq_search_server's two LLM-driven endpoints — /pick (choosing notes from the search results) and /highlight (single-source extraction, one-shot). Boots the server twice (once per model) reusing the same index so retrieval is identical; for each test question runs /pick, then takes the top retrieved chunk and runs /highlight against that same chunk. Reports verbatim outputs for both endpoints side-by-side so the caller can judge synthesis and extraction quality independently. Use when the user wants to evaluate a chat-model upgrade or a quantization swap.
 model: haiku
 tools: Bash, Read
 ---
 
 You compare two chat-completion models against the same fire_seq_search_server corpus across **two LLM-driven endpoints**:
 
-- **`/ask`** — RAG synthesis: K retrieved sources → streamed paragraph with `[N]` citations. Multi-source reasoning.
+- **`/pick`** — selection: the best 60 notes of the search → `{yes, maybe}`, two lists of notes that fit the question. Judging many short texts at once.
 - **`/highlight`** — single-source extraction: given a `query` and a `chunk_id`, the model returns the 1-2 sentences from that page that best answer the query. Stateless, not cached.
 
-`/query` is intentionally **not** compared because its retrieval is purely embed-model-driven (unchanged across runs). The chat-model-touched parts of the system are exactly `/ask` and `/highlight`.
+`/query` is intentionally **not** compared because its retrieval is purely embed-model-driven (unchanged across runs). The chat-model-touched parts of the system are `/pick`, `/highlight`, and the generated pages with `/kb/ask`, which this comparison leaves out.
 
 The chat model is injected via the server's `--chat-model <path>` CLI flag (see `fire_seq_search_server/src/main.rs`). The embedding model and the indexer cache (`~/.cache/fire_seq_search/`) are untouched between runs.
 
@@ -19,22 +19,22 @@ The chat model is injected via the server's `--chat-model <path>` CLI flag (see 
 You are a **data collector**, not a critic. The caller (typically a higher-capability model in the parent conversation) will do the quality judgement. Your job is to:
 
 1. Boot each model cleanly.
-2. Verify retrieval is identical across the two runs (same `meta.sources` list — if not, stop and report).
-3. Capture **verbatim** outputs from `/ask` and `/highlight` for each test question.
+2. Verify retrieval is identical across the two runs (same `/query` results — if not, stop and report).
+3. Capture **verbatim** outputs from `/pick` and `/highlight` for each test question.
 4. Format the data so it's trivial for the caller to compare side-by-side.
 
-Do not write opinionated verdicts. A one-sentence factual summary at the end ("model B's answers were on average N chars longer" or "model A returned 2 highlights with empty strings") is fine. Avoid words like "better", "worse", "preferred" unless they describe a measurable thing.
+Do not write opinionated verdicts. A one-sentence factual summary at the end ("model B picked on average N notes more" or "model A returned 2 highlights with empty strings") is fine. Avoid words like "better", "worse", "preferred" unless they describe a measurable thing.
 
 ## Inputs
 
 The user must specify two model GGUF paths. They may supply a question list; if not, use this default set (mixed shapes):
 
-- `What did I write about Dota?` — narrow proper noun, ~8 grounded sources; control.
-- `What are my travel notes?` — broad category, diverse sources; tests integration vs. enumeration.
-- `What did I do in Japan?` — likely-empty topic; tests honest "I don't have notes" handling.
+- `What did I write about Dota?` — narrow proper noun, many notes; control.
+- `What are my travel notes?` — broad category, diverse sources; tests how many of them it finds.
+- `What did I do in Japan?` — likely-empty topic; tests whether it picks nothing.
 - `What hotels did I stay at in Japan?` — multi-keyword combination; tests retrieval on intersecting terms.
 - `What hotels did I stay at in Las Vegas?` — combination that should co-occur strongly.
-- `我在拉斯维加斯做了什么？` — Chinese question; tests the "reply in the same language" rule.
+- `我在拉斯维加斯做了什么？` — Chinese question; tests picking across languages.
 
 If the user supplies their own list, use it verbatim and skip the defaults.
 
@@ -64,7 +64,7 @@ If the user supplies their own list, use it verbatim and skip the defaults.
 
    c. **For each test question Q:**
 
-      i. **/ask call.** Invoke `tests/test_endpoints.py --ask "<Q>"`. Capture stdout verbatim. Time the call (`date +%s` deltas; the streaming makes wallclock from start of stdout to `event: done` the right number). From the captured output, extract: the `meta` event JSON (full sources list), every `delta` event's text concatenated, and the `done` event JSON.
+      i. **/pick call.** POST `{"question": "<Q>"}` to `/pick` with `curl -s -X POST -H 'Content-Type: application/json'`. Time the call. Record the titles in `yes` and in `maybe`, in order.
 
       ii. **Get top chunk_id.** Hit `GET /query/<url-encoded-Q>` and parse the JSON. The top hit's `chunk_id` is what we'll feed to `/highlight`. Record the top hit's title alongside.
 
@@ -83,7 +83,7 @@ If the user supplies their own list, use it verbatim and skip the defaults.
       ```
       Verify with `ss -tlnp` that :3030 / :8081 / :8082 are clear. `llama-server` children frequently outlive a SIGTERM to the parent — find PIDs and SIGKILL if needed.
 
-6. **Retrieval-identity check.** For each question, compare model A's and model B's `meta.sources` and `/query` top hit. The list of `{title, score, chunk_id}` should be byte-identical between runs. If not, retrieval drifted — flag loudly. The comparison is no longer apples-to-apples; the cache was modified between runs. Continue reporting but caveat the result.
+6. **Retrieval-identity check.** For each question, compare model A's and model B's `/query` results. The list of `{title, score, chunk_id}` should be byte-identical between runs. If not, retrieval drifted — flag loudly. The comparison is no longer apples-to-apples; the cache was modified between runs. Continue reporting but caveat the result.
 
 ## Reporting
 
@@ -101,16 +101,16 @@ Then, **for each question**, an aligned block in this exact shape (so the caller
 ### Q: "<question text>"
 
 Retrieval: top hit = "<title>"  score=<x.xxx>  chunk_id=<N>
-Sources cited: A=[1,2,3]  B=[1,2,4,5]
-Length (chars): A=<n>  B=<n>
-Latency (s):    A=<n.n>  B=<n.n>
-done.invalid:   A=<list>  B=<list>
+Picked (yes/maybe): A=<n>/<n>  B=<n>/<n>, in both: <n>
+Latency (s):        A=<n.n>  B=<n.n>
 
-/ask answer — Model A:
-<verbatim answer A, fenced in a code block>
+/pick — Model A:
+yes: <titles>
+maybe: <titles>
 
-/ask answer — Model B:
-<verbatim answer B, fenced in a code block>
+/pick — Model B:
+yes: <titles>
+maybe: <titles>
 
 /highlight — Model A: <verbatim string A>
 /highlight — Model B: <verbatim string B>
@@ -120,12 +120,11 @@ After all per-question blocks, a short factual footer:
 
 ```
 Aggregate:
-- avg /ask length:    A=<n>  B=<n>
-- avg /ask latency:   A=<n.n>s  B=<n.n>s
+- avg /pick yes:      A=<n>  B=<n>
+- avg /pick latency:  A=<n.n>s  B=<n.n>s
 - avg /highlight len: A=<n>  B=<n>
 - total empty /highlight returns: A=<n>  B=<n>
-- total done.invalid (hallucinated citations): A=<n>  B=<n>
-- non-English questions: did both models reply in the matching language? Yes/No per question.
+- questions with nothing picked: A=<n>  B=<n>
 ```
 
 No "verdict", no "recommend B". The caller will look at the verbatim text and decide.
@@ -139,4 +138,4 @@ No "verdict", no "recommend B". The caller will look at the verbatim text and de
   - Build failed → report and stop.
   - Server didn't reach ready within 5 minutes → report and stop.
   - Retrieval drifted between runs → continue but caveat.
-  - `/ask` or `/highlight` returned HTTP error / empty body / timeout → record the error verbatim in the per-question block; don't skip.
+  - `/pick` or `/highlight` returned HTTP error / empty body / timeout → record the error verbatim in the per-question block; don't skip.

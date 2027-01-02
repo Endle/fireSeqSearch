@@ -187,8 +187,7 @@ pub async fn kb_prompts(State(app): State<Arc<AppState>>) -> Json<[KbPrompts; 3]
 }
 
 /// URL-decode the path-captured term and run the same CJK whitespace
-/// normalization the addon expects. Kept inline here since `/query` is the
-/// only caller.
+/// normalization as always. Kept inline here since `/query` is the only caller.
 fn term_preprocess(term: String) -> String {
     let term = term.replace("%20", " ");
     let term_vec = crate::decode_cjk_str(term);
@@ -205,7 +204,7 @@ pub async fn query(
     let indexer = match &engine_arc.indexer {
         Some(h) => h,
         None => {
-            // Distinguish "indexer still warming" from "no hits" so the addon
+            // Distinguish "indexer still warming" from "no hits" so a client
             // can surface a real status to the user instead of an empty list.
             debug!("Indexer not ready, returning 503");
             return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -243,8 +242,7 @@ pub struct HighlightResponse {
 }
 
 const PAGE_BUDGET_CHARS: usize = 32_000; // ~8K tokens at chars/4
-/// Same rationale as ask::MAX_QUESTION_CHARS: bound the user-controlled string
-/// that ends up concatenated into the LLM prompt.
+/// Bounds the user-controlled string that ends up in the LLM prompt.
 const MAX_QUERY_CHARS: usize = 4000;
 
 pub async fn highlight(

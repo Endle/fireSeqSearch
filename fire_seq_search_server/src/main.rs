@@ -5,7 +5,7 @@ use clap::Parser;
 use kill_tree::blocking::kill_tree;
 use log::{error, info};
 
-use fire_seq_search_server::http_client::{ask, endpoints, status};
+use fire_seq_search_server::http_client::{endpoints, status};
 use fire_seq_search_server::indexer::{Indexer, IndexerHandle, Store};
 use fire_seq_search_server::knowledge_base;
 use fire_seq_search_server::llm_backend::{
@@ -296,7 +296,6 @@ async fn main() {
         .route("/server_info", axum::routing::get(endpoints::get_server_info))
         .route("/status", axum::routing::get(status::status))
         .route("/reindex", axum::routing::post(endpoints::reindex))
-        .route("/ask", axum::routing::post(ask::ask))
         .route("/kb/generate", axum::routing::post(endpoints::kb_generate))
         .route("/kb/status", axum::routing::get(endpoints::kb_status))
         .route("/kb/prompts", axum::routing::get(endpoints::kb_prompts))
@@ -443,7 +442,7 @@ fn build_server_info(args: &Cli) -> ServerInformation {
     };
     let host: String = args.host.clone().unwrap_or_else(|| "127.0.0.1:3030".to_string());
     let software = args.notebook.into();
-    let capabilities = vec!["query".to_string(), "ask".to_string(), "status".to_string(), "kb".to_string()];
+    let capabilities = vec!["query".to_string(), "status".to_string(), "kb".to_string()];
     ServerInformation {
         notebook_path: notebook_path.to_string_lossy().into_owned(),
         notebook_name,
@@ -453,10 +452,6 @@ fn build_server_info(args: &Cli) -> ServerInformation {
         software,
         convert_underline_hierarchy: true,
         host,
-        // This build always launches the LLM backend (it's a hard dependency
-        // at startup), so "ask" is always advertised. If a `--no-llm` mode is
-        // ever added, drop "ask" from `capabilities` accordingly — the addon
-        // already gates on it.
         version: VERSION.to_string(),
         capabilities,
     }

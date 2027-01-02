@@ -275,17 +275,17 @@ return function (root, { source, host = {}, onview = () => {} }) {
   const canAsk = () => source.ask && !chatDown() && !searchDown();
   function answer(q) {
     const A = S.asked && S.asked.q === q ? S.asked : null, name = t => `<button class="link" data-act="topic" data-name="${esc(t)}" data-k="at-${esc(t)}">${esc(t)}</button>`;
-    if (!A) return canAsk() && !picksFor(q).q ? '<div class="fsq-ask"><button class="btn" data-act="ask" data-k="ask">Ask your notes</button><span>or press Enter</span></div>' : '';
+    if (!A) return canAsk() && !picksFor(q).q ? '<div class="fsq-ask"><button class="btn" data-act="ask" data-k="ask">Find what fits</button><span>or press Enter</span></div>' : '';
     const head = (title, n) => `<h3 class="fsq-h"><span>${title}</span><small aria-live="polite">${n}</small></h3>`;
     if (A.busy) return head(A.topic ? `From the page ${name(A.topic)}` : 'From your topic pages', '<span class="fsq-look">Reading…</span>') + `<p class="fsq-end in">${job() ? 'The chat model is also writing a page, so this can take a minute.' : 'This takes 5 to 10 seconds.'}</p>`;
     const r = A.r, by = new Map((r && r.list || []).map(n => [n.title, n])), rows = (L, k) => L.map((e, i) => entryRow(e, k + i, by, MAYBE)).join('');
     if (!r) return '<div class="fsq-say"><p><b>The chat model didn’t answer.</b></p><p class="soft">Press Enter to try again.</p></div>';
     const has = t => (S.topics || []).some(x => x.name === t && x.page), more = A.others.filter(t => t !== r.topic && has(t));
-    const also = more.length ? `<p class="fsq-end in">Ask another page: ${more.map(t => `<button class="link" data-act="ask" data-name="${esc(t)}" data-k="ask-${esc(t)}">${esc(t)}</button>`).join(' · ')}</p>` : '';
-    if (!r.topic) return '<div class="fsq-say"><p class="soft">None of your topics fits this question.</p></div>';
+    const also = more.length ? `<p class="fsq-end in">Look in another page: ${more.map(t => `<button class="link" data-act="ask" data-name="${esc(t)}" data-k="ask-${esc(t)}">${esc(t)}</button>`).join(' · ')}</p>` : '';
+    if (!r.topic) return '<div class="fsq-say"><p class="soft">None of your topics fits.</p></div>';
     if (!r.page) return `<div class="fsq-ask"><span>This looks like ${name(r.topic)}, which has no page yet.</span>${source.makePage ? `<button class="btn" data-act="write" data-name="${esc(r.topic)}" data-k="w-${esc(r.topic)}"${job() && job().page === r.topic || queue().includes(r.topic) ? ' disabled' : ''}>Make page</button>` : ''}</div>${also}`;
     const maybe = r.maybe.length ? section('Maybe', MAYBE, 'am', r.maybe.length, () => rows(r.maybe, 'am')) : '';
-    return `<div class="fsq-ans">${head(`From the page ${name(r.topic)}`, r.entries.length || '')}${r.entries.length ? rows(r.entries, 'a') : '<p class="fsq-end in">Nothing on this page fits the question.</p>'}${maybe}${also}</div>`;
+    return `<div class="fsq-ans">${head(`From the page ${name(r.topic)}`, r.entries.length || '')}${r.entries.length ? rows(r.entries, 'a') : '<p class="fsq-end in">Nothing on this page fits.</p>'}${maybe}${also}</div>`;
   }
 
   /* The notes of a topic that no entry of its page mentions. */

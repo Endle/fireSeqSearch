@@ -387,8 +387,8 @@ pub(crate) fn walk_notebook_at(
 
 /// Namespace (Logseq) / top-level folder (Obsidian) holding pages that an LLM
 /// generated *from* the user's notes. Never indexed: those pages would
-/// otherwise come back as retrieval hits and `/ask` sources, so the model would
-/// end up citing its own output as if the user had written it.
+/// otherwise come back as search results, and from there as the model's picks, as if
+/// the user had written them.
 pub const KB_NAMESPACE: &str = "fireSeqSearchKnowledgeBase";
 
 /// Is this file or directory name `KB_NAMESPACE` itself, or a page below it?

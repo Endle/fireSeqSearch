@@ -13,7 +13,7 @@ import socketserver
 import sys
 from http.server import BaseHTTPRequestHandler
 
-ANSWER = "It is in your notes [1]."
+ANSWER = "YES: 1\nMAYBE: none"
 
 
 def argument(name):
@@ -32,10 +32,10 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def reply(self, body, kind="application/json"):
+    def reply(self, body):
         body = body.encode()
         self.send_response(200)
-        self.send_header("Content-Type", kind)
+        self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -50,9 +50,6 @@ class Handler(BaseHTTPRequestHandler):
             assert "--embedding" in sys.argv
             texts = request["input"] if isinstance(request["input"], list) else [request["input"]]
             self.reply(json.dumps({"data": [{"index": i, "embedding": embedding(t)} for i, t in enumerate(texts)]}))
-        elif request.get("stream"):
-            delta = json.dumps({"choices": [{"index": 0, "delta": {"content": ANSWER}}]})
-            self.reply(f"data: {delta}\n\ndata: [DONE]\n\n", "text/event-stream")
         else:
             message = {"role": "assistant", "content": ANSWER}
             self.reply(json.dumps({"choices": [{"index": 0, "message": message, "finish_reason": "stop"}]}))

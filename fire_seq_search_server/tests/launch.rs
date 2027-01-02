@@ -1,5 +1,5 @@
 //! Starts the real server program, as a user would: it launches both models, indexes the
-//! notes, answers a search and `/ask`, and takes the models down with it when it stops.
+//! notes, answers a search and picks from it, and takes the models down with it when it stops.
 //!
 //! `stand_in_llama_server.py` plays the models, so this needs Python 3 but no download, and
 //! takes seconds. Whether real models work is for `live-llm.yml` to find out.
@@ -108,10 +108,10 @@ async fn an_obsidian_vault_is_indexed_and_answers() {
     let uri = hits[0]["logseq_uri"].as_str().unwrap();
     assert!(uri.ends_with("vault=astro-wiki-lite&file=E.%20ISM%20%26%20Emission%2FCompton%20Scattering"), "{uri}");
 
-    let ask = reqwest::Client::new().post(format!("http://{}/ask", server.address));
-    let answer = ask.json(&json!({"question": "What is Compton scattering?"})).send().await.unwrap().text().await.unwrap();
-    assert!(answer.contains("It is in your notes [1]."), "{answer}");
-    assert!(answer.contains("event: done"), "{answer}");
+    // The chat model picks by number, and its stand-in always says 1.
+    let pick = reqwest::Client::new().post(format!("http://{}/pick", server.address));
+    let picks: Value = pick.json(&json!({"question": "inelastic scattering of a photon"})).send().await.unwrap().json().await.unwrap();
+    assert_eq!(picks["yes"][0]["title"], "Compton Scattering", "{picks}");
     server.stop();
 }
 

@@ -205,8 +205,8 @@ fn build_command(
                 .arg("-b").arg("8192")
                 .arg("-c").arg("8192");
         } else {
-            // Each /ask packs K=8 pages, routinely 3000+ prompt tokens, and
-            // two can run at once; knowledge-base prompts are similarly large.
+            // Prompts about a page or 60 search results routinely have 3000+ tokens,
+            // and two can run at once.
             // 8192 was fine for the old 7B but the 9B default has a larger
             // per-token KV footprint, and two concurrent prompts overflowed the
             // shared cache. 16384 gives both slots room; users on tight VRAM can
@@ -234,7 +234,7 @@ fn build_command(
                 .arg("-c").arg("8192");
         } else {
             // See note above: chat backend needs a bigger context for
-            // concurrent `/ask` prompts on the 9B default.
+            // two prompts at once on the 9B default.
             c.arg("-c").arg("16384")
                 // See --jinja note in the llamafile branch above.
                 .arg("--jinja");

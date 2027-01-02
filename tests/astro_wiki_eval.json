@@ -61,10 +61,7 @@
       "expect": ["Detection Methods", "Exoplanets - General"],
       "max_rank": 3,
       "_note": "paraphrase; the page title shares no words with the query"
-    }
-  },
-
-  "ask": {
+    },
     "what is the maximum mass of a white dwarf?": ["Chandrasekhar Limit"],
     "what is compton scattering?": ["Compton Scattering"],
     "how far from the sun is the oort cloud?": ["Oort Cloud"]

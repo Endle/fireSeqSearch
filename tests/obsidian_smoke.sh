@@ -15,7 +15,7 @@
 # VAULT-AGNOSTIC too: the corpus comes in via env from a part-0 provisioner
 # (vault_lite.sh or vault_full.sh). If that provisioner also hands over an eval
 # set (FSQ_EVAL_SET — only the full vault has one), this script additionally
-# grades *ranking* and */ask answers* against it via eval_retrieval.py. Those
+# grades *ranking* against it via eval_retrieval.py. Those
 # checks are meaningless on a 2-note fixture, which is why they're conditional
 # rather than always-on.
 #
@@ -27,7 +27,7 @@
 # Vault env (defaults to the committed lite fixture if unset):
 #   FSQ_VAULT          path to the Obsidian vault
 #   FSQ_NOTEBOOK_NAME  vault name for obsidian://open URIs
-#   FSQ_EVAL_SET       JSON gold set; empty/unset = skip the ranking + /ask grading
+#   FSQ_EVAL_SET       JSON gold set; empty/unset = skip the ranking grading
 #
 # Usage:  CHAT_ENDPOINT=… CHAT_FLAVOUR=… CHAT_MODEL_NAME=… bash tests/obsidian_smoke.sh [query]
 # (normally invoked by tests/run_smoke.sh, which starts the chat + vault first.)
@@ -72,7 +72,7 @@ print_report() {
   fi
   if [ -n "$eval_out" ]; then
     echo
-    echo "===== GOLD (ranking + /ask against $(basename "$EVAL_SET")) ====="
+    echo "===== GOLD (ranking against $(basename "$EVAL_SET")) ====="
     echo "$eval_out"
   fi
   echo
@@ -268,20 +268,19 @@ if [ "$nhits" -ge 1 ] 2>/dev/null; then
   fi
 fi
 
-# ---- 8.5 gold set: ranking + /ask answers (full vault only) ------------------
+# ---- 8.5 gold set: ranking (full vault only) ------------------
 # The lite fixture has 2 notes, so "is the top hit the right one?" is vacuous
 # there — it's the only note that matches. On the full AstroWiki vault the gold
 # set pits each query against real near-misses (Compton vs. Inverse-Compton,
-# Oort Cloud vs. Oort Constants) and asks /ask questions with known answers, so
-# score priority and answer grounding become falsifiable. eval_retrieval.py does
+# Oort Cloud vs. Oort Constants), so score priority becomes falsifiable. eval_retrieval.py does
 # the grading; we only translate its exit code into a check.
 if [ -n "$EVAL_SET" ] && [ "$complete" != 1 ]; then
   # Grading a half-built index is worse than not grading: every gold query
   # "fails" because its page simply isn't in the index yet, which reads like a
   # ranking regression. Refuse rather than lie.
-  warn "gold" "index incomplete ($idx_notes/$found) — ranking + /ask NOT graded (raise FSQ_INDEX_WAIT)"
+  warn "gold" "index incomplete ($idx_notes/$found) — ranking NOT graded (raise FSQ_INDEX_WAIT)"
 elif [ -n "$EVAL_SET" ] && [ -f "$EVAL_SET" ]; then
-  echo "[smoke] grading ranking + /ask against $(basename "$EVAL_SET") ..."
+  echo "[smoke] grading ranking against $(basename "$EVAL_SET") ..."
   eval_out="$(python3 "$SCRIPT_DIR/eval_retrieval.py" --set "$EVAL_SET" --base "$BASE" 2>&1)"
   eval_rc=$?
   rank_warns="$(echo "$eval_out" | grep -c '^  WARN' || true)"
@@ -295,7 +294,7 @@ elif [ -n "$EVAL_SET" ] && [ -f "$EVAL_SET" ]; then
 elif [ -n "$EVAL_SET" ]; then
   warn "gold" "eval set not found: $EVAL_SET"
 else
-  warn "gold" "no eval set for this vault — ranking and /ask answers NOT graded (use the full vault)"
+  warn "gold" "no eval set for this vault — ranking NOT graded (use the full vault)"
 fi
 
 # ---- 9. log scan -------------------------------------------------------------

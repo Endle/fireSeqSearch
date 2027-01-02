@@ -1,28 +1,25 @@
 # fireSeqSearch
 
-Local search server + browser extension that appends hits from your
-Logseq/Obsidian notebook to Google search results. Architecture is **LLM-first**:
+Local search server + side panels for Logseq and Obsidian. Architecture is **LLM-first**:
 dense semantic retrieval over the user's notes, plus LLM-written pages that serve
 as an entry point to them. Search itself needs no chat model.
+
+**The goal is to lead to the right page or note, not to answer.** The user wrote the notes,
+so finding them is enough.
 
 ## Surface area
 
 - `/query/:term` — semantic search, sub-second. Returns ranked `PageHit`s
   (`title`, `logseq_uri`, `score`, `chunk_id`, `top_snippet`).
-- `POST /ask` — deliberate Q&A. Body `{question, k?}`; SSE `meta` (sources +
-  `confidence`) → `delta*` → `done` (`{cited, invalid, chars, answered,
-  confidence}`) or `error`. Cited `[N]` markers validated against the retrieved
-  set; anything invented lands in `done.invalid`.
 - `POST /pick` — body `{question}`: `{yes, maybe}`, both lists of `PageHit`, which the chat model
   picks from the best 60 notes of the search. Takes 4 to 10 s, needs no generated page.
 - `POST /reindex` — manual rescan trigger.
-- `/server_info` — config + indexer counts + version +
-  capabilities. The addon gates its UI on `capabilities`, never on the version.
+- `/server_info` — config + indexer counts + version + capabilities. The plugins only use it to
+  tell an old server from none.
 - `GET /status` — everything the Logseq control panel shows, in one call: both
-  models (`up`/`down`/`unknown`), indexer, knowledge base. Advertised as the `status` capability. `/server_info`
-  stays the small, stable answer for the addon.
+  models (`up`/`down`/`unknown`), indexer, knowledge base. Advertised as the `status` capability.
 - `/query` hits also carry `near`: `false` for a weak match. A search that fails is still
-  `[]` with `200`, as the addon expects.
+  `[]` with `200`; the plugins then look at `/status`.
 - `POST /kb/generate` — body `{"page":"Topic"}`, or the name of a topic on that page
   for a page of its own (`404` if there is no such topic), with
   `"start_over":true` to forget the model's earlier answers about it. Starts a
@@ -37,8 +34,7 @@ as an entry point to them. Search itself needs no chat model.
   `{topic, page, entries, maybe, list, others}`. `page` is `null` if the topic has none. Takes as long
   as the model reads, 3 to 10 s, and a request goes in between two of a page being written.
   Both Logseq and Obsidian advertise the `kb` capability.
-- `POST /highlight` — dormant; kept as scaffolding for a future "explain this
-  card" action.
+- `POST /highlight` — dormant, nothing uses it.
 
 ## Locked decisions — don't relitigate without strong evidence
 
@@ -54,7 +50,7 @@ as an entry point to them. Search itself needs no chat model.
 - **Ranking:** a note ranks by its best chunk: reciprocal rank fusion of the dense
   ranking and the word search (`word_search.rs`, BM25 over pairs of characters for Chinese).
   The word search reads all text each time, so there is no second index. The fused
-  `score` only knows ranks; how good a match is (`/ask`'s `confidence`) comes from the
+  `score` only knows ranks; how good a match is (`near`) comes from the
   cosine `similarity`.
 - **A word match counts by its `share`**, the part of the question that the chunk has. Measured
   2027-01-01 on the author's notebook (278 searches, 71 pages; right page in the top 5 for
@@ -109,7 +105,7 @@ as an entry point to them. Search itself needs no chat model.
 - **Obsidian:** recursive walk over the vault; skips any dot-prefixed
   directory (`.obsidian/`, `.git/`, `.stversions/`, …) and `trash/`.
 - **Both:** the `fireSeqSearchKnowledgeBase` namespace (`KB_NAMESPACE`) is never
-  indexed. It holds LLM-generated pages; indexing them would let `/ask` cite
+  indexed. It holds LLM-generated pages; indexing them would show
   the model's own output as the user's notes.
 
 ### URI generation
@@ -136,7 +132,7 @@ as an entry point to them. Search itself needs no chat model.
   `~/.cache/fire_seq_search` and spawns it. The `.llamafile` extension is what
   switches `process.rs` into llamafile mode (no `--model` arg). An explicit
   `--embed-model PATH` overrides; bump all three pin constants together.
-- **One chat backend, shared between `/ask` and the generated pages.** Deliberate —
+- **One chat backend, shared between picking and the generated pages.** Deliberate —
   one process to warm, one set of args to tune. If quality demands more, the
   lever is `--chat-endpoint` pointed at a bigger server, which upgrades both
   paths at once. Don't fork the chat path.
@@ -282,7 +278,7 @@ as an entry point to them. Search itself needs no chat model.
   user's task queries.
 - **A question goes against a page** (`questions.rs`), the author's idea. The model sees all entries
   with numbers and answers with numbers, so it can't make anything up, and a list with links is
-  what `/ask` lacked: that missed notes and explained things out of the model's own knowledge.
+  what the old `/ask` lacked: that missed notes and explained things out of the model's own knowledge.
   The topic comes from the notes that the search finds (right in 85 of 100 searches, 18 of 18 broad
   questions within two). Asked for the topic by name, the model was right in 64.
   Two lines, YES and MAYBE: with one line it always filled up the 40 that it may name.
@@ -317,22 +313,25 @@ as an entry point to them. Search itself needs no chat model.
 - **Vector database** (Qdrant, Chroma). SQLite + in-memory Vec is enough.
 - **Filesystem-watching** (notify, inotify). 10-min periodic + `/reindex`
   covers the use case.
-- **Server-side HTML rendering** of results. The browser extension renders.
+- **Server-side HTML rendering** of results. The panel renders.
 - **tantivy, or a stored word index.** The word search reads 2 MB of text in well under 0.1 s.
 - **Per-chunk LLM context blurbs** (Anthropic-style contextual retrieval).
   Most notes are a single chunk already, and page summaries made ranking worse.
 - **Late chunking** (Jina). Requires per-token hidden states that
   llama-server's `/v1/embeddings` doesn't expose.
-- **Forking the chat path** into separate models for `/ask` and generated pages.
+- **Forking the chat path** into separate models for picking and generated pages.
+- **Written answers.** `/ask` was removed 2027-01-02, for 2.0: 4 of 14 of its answers said that there is no such
+  note though there was. The author thinks it is too hard for a 35B model, and not needed. So no guide with
+  example questions either.
+- **A browser extension.** `fireSeqSearch_addon` was deleted 2027-01-02. There is no automatic update, so
+  breaking changes between 1.0.1 and 2.0 are fine.
 
 ## Where things live
 
 - Indexer + chunker + store: `fire_seq_search_server/src/indexer/`
 - Questions to the topic pages, and picking from the search: `fire_seq_search_server/src/knowledge_base/questions.rs`
 - Query path: `fire_seq_search_server/src/semantic_query.rs`, `word_search.rs`
-- /ask: `fire_seq_search_server/src/http_client/ask.rs`
 - URI generation: `fire_seq_search_server/src/post_query/`
-- Browser extension: `fireSeqSearch_addon/main.js`
 - Knowledge base: `fire_seq_search_server/src/knowledge_base/`
 - `/status`: `fire_seq_search_server/src/http_client/status.rs`
 - Side panels share `fireSeqSearch_logseq/panel.js` and `panel.css` from the
@@ -379,19 +378,16 @@ as an entry point to them. Search itself needs no chat model.
     with 2 notes there is nothing to outrank, so it says nothing about ranking.
   - **full** — the real `AstroWiki_2.0` vault (~366 notes), cloned + cached under
     `~/.cache/fire_seq_search`, pinned to the revision `tests/astro_wiki_eval.json`
-    was tuned against. The **only** mode that can grade score priority and `/ask`
-    answers: every gold query has a near-miss neighbour in the corpus (Compton vs.
+    was tuned against. The **only** mode that can grade score
+    priority: every gold query has a near-miss neighbour in the corpus (Compton vs.
     Inverse-Compton, Oort Cloud vs. Oort Constants). Grading runs through
     `tests/eval_retrieval.py --set`; a right-page-but-outranked result is a WARN,
     a right-page-missing result is a FAIL.
 
   `.claude/agents/obsidian-smoke.md` drives both and judges snippet
   *quality* — the part the script can't assert.
-- **/ask smoke:** `.claude/agents/ask-smoke.md`
 - **Eval regression set:** `tests/eval_retrieval.py` (built-in set = the author's
   Logseq corpus; `--set FILE --base URL` runs a portable set, e.g.
   `tests/astro_wiki_eval.json` for the Obsidian full smoke)
-- **Manual HTTP clients** (both take a live server on `127.0.0.1:3030`):
-  `tests/test_endpoints.py <query>` renders `/query` hits, `--ask <q>` traces the
-  `/ask` SSE stream; `tests/test_ask.py [<q>]` asserts the `/ask` wire contract
-  and server-side invariants, exiting non-zero on any failure.
+- **Manual HTTP client** for a live server on `127.0.0.1:3030`: `tests/test_endpoints.py <query>`
+  renders `/query` hits.

@@ -13,7 +13,7 @@ name: Live LLM Backends
 #     change fails here even though every unit test passes.
 #     Then the whole server with it, started as a user would: tests/obsidian_smoke.sh
 #     indexes and searches a small vault. Only the chat model is a stand-in.
-#   ollama-live — the OpenAI-compat wire format (embedding, chat, streaming chat,
+#   ollama-live — the OpenAI-compat wire format (embedding, chat,
 #     the LlmFlavor::Ollama shim) against a real Ollama server.
 
 on:

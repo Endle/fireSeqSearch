@@ -36,7 +36,7 @@ pkill -f "$LLAMA_BIN" 2>/dev/null && sleep 1
 
 log "starting $(basename "$LLAMA_BIN") on :$PORT (model $(basename "$MODEL"))"
 # -c / --jinja / -ngl mirror what fireSeqSearch would spawn itself: a big context
-# for concurrent /ask prompts, --jinja so enable_thinking=false is honoured,
+# for two prompts at once, --jinja so enable_thinking=false is honoured,
 # and Metal offload.
 "$LLAMA_BIN" --model "$MODEL" --port "$PORT" -c 16384 --jinja -ngl 99 > "$LOG" 2>&1 &
 echo $! > "$PIDFILE"

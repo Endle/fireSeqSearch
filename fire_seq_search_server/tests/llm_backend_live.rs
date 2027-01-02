@@ -92,31 +92,3 @@ async fn chat_returns_text() {
 
     assert!(!answer.trim().is_empty(), "chat returned empty text");
 }
-
-#[tokio::test]
-async fn chat_stream_yields_deltas() {
-    use futures::StreamExt;
-
-    let Some(url) = endpoint() else {
-        eprintln!("skipping chat_stream_yields_deltas: FIRE_SEQ_LIVE_OLLAMA not set");
-        return;
-    };
-    let backend = launch(&url).await;
-
-    let mut rx = backend
-        .chat_stream(vec![Message {
-            role: "user".to_string(),
-            content: "Count to three.".to_string(),
-        }])
-        .await
-        .expect("open chat stream");
-
-    let mut assembled = String::new();
-    while let Some(item) = rx.next().await {
-        assembled.push_str(&item.expect("stream delta"));
-    }
-    assert!(
-        !assembled.trim().is_empty(),
-        "stream produced no content deltas"
-    );
-}

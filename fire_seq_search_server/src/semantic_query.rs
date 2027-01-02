@@ -34,9 +34,8 @@ const TITLE_BONUS: f32 = 2.0 / RRF_K;
 /// The notes of an ordinary search.
 pub const SEARCH_HITS: usize = 10;
 
-/// From this similarity on, the best match is probably about the question; below it
-/// we treat the source set as "loosely related" and switch to the low-confidence
-/// answer mode of `/ask`. Measured with bge-m3 on the author's notebook:
+/// From this similarity on, a match is probably about the question; the hits below it are
+/// marked as weak (`near`). Measured with bge-m3 on the author's notebook:
 /// 43 of 45 questions about the notes reach 0.54 and 41 reach 0.56, against 5 and 1
 /// of 24 questions about things that aren't in them. The fused `score` can't tell
 /// these apart: some note always ranks first.

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Boot the server against a Logseq notebook, for manual poking and for the
-# smoke agents (.claude/agents/{fsq-smoke,ask-smoke,strip-audit}.md).
+# smoke agents (.claude/agents/{fsq-smoke,strip-audit}.md).
 # Obsidian's equivalent is tests/run_smoke.sh, which is scripted end-to-end.
 #
 # Usage:  bash tests/run_logseq.sh
