@@ -275,6 +275,13 @@ as an entry point to them. Search itself needs no chat model.
   The topic comes from the notes that the search finds (right in 85 of 100 searches, 18 of 18 broad
   questions within two). Asked for the topic by name, the model was right in 64.
   Two lines, YES and MAYBE: with one line it always filled up the 40 that it may name.
+  Measured 2027-01-01 with 18 broad questions, each note judged on its own (found / right, at 19 or 20
+  notes): the search 43/58%, a page 52/74%, the model picking from the texts of 60 search results, without
+  any page, 52/71%. The two find different notes: asked separately and put together 73/68% with 28 notes,
+  against 58/52% for 30 of the search. Both in one prompt is worse than either (39%). For one certain note, the
+  picks bring it to the top 5 in 84% of 96 searches instead of 69%. The picks aren't built yet.
+  Most notes that a page misses do have an entry, which doesn't say what was asked. Adding the
+  sub-topic or the name of its page to each entry didn't help.
 - **Tried and dropped** (2026-12-31, author's notebook): PageRank instead of counting
   notes (diary days link out and nothing links back, so it lifts one-off labels); only
   sorting notes that contain a label's name (loses 42% of them); frequent words as
