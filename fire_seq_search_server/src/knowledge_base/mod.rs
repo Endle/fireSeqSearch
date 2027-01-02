@@ -265,6 +265,15 @@ impl KbJob {
     fn written_file(&self, name: &str) -> PathBuf {
         self.written_dir.join(format!("{}.md", file_stem(name)))
     }
+
+    /// What `page` was before the user edited it. `None` if that isn't known: the copy is gone,
+    /// or it is of another run, as when the page was written on another computer, or for
+    /// another notebook of the same name. Next to such a copy, everything looks like an edit.
+    fn original(&self, name: &str, page: &str) -> Option<String> {
+        let copy = std::fs::read_to_string(self.written_file(name)).ok()?;
+        let run = property(page, UPDATED)?;
+        (property(&copy, UPDATED) == Some(run)).then_some(copy)
+    }
 }
 
 /// When a file was changed, in nanoseconds: the panel asks for a page right after a run.
@@ -296,14 +305,14 @@ pub fn topic(app: &AppState, job: &KbJob, name: &str, sub: Option<&str>) -> Resu
     let pages = Pages::for_app(app);
     let page = pages.file(name).filter(|_| !name.eq_ignore_ascii_case(KbPage::Topic.name())).and_then(|path| {
         let text = std::fs::read_to_string(&path).ok()?;
-        let written = property(&text, "fsq-updated").and_then(|t| t.get(..10)).map(str::to_string);
+        let written = property(&text, UPDATED).and_then(|t| t.get(..10)).map(str::to_string);
         let changed = || {
             let time = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;
             Some(jiff::Zoned::try_from(time).ok()?.strftime("%Y-%m-%d").to_string())
         };
         Some(PageText {
             written: written.or_else(changed)?,
-            original: std::fs::read_to_string(job.written_file(name)).ok(),
+            original: job.original(name, &text),
             ours: pages.owns(&text, ENTRIES),
             text,
         })
@@ -428,14 +437,12 @@ async fn generate(app: Arc<AppState>, job: Arc<KbJob>, page: KbPage, start_over:
                 return Err(format!("nothing about {topic} was found in its notes, so there is no page"));
             }
             // Read now and not before the questions, which take minutes.
-            let read = |path: Option<PathBuf>| std::fs::read_to_string(path?).ok();
-            let (now, own) = match (read(Some(job.written_file(topic))), read(pages.file(topic))) {
-                (Some(base), Some(yours)) => {
-                    let edits = Edits::find(&base, &yours, pages.obsidian);
-                    (page.finish(edits.merge(&page.body, anew)), pages.own_properties(&yours))
-                }
-                _ => (page.finish(page.body.clone()), Vec::new()),
+            let yours = pages.file(topic).and_then(|path| std::fs::read_to_string(path).ok());
+            let now = match yours.as_ref().and_then(|yours| Some((job.original(topic, yours)?, yours))) {
+                Some((base, yours)) => page.finish(Edits::find(&base, yours, pages.obsidian).merge(&page.body, anew)),
+                None => page.finish(page.body.clone()),
             };
+            let own = yours.map_or(Vec::new(), |yours| pages.own_properties(&yours));
             let properties = format!("{ENTRIES}:: {}\nfsq-notes:: {} of {}", now.entries, now.reached, now.notes);
             (properties, own, now.body, ours.body)
         }
@@ -463,6 +470,8 @@ async fn generate(app: Arc<AppState>, job: Arc<KbJob>, page: KbPage, start_over:
 
 /// Only on a topic's page: how many entries it has.
 const ENTRIES: &str = "fsq-entries";
+/// When the server wrote a page. Its copy in `written_dir` has the same.
+const UPDATED: &str = "fsq-updated";
 
 /// Local time to the second, so two runs on one day can be told apart.
 fn timestamp(t: &jiff::Zoned) -> String {
@@ -604,7 +613,7 @@ impl<'a> Pages<'a> {
         let text = std::fs::read_to_string(&path).ok()?;
         Some(PageInfo {
             page: page.clone(),
-            updated: property(&text, "fsq-updated").map(str::to_string),
+            updated: property(&text, UPDATED).map(str::to_string),
             topics: property(&text, "fsq-topics").and_then(|n| n.parse().ok()),
             entries: property(&text, ENTRIES).and_then(|n| n.parse().ok()),
             notes: property(&text, "fsq-notes").map(str::to_string),
@@ -777,6 +786,22 @@ mod tests {
         }
         assert_eq!(job.find("Games", "another model"), None);
         assert_eq!(serde_json::to_string(&KbPage::Of("Games".to_string())).unwrap(), "\"Games\"");
+    }
+
+    #[test]
+    fn a_page_is_only_compared_with_the_copy_of_its_own_run() {
+        let d = tempfile::tempdir().unwrap();
+        let job = KbJob::new(&d.path().join("notes.sqlite"));
+        let run = |second: u32, body: &str| format!("fsq-generated:: true\nfsq-updated:: 2027-01-01 10:00:0{second}\n\n- {body}\n");
+        assert_eq!(job.original("Tea", &run(1, "mine")), None, "no copy");
+        std::fs::create_dir_all(&job.written_dir).unwrap();
+        std::fs::write(job.written_file("Tea"), run(1, "tea")).unwrap();
+        assert_eq!(job.original("Tea", &run(1, "mine")), Some(run(1, "tea")));
+        assert_eq!(job.original("Tea", &run(2, "mine")), None, "written by another server");
+        assert_eq!(job.original("Tea", "- mine\n"), None);
+        // Obsidian may drop the quotes when the user edits the properties.
+        std::fs::write(job.written_file("Tea"), "---\nfsq-updated: \"2027-01-01 10:00:01\"\n---\n").unwrap();
+        assert!(job.original("Tea", "---\nmine: 1\nfsq-updated: 2027-01-01 10:00:01\n---\n").is_some());
     }
 
     #[test]

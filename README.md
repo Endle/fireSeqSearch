@@ -153,7 +153,9 @@ back to?", work best if the topic has a page. Without one you still get the pick
 
 **Correct a topic's page as you like, your changes stay** when it is written again:
 entries you deleted don't come back, and what you reworded, moved, renamed or added is kept,
-as are the properties you gave the page. A note whose entry you deleted is still listed in
+as are the properties you gave the page. For that the server keeps a copy of each page next to
+its database. If the copy is gone, or the page was written on another computer, the panel asks
+before it replaces the page. A note whose entry you deleted is still listed in
 the panel. Without the plugin:
 
 ```bash

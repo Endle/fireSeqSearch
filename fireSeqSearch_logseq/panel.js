@@ -12,7 +12,7 @@
                           list: pages first, the topic's own before others, then days, newest first
                           repeated: its entries say the same again and again, so it opens folded
                           fresh: notes added since it was written. edited: lines changed by hand.
-                          keeps_edits: they stay when it is written again. If not, the panel asks first
+                          keeps_edits: they stay when it is written again. If not, edited isn't known, and the panel asks first
                           title: the page in Logseq. It opens when the topic is clicked
                           fixed: why it can't be written again, if it can't
                           failed (next to page): why the last run for it failed
@@ -256,9 +256,9 @@ return function (root, { source, host = {}, onview = () => {} }) {
     if (queue().includes(T.name)) return `<div class="fsq-pb"><p><b>Waiting to be written</b></p><p class="soft">${m ? isList(m) ? 'The chat model is making the topic list first.' : `The chat model is writing ${esc(m.page)} first.` : chatDown() ? 'It starts when the chat model is back.' : 'It starts in a moment.'}</p></div>`;
     if (T.failed) return `<div class="fsq-pb"><p><b>The page wasn’t written.</b> ${esc(T.failed)}</p><p class="soft">${P ? 'The old page is unchanged.' : 'Nothing was changed.'}</p><div class="two">${write('Try again')}</div></div>`;
     if (!P) return `<div class="fsq-pb row"><p>${ICON.page}No page yet</p>${write('Make page')}${chatDown() && source.makePage ? `<p class="in">The chat model isn’t connected. ${fix}</p>` : ''}</div>`;
-    if (S.sure) return `<div class="fsq-pb"><p><b>Replace the ${plural(P.edited, 'line')} you edited?</b> The old text is saved outside the notebook.</p><div class="two"><button class="btn main" data-act="replace" data-name="${k}" data-k="replace">Replace my edits</button><button class="btn" data-act="keep" data-k="keep">Keep them</button></div></div>`;
+    if (S.sure) return `<div class="fsq-pb"><p><b>Replace this page?</b> If you edited it, your changes can’t be kept: this server has no copy of the page to compare it with. The old text is saved outside the notebook.</p><div class="two"><button class="btn main" data-act="replace" data-name="${k}" data-k="replace">Replace it</button><button class="btn" data-act="keep" data-k="keep">Keep it</button></div></div>`;
     const left = rest(T).length, when = P.written === today() ? 'today' : `${MONTHS[+P.written.slice(5, 7) - 1]} ${+P.written.slice(8)}, ${P.written.slice(0, 4)}`;
-    return `<div class="fsq-pb row made"><p>${ICON.page}<span>Written ${when}<br><b>${P.fresh ? plural(P.fresh, 'new note') + ' since' : 'Up to date'}</b>${P.edited ? `<br><small>You edited ${plural(P.edited, 'line')}${P.keeps_edits ? ', kept when it is written again' : ''}</small>` : ''}${P.fixed ? `<br><small>${esc(P.fixed)}</small>` : ''}${left ? `<br><button class="link" data-act="rest" data-k="rest">${plural(left, 'note')} not on the page</button>` : ''}</span></p>${write('Regenerate')}${chatDown() && source.makePage && !P.fixed ? `<p class="in">The chat model isn’t connected. ${fix}</p>` : ''}</div>`;
+    return `<div class="fsq-pb row made"><p>${ICON.page}<span>Written ${when}<br><b>${P.fresh ? plural(P.fresh, 'new note') + ' since' : 'Up to date'}</b>${P.edited ? `<br><small>You edited ${plural(P.edited, 'line')}, kept when it is written again</small>` : ''}${P.fixed ? `<br><small>${esc(P.fixed)}</small>` : ''}${left ? `<br><button class="link" data-act="rest" data-k="rest">${plural(left, 'note')} not on the page</button>` : ''}</span></p>${write('Regenerate')}${chatDown() && source.makePage && !P.fixed ? `<p class="in">The chat model isn’t connected. ${fix}</p>` : ''}</div>`;
   }
 
   /* The notes of a search. Their keys are titles, so that a note keeps the focus when the chat model changes the order. */
@@ -444,7 +444,7 @@ return function (root, { source, host = {}, onview = () => {} }) {
     open(b, e) { openNote(b.dataset.t, e.shiftKey, b.dataset.k); },
     group(b) { const id = b.dataset.id; S.groups.has(id) ? S.groups.delete(id) : S.groups.add(id); render(); },
     fold(b) { const id = b.dataset.id; S.folded.has(id) ? S.folded.delete(id) : S.folded.add(id); render(); if (host.remember) host.remember([...S.folded].filter(x => x.startsWith('home|'))); },
-    write(b) { const T = S.view === 'topic' && S.topic; if (T && T.page && T.page.edited && !T.page.keeps_edits) { S.sure = true; render(); const e = main.querySelector('[data-k=keep]'); if (e) e.focus(); } else write(b.dataset.name); },
+    write(b) { const T = S.view === 'topic' && S.topic; if (T && T.page && !T.page.keeps_edits) { S.sure = true; render(); const e = main.querySelector('[data-k=keep]'); if (e) e.focus(); } else write(b.dataset.name); },
     replace(b) { write(b.dataset.name); }, keep() { S.sure = false; render(); },
     openpage(b, e) { showPage(e.shiftKey); },
     rest() { S.folded.delete(S.topic.name + '|rest'); render(); const e = [...main.querySelectorAll('.fsq-sec button')].pop(), sc = scroller(); if (e) { focus(e); sc.scrollTop = e.closest('section').offsetTop; } },

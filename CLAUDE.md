@@ -184,6 +184,9 @@ as an entry point to them. Search itself needs no chat model.
   Sections are followed by what is in them, if the user or the server names them anew.
   A heading that the user worded stays, also if the server has nothing for it any more.
   Read the page after the model has answered, not before: that takes minutes.
+  A copy only counts if its `fsq-updated` is that of the page (`KbJob::original`). It is in
+  `~/.cache`, so it can be gone, or from another computer or a notebook of the same name.
+  Without it the edits can't be told, and the panel asks before it replaces the page.
   Changing `edits.rs`? Try random edits on real pages in both forms, that found what the
   tests didn't: a part that both the user and the server had renamed was lost with all in it.
 - **Few entries for one note** (`combine`): at most 1 for an article or a paper by

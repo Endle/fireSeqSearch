@@ -65,9 +65,9 @@ pub struct PageView {
     pub written: String,
     /// Notes the topic got since then.
     pub fresh: usize,
-    /// Lines changed by hand, also before that.
+    /// Lines changed by hand, also before that. 0 if that can't be told.
     pub edited: usize,
-    /// They stay when it is written again.
+    /// They stay when it is written again. If not, it can't be told whether there are any.
     pub keeps_edits: bool,
     /// Why the server won't write it again, if it won't.
     pub fixed: Option<&'static str>,
@@ -93,7 +93,7 @@ pub struct Entry {
 pub struct PageText {
     pub text: String,
     pub written: String,
-    /// The page as the server would have it, without any edits. `None` for older pages.
+    /// The page as the server would have it, without any edits. `None` if that isn't known.
     pub original: Option<String>,
     /// Written in the form of `entries.rs`, so the server may replace it.
     pub ours: bool,
@@ -476,6 +476,10 @@ mod tests {
         // From an earlier version: what it left out can't be told from what is new.
         let old = of("fsq-sources:: 2\n- ## Walks\n\t- Park [[Jan 2nd, 2026]]\n", None).page.unwrap();
         assert!(old.fresh == 2 && old.edited == 0 && old.fixed.unwrap().contains("never replaced"));
+        // The server's copy is gone, so it can't say that nothing was edited.
+        let lost = PageText { ours: true, ..page(&edited, None).unwrap() };
+        let lost = snapshot().topic("Pet", Some(lost)).unwrap().page.unwrap();
+        assert!(!lost.keeps_edits && lost.fixed.is_none());
         // No longer a topic: the page is all there is.
         let gone = snapshot().topic("Old", page(&written, Some(&written))).unwrap();
         assert!(gone.page.unwrap().fixed.unwrap().contains("No longer"));
