@@ -12,12 +12,16 @@ use crate::indexer::store::ChunkDetail;
 const K1: f32 = 1.2;
 const B: f32 = 0.75;
 
+/// A question this long can be the beginning of a word, as people search while they type, and
+/// it is worth finding inside of one. A shorter one is in too many: "ai" is in "email".
+const PART_OF_A_WORD: usize = 4;
+
 #[derive(Debug, PartialEq)]
 pub struct WordMatch {
     pub chunk_id: i64,
     /// The question is the title of the note, or its last part, as in `Travel/Cruise`.
     pub is_title: bool,
-    /// The chunk has the question word for word.
+    /// The chunk has the question word for word, and not as the inside of other words.
     pub verbatim: bool,
     /// How much of the question is in the chunk, up to 1. A rare word is a bigger part of the
     /// question than a common one, and a word that no note has is the biggest. So a few
@@ -26,7 +30,8 @@ pub struct WordMatch {
 }
 
 /// Chunks with words of the question, best first. Those that have it word for word come
-/// before the others. That also finds words that aren't typed to their end yet.
+/// before the others. That also finds words that aren't typed to their end yet. Those that
+/// only have it inside of a word, like "book" in "facebook", come last.
 pub fn word_search(question: &str, chunks: &[ChunkDetail]) -> Vec<WordMatch> {
     let question = question.trim().to_lowercase();
     if !says_something(&question) {
@@ -42,6 +47,7 @@ pub fn word_search(question: &str, chunks: &[ChunkDetail]) -> Vec<WordMatch> {
         chunk_id: i64,
         is_title: bool,
         verbatim: f32,
+        inside: bool,
         counts: Vec<u32>,
         words: u32,
     }
@@ -63,9 +69,10 @@ pub fn word_search(question: &str, chunks: &[ChunkDetail]) -> Vec<WordMatch> {
             *n += u32::from(*count > 0);
         }
         let verbatim = verbatim_score(&question, &text);
-        if verbatim > 0.0 || counts.iter().any(|n| *n > 0) {
+        let inside = question.chars().count() >= PART_OF_A_WORD && text.contains(&question);
+        if verbatim > 0.0 || inside || counts.iter().any(|n| *n > 0) {
             let is_title = !title.is_empty() && has_title(&text, &title);
-            seen.push(Seen { chunk_id: c.id, is_title, verbatim, counts, words });
+            seen.push(Seen { chunk_id: c.id, is_title, verbatim, inside, counts, words });
         }
     }
 
@@ -83,7 +90,7 @@ pub fn word_search(question: &str, chunks: &[ChunkDetail]) -> Vec<WordMatch> {
                 share += weight / whole;
             }
             let verbatim = s.verbatim > 0.0;
-            let share = if verbatim { 1.0 } else { share };
+            let share = if verbatim || s.inside { 1.0 } else { share };
             (s.verbatim, score, WordMatch { chunk_id: s.chunk_id, is_title: s.is_title, verbatim, share })
         })
         .collect();
@@ -113,9 +120,16 @@ fn has_title(chunk: &str, title: &str) -> bool {
     spelled_out(line) == title || spelled_out(last) == title
 }
 
-/// How often `text` has the whole question, for its length. Both in lowercase.
+/// How often `text` has the whole question as words of its own, for its length. Both in lowercase.
 fn verbatim_score(question: &str, text: &str) -> f32 {
-    match text.matches(question).count() {
+    let in_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() && !without_spaces(c));
+    let starts = in_word(question.chars().next());
+    let ends = in_word(question.chars().next_back()) && question.chars().count() < PART_OF_A_WORD;
+    let alone = |at: usize| {
+        let (before, after) = (&text[..at], &text[at + question.len()..]);
+        !(starts && in_word(before.chars().next_back()) || ends && in_word(after.chars().next()))
+    };
+    match text.match_indices(question).filter(|(at, _)| alone(*at)).count() {
         0 => 0.0,
         n => (1.0 + n as f32).ln() / (1.0 + text.chars().count() as f32).ln(),
     }
@@ -212,6 +226,19 @@ mod tests {
     #[test]
     fn finds_an_unfinished_word() {
         assert_eq!(search("restau", &["A new restaurant", "Home"]), [(1, true, 1.0)]);
+    }
+
+    #[test]
+    fn a_short_word_is_not_found_inside_of_others() {
+        assert_eq!(search("AI", &["an email that said so", "about ai.", "买ai玩具"]).iter().map(|f| f.0).collect::<Vec<_>>(), [3, 2]);
+        assert!(search("go", &["a google account"]).is_empty());
+        assert_eq!(search("c++", &["learn c++20"]), [(1, true, 1.0)]);
+    }
+
+    #[test]
+    fn the_inside_of_a_word_comes_last() {
+        let found = search("rent", &["current", "the rent and a lot of other things to pay", "different"]);
+        assert_eq!(found, [(2, true, 1.0), (1, false, 1.0), (3, false, 1.0)]);
     }
 
     #[test]

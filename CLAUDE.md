@@ -66,6 +66,13 @@ as an entry point to them. Search itself needs no chat model.
 - **A note whose title is the question comes first.** In AstroWiki, without this rule, longer notes
   that repeat the words went past it. There, a part of a title or its words in another order
   find the page in 86% of searches, 59% before.
+- **The question inside of other words** doesn't count as found word for word: "ai" is in 1,165
+  of the author's 2,639 chunks and a word in 56. So a question of up to 3 characters has to be
+  a word of its own, and a longer one the beginning of a word; inside of one ("book" in
+  "facebook") it comes last. Measured 2027-01-02 with 60 words each: hits that have the word
+  went from 1.9 to 5.8 of 10 for 2 or 3 letters, and from 6.0 to 7.2 for 4 to 6. The 278
+  searches gave the same results. Send those one at a time: with several at once the
+  embeddings differ a little, and so does the order.
 - **No page summaries.** They used to be a third ranking signal and the text in the
   results. Measured 2026-12-31 on the author's notebook (211 searches, 71 pages):
   without them the right page is in the top 5 in 72% of searches instead of 64%.

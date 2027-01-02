@@ -106,10 +106,8 @@ pub async fn semantic_query(
     // ---- Word pass ----------------------------------------------------
     // Finds names and exact terms, which an embedding blurs.
     let all_chunks = store.get_all_chunks().map_err(|e| e.to_string())?;
-    let mut word_matches = word_search(term, &all_chunks);
-    word_matches.truncate(RANK_DEPTH);
-    let word_rank: HashMap<i64, (usize, &WordMatch)> =
-        word_matches.iter().enumerate().map(|(rank, m)| (m.chunk_id, (rank, m))).collect();
+    let word_matches = word_search(term, &all_chunks);
+    let word_rank = word_ranks(&word_matches);
     let id_to_detail: HashMap<i64, ChunkDetail> = all_chunks.into_iter().map(|c| (c.id, c)).collect();
 
     // ---- Per-chunk RRF, projected to per-note --------------------------
@@ -149,7 +147,7 @@ pub async fn semantic_query(
         dense_rank.len(),
         top_chunk_score,
         min_score,
-        word_matches.len(),
+        word_rank.len(),
         word_matches.first().map_or(0.0, |m| m.share),
         note_hits.len(),
     );
@@ -218,6 +216,13 @@ pub async fn semantic_query(
     }
 
     Ok(result)
+}
+
+/// The place of each of the first `RANK_DEPTH` chunks. Also of those with the question as their
+/// title, wherever they are: a long note that says a common word once is far down.
+fn word_ranks(matches: &[WordMatch]) -> HashMap<i64, (usize, &WordMatch)> {
+    let ranked = matches.iter().enumerate().filter(|(rank, m)| *rank < RANK_DEPTH || m.is_title);
+    ranked.map(|(rank, m)| (m.chunk_id, (rank, m))).collect()
 }
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -305,4 +310,21 @@ async fn select_snippets(
         best.extend(top.map(|(_, s)| (chunk_id, s.shown)));
     }
     Ok(best)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_note_with_the_question_as_its_title_keeps_its_rank() {
+        let chunk = |id: i64, text: String| ChunkDetail { id, note_id: id, text };
+        let mut chunks: Vec<ChunkDetail> = (1..=300).map(|id| chunk(id, format!("# Day {id}\n\n- travel plans"))).collect();
+        chunks.push(chunk(999, format!("# Travel\n\n- {}", "a long list of places ".repeat(50))));
+        let matches = word_search("travel", &chunks);
+        let ranks = word_ranks(&matches);
+        assert_eq!(ranks.len(), RANK_DEPTH + 1);
+        let (rank, found) = ranks[&999];
+        assert!(rank > RANK_DEPTH && found.is_title, "a long note is far down");
+    }
 }
