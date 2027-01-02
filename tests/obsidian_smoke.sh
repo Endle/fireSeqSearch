@@ -144,8 +144,10 @@ RUST_LOG="warn,fire_seq_search_server=info" RUST_BACKTRACE=1 \
 SERVER_PID=$!
 
 # ---- 4. readiness ------------------------------------------------------------
+# bge-m3 can take a minute to start on a slow machine, and the server tries twice, with and
+# without the GPU. A server that gave up ends the wait at once.
 ready=0
-for _ in $(seq 1 60); do
+for _ in $(seq 1 180); do
   [ "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/server_info" 2>/dev/null)" = "200" ] && { ready=1; break; }
   kill -0 "$SERVER_PID" 2>/dev/null || break   # process died
   sleep 1
