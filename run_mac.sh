@@ -4,18 +4,11 @@
 # bge-m3 for embeddings, both on a Metal llama-server. Needs ~14 GB of memory.
 # Ctrl-C stops all of it.
 #
-# Usage:  bash run.sh
-#         bash run.sh obsidian [vault-path]  # defaults to ../mock-obsidian-notes/mock
-#         FIRE_SEQ_LOGSEQ_PATH=~/notes bash run.sh
+# Usage:  bash run_mac.sh
+#         bash run_mac.sh obsidian [vault-path]  # defaults to ../mock-obsidian-notes/mock
+#         FIRE_SEQ_LOGSEQ_PATH=~/notes bash run_mac.sh
 #
-# Your own defaults go in run.local.env (not committed). It is sourced by bash;
-# write `: "${NAME:=value}"` so that the command line still wins.
-#   FIRE_SEQ_LOGSEQ_PATH  notebook (default ~/logseq)
-#   FIRE_SEQ_OBSIDIAN_PATH  vault for the obsidian subcommand
-#   LLAMA_SERVER          llama-server with Metal, b12969 or newer (default: on PATH)
-#   CHAT_GGUF             first shard of the chat model; the second must be next to it
-#   EMBED_GGUF            bge-m3. Without it the server downloads its llamafile, which
-#                         may run on the CPU and index much more slowly.
+# Your own defaults go in run.local.env (not committed). run.local.env.example has all of them.
 set -e
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -39,7 +32,7 @@ LLAMA_SERVER="${LLAMA_SERVER:-llama-server}"
 CHAT_GGUF="${CHAT_GGUF:-$HOME/llm/Qwen4-35B-A3B-UD-IQ2_S/Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf}"
 EMBED_GGUF="${EMBED_GGUF:-$HOME/llm/bge-m3/bge-m3-Q4_K_M.gguf}"
 
-die() { echo "run.sh: $*" >&2; exit 1; }
+die() { echo "run_mac.sh: $*" >&2; exit 1; }
 [ -d "$NOTEBOOK" ] || die "no notebook at $NOTEBOOK"
 NOTEBOOK="$(cd "$NOTEBOOK" && pwd)"   # a link keeps its name, which is the name of the notebook
 command -v "$LLAMA_SERVER" >/dev/null 2>&1 || die "llama-server not found: $LLAMA_SERVER (set LLAMA_SERVER)"

@@ -93,7 +93,8 @@ click the flame or run **fireSeqSearch: Search notes and topics**. Reload Obsidi
 if the plugin was copied while the vault was open.
 
 Start the server as in step 3, with `--notebook obsidian`. Generated pages need the one
-from this checkout. On a Mac configured for `run.sh`, `bash run.sh obsidian ~/vault` does it.
+from this checkout. `bash run_mac.sh obsidian ~/vault` or `bash run_linux.sh obsidian ~/vault`
+does it with the models the author uses. `run.local.env.example` says how to set the paths.
 The panel checks that the server reads the vault that is open.
 
 The topic list uses folders, wikilinks and tags. For example,

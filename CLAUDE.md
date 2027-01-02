@@ -353,11 +353,14 @@ as an entry point to them. Search itself needs no chat model.
 
 - **Logseq:** `bash tests/run_logseq.sh` (defaults to `~/logseq`; override with
   `FIRE_SEQ_LOGSEQ_PATH`)
-- **Obsidian on Mac:** `bash run.sh obsidian` defaults to `../mock-obsidian-notes/mock`.
-  Pass a vault path after `obsidian` or set `FIRE_SEQ_OBSIDIAN_PATH`.
-- **Mac (Apple Silicon):** `bash run.sh` runs Qwen4-35B-A3B (UD-IQ2_S, ~14 GB of memory)
-  and bge-m3 on a Metal `llama-server`. Paths are set by environment variables or in
-  `run.local.env` (not committed), see the top of the script. Use a bge-m3 GGUF: on an M5
+- **With Qwen4:** `bash run_mac.sh` or `bash run_linux.sh`, for `~/logseq`. With `obsidian` and
+  a vault path behind it, for a vault (default `../mock-obsidian-notes/mock`). Paths are set by
+  environment variables or in `run.local.env` (not committed), see `run.local.env.example`.
+- **Linux (16 GB AMD card):** Qwen4-35B-A3B runs on Strata, which takes the whole card, so
+  bge-m3 runs on the CPU. The script stops Strata when the card is nearly full, as the desktop
+  froze without that.
+- **Mac (Apple Silicon):** runs Qwen4-35B-A3B (UD-IQ2_S, ~14 GB of memory)
+  and bge-m3 on a Metal `llama-server`. Use a bge-m3 GGUF: on an M5
   the pinned llamafile ran on the CPU, which is far slower. It holds that GGUF, `unzip`
   gets it out.
 - **Tests:** `cd fire_seq_search_server && cargo test --all-targets`
