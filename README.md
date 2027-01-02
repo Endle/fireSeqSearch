@@ -104,8 +104,9 @@ The server can write `fireSeqSearchKnowledgeBase/Topic` in your notebook. In
 Obsidian this is a Markdown file in a dedicated folder, with YAML properties.
 In Logseq it is a namespaced page. It lists subjects with counts and links.
 Notes that talk about a subject without a link or tag for it are counted as well,
-and the panel lists them. The server never changes your own pages, and generated pages
-are never searched or used as sources.
+and the panel lists them. The server never changes your own pages, apart from adding a line to
+`My topics` when you ask for a topic of your own (see below). Generated pages are never searched
+or used as sources.
 
 **Make topic list** in the panel writes it, and **Regenerate** writes it again. The
 first time can take 15 minutes, and you can close the panel meanwhile. Later runs only
@@ -132,6 +133,27 @@ it has at least 5 notes. Click it to see only those. The search field finds it b
 **Make page** writes a **page of its own** for a topic. You can ask for several, they are
 written one after the other. Once there is a page, the app opens it and the panel becomes its
 index. The panel says how many newer notes aren't on it yet, and **Regenerate** adds them.
+
+**Topics of your own:** type a name that isn't a topic, such as `dota2`, and press Enter. If at
+least 5 notes mention it, or another word for it that the chat model thinks of, the panel offers
+to make a page for it. What you filed below a topic, like `[[Travel/Cruise]]`, can get a page too.
+The notes stay in their other topics: one about a cruise can be on both the Travel and the
+Cruise page, and the panel links from Cruise to Travel. This works without a topic list as well.
+
+Your topics are lines on the page `fireSeqSearchKnowledgeBase/My topics`. If the words are not
+right, change them there and regenerate the page:
+
+```
+- Dota2: dota, dota2
+```
+
+A note belongs to the topic if it has one of the words, in upper or lower case. `dota` also finds
+`dota2`, but not a longer word that only starts like it. Without the plugin:
+
+```bash
+curl -X POST -H 'Content-Type: application/json' -d '{"name":"dota2"}' http://127.0.0.1:3030/kb/terms
+curl -X POST -H 'Content-Type: application/json' -d '{"name":"Dota2","words":["dota","dota2"]}' http://127.0.0.1:3030/kb/topics
+```
 
 **Find notes by describing them:** type what you are looking for and press Enter. The chat model
 reads the page of the topic it is about, and the panel lists the entries that fit, each with

@@ -300,7 +300,8 @@ async fn main() {
         .route("/kb/status", axum::routing::get(endpoints::kb_status))
         .route("/kb/prompts", axum::routing::get(endpoints::kb_prompts))
         .route("/kb/ask", axum::routing::post(endpoints::kb_ask))
-        .route("/kb/topics", axum::routing::get(endpoints::kb_topics))
+        .route("/kb/topics", axum::routing::get(endpoints::kb_topics).post(endpoints::kb_define))
+        .route("/kb/terms", axum::routing::post(endpoints::kb_terms))
         .route("/kb/topics/:name", axum::routing::get(endpoints::kb_topic))
         .with_state(engine_arc.clone());
 

@@ -191,6 +191,7 @@ mod tests {
             subs: vec![],
             list: ["Pet/food", "Jan 2nd, 2026", "Jan 3rd, 2026", "Jan 4th, 2026"].map(row).into(),
             page: with_page.then_some(page),
+            words: vec![],
         }
     }
 

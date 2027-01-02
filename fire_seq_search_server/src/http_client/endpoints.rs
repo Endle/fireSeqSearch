@@ -1,9 +1,10 @@
 use std::sync::Arc;
 use log::{debug, error, info};
 
+use crate::knowledge_base::own::Offer;
 use crate::knowledge_base::questions::{Answer, Picks};
 use crate::knowledge_base::view::{TopicRow, TopicView};
-use crate::knowledge_base::{self, Claim, KbJob, KbStatus};
+use crate::knowledge_base::{self, Claim, KbJob, KbPage, KbStatus};
 use crate::llm_backend::Message;
 use crate::app_state::AppState;
 use crate::config::ServerInformation;
@@ -80,12 +81,53 @@ pub async fn kb_generate(
     Json(req): Json<KbGenerateRequest>,
 ) -> Result<(StatusCode, Json<KbStatus>), StatusCode> {
     let job = engine_arc.kb.clone().ok_or(StatusCode::NOT_IMPLEMENTED)?;
-    let page = job.find(&req.page, engine_arc.backend.chat_model_label()).ok_or(StatusCode::NOT_FOUND)?;
-    let code = match knowledge_base::start(engine_arc, job.clone(), page, req.start_over) {
+    let page = knowledge_base::find(&engine_arc, &job, &req.page).ok_or(StatusCode::NOT_FOUND)?;
+    Ok(start(engine_arc, job, page, req.start_over))
+}
+
+fn start(app: Arc<AppState>, job: Arc<KbJob>, page: KbPage, start_over: bool) -> (StatusCode, Json<KbStatus>) {
+    let code = match knowledge_base::start(app, job.clone(), page, start_over) {
         Claim::Started | Claim::Queued => StatusCode::ACCEPTED,
         Claim::Double => StatusCode::CONFLICT,
     };
-    Ok((code, Json(job.status())))
+    (code, Json(job.status()))
+}
+
+#[derive(serde::Deserialize)]
+pub struct KbTermsRequest {
+    /// The name of a thing, as it was typed.
+    pub name: String,
+}
+
+/// The words to find the notes about something by, and how many notes have each: what
+/// `kb_define` takes. `null` if what was typed is a question, a topic already, or in too few
+/// notes. Takes a second or two.
+pub async fn kb_terms(State(app): State<Arc<AppState>>, Json(req): Json<KbTermsRequest>) -> Result<Json<Option<Offer>>, StatusCode> {
+    let job = app.kb.clone().ok_or(StatusCode::NOT_IMPLEMENTED)?;
+    knowledge_base::offer(app, job, req.name).await.map(Json).map_err(|e| {
+        error!("knowledge base: no words: {e}");
+        StatusCode::SERVICE_UNAVAILABLE
+    })
+}
+
+#[derive(serde::Deserialize)]
+pub struct KbDefineRequest {
+    pub name: String,
+    pub words: Vec<String>,
+}
+
+/// Defines a topic by the words that its notes have, in a line on `My topics`, and starts
+/// its page as `kb_generate` does. One that the user defined before gets these words instead.
+/// `400` if the name can't be that of a page, or if no note has one of the words. `202` also if
+/// the page is being written already: the words are saved, and the next version has them.
+pub async fn kb_define(
+    State(app): State<Arc<AppState>>,
+    Json(req): Json<KbDefineRequest>,
+) -> Result<(StatusCode, Json<KbStatus>), StatusCode> {
+    let job = app.kb.clone().ok_or(StatusCode::NOT_IMPLEMENTED)?;
+    let page = look(app.clone(), move |app, job| knowledge_base::define(app, job, &req.name, &req.words)).await?;
+    let (_, status) = start(app, job, page.ok_or(StatusCode::BAD_REQUEST)?, false);
+    Ok((StatusCode::ACCEPTED, status))
 }
 
 pub async fn kb_status(
@@ -173,8 +215,9 @@ pub struct KbPrompts {
     prompts: &'static [knowledge_base::topics::Prompt],
 }
 
-/// What the model is asked for `Topic`, for the page of a single topic, and for a question.
-pub async fn kb_prompts(State(app): State<Arc<AppState>>) -> Json<[KbPrompts; 3]> {
+/// What the model is asked for `Topic`, for the page of a single topic, for a question, and for
+/// the words of a topic that the user defines.
+pub async fn kb_prompts(State(app): State<Arc<AppState>>) -> Json<[KbPrompts; 4]> {
     let prompts = match app.server_info.software {
         crate::note_intake::NotebookSoftware::Obsidian => &knowledge_base::entries::VAULT_PROMPTS,
         _ => &knowledge_base::entries::PROMPTS,
@@ -183,6 +226,7 @@ pub async fn kb_prompts(State(app): State<Arc<AppState>>) -> Json<[KbPrompts; 3]
         KbPrompts { page: "Topic", prompts: &knowledge_base::topics::PROMPTS },
         KbPrompts { page: "Page of a topic", prompts },
         KbPrompts { page: "Question", prompts: &knowledge_base::questions::PROMPTS },
+        KbPrompts { page: "Topic of your own", prompts: &knowledge_base::own::PROMPTS },
     ])
 }
 

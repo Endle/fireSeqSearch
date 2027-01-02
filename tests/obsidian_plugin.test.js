@@ -109,6 +109,18 @@ test('the Obsidian transport sends encoded subtopics and JSON generation request
   assert.equal(calls.length, count)
 })
 
+test('a topic of the user is defined with JSON, like a page', async () => {
+  const view = await open()
+  await view.source.terms('coffee')
+  await view.source.define('Espresso', ['coffee', '咖啡'])
+  const posts = view.calls.filter((c) => c.method === 'POST').map((c) => [c.url.slice(server.length), c.contentType, c.body])
+  assert.deepEqual(posts, [
+    ['/kb/terms', 'application/json', '{"name":"coffee"}'],
+    ['/kb/topics', 'application/json', '{"name":"Espresso","words":["coffee","咖啡"]}'],
+  ])
+  await view.close()
+})
+
 test('a change to a same-named vault or Logseq blocks writes even between polls', async () => {
   const { seen, source, status, calls, tick } = await open()
   status.notebook_path = '/Other/mock'

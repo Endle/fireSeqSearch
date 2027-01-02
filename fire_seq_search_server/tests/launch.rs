@@ -133,5 +133,23 @@ async fn a_logseq_notebook_works_without_a_gpu() {
     let hits = server.get("/query/bitter%20with%20boiling%20water").await.unwrap();
     assert_eq!(hits[0]["title"], "Green tea", "{hits}");
     assert!(hits[0]["logseq_uri"].as_str().unwrap().ends_with("page=Green+tea"), "{hits}");
+
+    // A topic of the user, which needs no list of topics.
+    assert_eq!(server.get("/kb/topics").await, Some(Value::Null));
+    let post = async |path: &str, body: Value| {
+        reqwest::Client::new().post(format!("http://{}{path}", server.address)).json(&body).send().await.unwrap()
+    };
+    let too_few: Value = post("/kb/terms", json!({"name": "tea"})).await.json().await.unwrap();
+    assert_eq!(too_few, Value::Null);
+    for (name, word) in [("../x", "tea"), ("Topic", "tea"), ("Drinks", "coffee")] {
+        assert_eq!(post("/kb/topics", json!({"name": name, "words": [word]})).await.status(), 400, "{name}: {word}");
+    }
+    assert!(!notebook.path().join("pages/fireSeqSearchKnowledgeBase%2FMy topics.md").exists());
+    assert_eq!(post("/kb/topics", json!({"name": "Drinks", "words": ["tea"]})).await.status(), 202);
+    let own = std::fs::read_to_string(notebook.path().join("pages/fireSeqSearchKnowledgeBase%2FMy topics.md")).unwrap();
+    assert!(own.ends_with("- Drinks: tea\n"), "{own}");
+    let topics = server.get("/kb/topics").await.unwrap();
+    assert_eq!((&topics[0]["name"], &topics[0]["notes"], &topics[0]["words"]), (&json!("Drinks"), &json!(1), &json!(["tea"])), "{topics}");
+    assert_eq!(server.get("/kb/topics/Drinks").await.unwrap()["list"][0]["title"], "Green tea");
     server.stop();
 }

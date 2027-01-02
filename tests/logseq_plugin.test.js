@@ -233,6 +233,29 @@ test('the notes that the chat model picks look like those of a search', async ()
   assert.deepEqual(p.posts()[0], ['/pick', '{"question":"which tea?"}'])
 })
 
+test('a typed name can become a topic of the user', async () => {
+  const offer = { name: 'Dota2', notes: 33, words: [{ word: 'dota', notes: 33 }] }
+  const p = await start({
+    '/status': [status()], '/kb/terms': [offer, null, { error: 'old server' }], '/kb/topics': [{}, new Error('400'), new Error('400'), new Error('400')],
+  }, { editing: 'fireseqsearchknowledgebase/my topics' })
+  assert.deepEqual(await p.seen.source.terms('dota2'), offer)
+  assert.equal(await p.seen.source.terms('which cards?'), null)
+  await assert.rejects(p.seen.source.terms('dota2'))
+  assert.deepEqual(p.posts().map((c) => c[1]), ['{"name":"dota2"}', '{"name":"which cards?"}', '{"name":"dota2"}'])
+
+  // The cursor must not be in a page that the server is about to change.
+  assert.equal(await p.seen.source.define('Dota2', ['dota']), true)
+  assert.equal(p.seen.left, 1)
+  assert.deepEqual(p.posts().at(-1), ['/kb/topics', '{"name":"Dota2","words":["dota"]}'])
+  assert.deepEqual({ ...await p.seen.source.openMyTopics() }, { title: 'fireSeqSearchKnowledgeBase/My topics' })
+  await assert.rejects(p.seen.source.define('a/b', ['dota']), /did not take this name/)
+})
+
+test('a topic of the user that could not be made because the server is gone is not about its name', async () => {
+  const p = await start({ '/status': [status(), new Error('gone')], '/kb/topics': [new Error('gone')] })
+  await assert.rejects(p.seen.source.define('Dota2', ['dota']), /Is it still running/)
+})
+
 test('the panel looks again when a page or the notes have changed, and only then', async () => {
   const edited = status((s) => { s.kb.pages[0].changed_at = 5 })
   const p = await start({ '/status': [status(), status(), status(), edited, edited] })

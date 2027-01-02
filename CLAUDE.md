@@ -33,6 +33,11 @@ so finding them is enough.
   `POST /kb/ask` — body `{question, topic?}`: the entries of a topic's page that fit the question,
   `{topic, page, entries, maybe, list, others}`. `page` is `null` if the topic has none. Takes as long
   as the model reads, 3 to 10 s, and a request goes in between two of a page being written.
+  `POST /kb/terms` — body `{name}`: `{name, notes, words: [{word, notes}]}`, the words by which the
+  notes about a typed name can be found. The model thinks of them in 1 to 2 s.
+  `null` if it is a question, a topic already, or in fewer than 5 notes.
+  `POST /kb/topics` — body `{name, words}`: defines a topic of the user and starts its page, `202`.
+  `400` for a name that can't be a page, or words that no note has.
   Both Logseq and Obsidian advertise the `kb` capability.
 - `POST /highlight` — dormant, nothing uses it.
 
@@ -159,7 +164,7 @@ so finding them is enough.
   Logseq's `pages/` or in the vault's root `fireSeqSearchKnowledgeBase/` folder.
   Obsidian pages use YAML properties, Markdown headings and vault-relative wikilinks.
   Obsidian topic generation skips the configured templates folder. A request can
-  only name `Topic` or a topic in the memory file (`KbJob::find`), never a path.
+  only name `Topic`, a topic in the memory file or one on `My topics` (`KbJob::find`), never a path.
 - **One form inside, two outside.** Pages are made, merged with the user's edits and read
   for the panel as Logseq outlines. `obsidian::outline` turns a page of a vault into one and
   `obsidian::markdown` turns it back; no other code knows how a vault's page looks. What the
@@ -238,11 +243,31 @@ so finding them is enough.
   with ≥15 notes. *Loose note*: no listed topic reaches it through a label.
   *Sub-topic*: what the user filed below a topic (`Travel/Cruise`), with ≥5 notes.
 - **Sub-topics are only shown in the panel**, in its search and at the top of their topic,
-  not on its first screen: that would add 124 rows to 39. The model isn't asked about them and they get no page.
+  not on its first screen: that would add 124 rows to 39. The model isn't asked about them. They get a page only
+  if the user asks for one, by becoming a topic of the user with its label as the word (`- Cruise: Travel/Cruise`).
+  So it has the notes that the panel shows for it, and not each one with the word "air".
   Looked into 2027-01-01 for the biggest five (30 to 85 notes): the page of the topic has all their
   notes already, mostly in one section. And the number of notes says little: the biggest was one event, 85 times.
   Searching "restaurant" used to give 10 of the 44 notes of `Food/Restaurant`. Notes
   found by their text count for the topic only.
+- **Topics of the user** (`own.rs`) are lines on the page `My topics`, `- Dota2: dota, dota2`. The server adds or
+  changes one line there and never writes the page anew, so it survives a start over and another model. They are for
+  what has too few labels to be found: 34 notes mention dota and 3 have its label. Their notes are those with one of
+  the words (`has_word`: whole words, and from 4 letters on also with a number or an s behind: "dota" in "dota2",
+  "tire" in "tires" but not in "tired"). Nothing is sorted by its text for them, so a page takes half a minute and
+  needs no `Topic` list. If the model has a topic of the same name, that gets the notes as well.
+- **Pages may overlap**, the author's wish: Dota2 takes nothing from Games, nor Cruise from Travel. Don't remove
+  doubles between pages. The panel lists such a topic under the one that has at least half of its notes,
+  and its screen links there ("Also in Coffee, 36 notes").
+  One step of indentation is enough there, the author doesn't need a good hierarchy.
+- **One click makes the page** of a typed name. A form to check the words first was built and put off by the author as
+  too heavy, so the words have to be good without it, and are corrected on `My topics`.
+- **The model only thinks of words, code counts them** (`own::offer`). Words in no note, in over 5 times as many
+  as the name itself (twice for two letters, like "AM" for airmiles), or with another of the words in them are left out. The 5 is there for "RD" (38 notes, rustdesk has 6) and "cruise" (65, for MSC 邮轮), while "dota"
+  and "gym" have about 3 times as many as what was typed. Asking for no unusual abbreviations lost "D4" and "Torn". Measured
+  2027-01-02 with 12 names: 109 notes as typed, 273 with the words, and 68 of 105 sampled new ones were right, by
+  Qwen4's own judgement and before whole words were required. For questions the words were useless (0 of 20), so those
+  are not sent (`is_name`).
 - **Code counts, the model judges.** Every candidate is asked about; the model only
   says whether its notes are a subject (majority of up to five answers, on different
   excerpts), and merges and describes.
@@ -330,6 +355,7 @@ so finding them is enough.
 
 - Indexer + chunker + store: `fire_seq_search_server/src/indexer/`
 - Questions to the topic pages, and picking from the search: `fire_seq_search_server/src/knowledge_base/questions.rs`
+- Topics that the user defines: `fire_seq_search_server/src/knowledge_base/own.rs`
 - Query path: `fire_seq_search_server/src/semantic_query.rs`, `word_search.rs`
 - URI generation: `fire_seq_search_server/src/post_query/`
 - Knowledge base: `fire_seq_search_server/src/knowledge_base/`

@@ -28,6 +28,11 @@ pub struct Memory {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct KnownPage {
+    /// Only for a topic of the user: what it is about, and the words it had then.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub about: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<String>,
     /// The entries written for each passage, by `text_key`.
     pub entries: BTreeMap<String, Vec<String>>,
     /// The same for passages that were asked about once more, for a short mention.

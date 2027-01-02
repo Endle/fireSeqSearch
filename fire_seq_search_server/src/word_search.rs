@@ -99,7 +99,7 @@ pub fn word_search(question: &str, chunks: &[ChunkDetail]) -> Vec<WordMatch> {
 }
 
 /// Nearly every note has any one letter in it. A single Chinese character is a word.
-fn says_something(question: &str) -> bool {
+pub fn says_something(question: &str) -> bool {
     let mut chars = question.chars();
     match (chars.next(), chars.next()) {
         (None, _) => false,
@@ -120,9 +120,13 @@ fn has_title(chunk: &str, title: &str) -> bool {
     spelled_out(line) == title || spelled_out(last) == title
 }
 
+/// Whether the letter next to a word makes it a longer one.
+fn in_word(c: Option<char>) -> bool {
+    c.is_some_and(|c| c.is_alphanumeric() && !without_spaces(c))
+}
+
 /// How often `text` has the whole question as words of its own, for its length. Both in lowercase.
 fn verbatim_score(question: &str, text: &str) -> f32 {
-    let in_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() && !without_spaces(c));
     let starts = in_word(question.chars().next());
     let ends = in_word(question.chars().next_back()) && question.chars().count() < PART_OF_A_WORD;
     let alone = |at: usize| {
@@ -133,6 +137,27 @@ fn verbatim_score(question: &str, text: &str) -> f32 {
         0 => 0.0,
         n => (1.0 + n as f32).ln() / (1.0 + text.chars().count() as f32).ln(),
     }
+}
+
+/// Whether `text` has this name of something, and not as a part of another word. If it isn't
+/// very short, a number or a plural can follow: "dota" is in "dota2" and "tire" in "tires", but
+/// not in "tired", and "eu" is not in "eu4". Both in lowercase.
+pub fn has_word(text: &str, word: &str) -> bool {
+    place_of(text, word).is_some()
+}
+
+/// The first place of `word` in `text`, in the same way.
+pub fn place_of(text: &str, word: &str) -> Option<usize> {
+    let (starts, ends) = (in_word(word.chars().next()), in_word(word.chars().next_back()));
+    let fits = |at: usize| {
+        let (before, mut after) = (&text[..at], &text[at + word.len()..]);
+        if word.chars().count() >= PART_OF_A_WORD {
+            let digits = after.trim_start_matches(|c: char| c.is_ascii_digit());
+            after = if digits.len() < after.len() { digits } else { after.strip_prefix('s').unwrap_or(after) };
+        }
+        !(starts && in_word(before.chars().next_back()) || ends && in_word(after.chars().next()))
+    };
+    text.match_indices(word).map(|(at, _)| at).find(|at| fits(*at))
 }
 
 /// Calls `f` for each word. Chinese, Japanese and Korean are cut into pairs of neighbouring
@@ -270,5 +295,16 @@ mod tests {
     #[test]
     fn no_chunks_no_matches() {
         assert!(search("anything", &[]).is_empty());
+    }
+
+    #[test]
+    fn a_name_is_not_found_inside_of_another_word() {
+        for (text, word) in [("dota2 after dinner", "dota"), ("two tires", "tire"), ("打dota了", "dota"), ("see [[games/eu4]]", "eu4"), ("去健身房", "健身"), ("the d4-d5", "d4")] {
+            assert!(has_word(text, word), "{word} in {text}");
+        }
+        for (text, word) in [("so tired", "tire"), ("entire", "tire"), ("eu4", "eu"), ("europe", "eu"), ("dota2x", "dota"), ("gyms", "gym")] {
+            assert!(!has_word(text, word), "{word} in {text}");
+        }
+        assert_eq!(place_of("tired of tires", "tire"), Some(9));
     }
 }

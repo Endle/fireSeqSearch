@@ -1,6 +1,7 @@
 //! Pages an LLM writes from the user's notes, stored in their notebook under
 //! the `fireSeqSearchKnowledgeBase/` namespace: `Topic`, the list of topics, and a
-//! page for each topic somebody asks for.
+//! page for each topic somebody asks for. A third page, `My topics`, is the user's: it has
+//! the topics that they define, see `own`.
 //!
 //! `POST /kb/generate` starts a background job, or queues it if one is running;
 //! `GET /kb/status` follows it. `GET /kb/topics` is what there is, see `view`.
@@ -12,6 +13,7 @@ mod edits;
 pub mod entries;
 pub mod memory;
 mod obsidian;
+pub mod own;
 pub mod questions;
 mod repeats;
 pub mod topics;
@@ -28,6 +30,7 @@ use regex::Regex;
 
 use self::edits::Edits;
 use self::memory::Memory;
+use self::own::{Offer, Own, MY_TOPICS};
 use self::questions::{Answer, Picks};
 use self::view::{PageText, Snapshot, TopicRow, TopicView};
 use crate::app_state::AppState;
@@ -134,6 +137,8 @@ pub struct KbJob {
     written_dir: PathBuf,
     /// What the model answered before, see `Memory`.
     memory_file: PathBuf,
+    /// Held while `My topics` is changed.
+    own: Mutex<()>,
     /// The latest `snapshot`, with the state of the files it was made from.
     seen: Mutex<Option<(u64, Arc<Snapshot>)>>,
 }
@@ -164,6 +169,7 @@ impl KbJob {
             backup_dir: db.with_extension("kb_backup"),
             written_dir: db.with_extension("kb_written"),
             memory_file: db.with_extension("kb_memory.json"),
+            own: Mutex::default(),
             seen: Mutex::default(),
         }
     }
@@ -182,13 +188,15 @@ impl KbJob {
         self.jobs.lock().unwrap().failed.clone()
     }
 
-    /// The page a request asks for. `None` if it is neither `Topic` nor a topic that
-    /// was found while `Topic` was written by this `model`.
-    pub fn find(&self, name: &str, model: &str) -> Option<KbPage> {
+    /// The page a request asks for. `None` if it is neither `Topic` nor one of the user's
+    /// `own` topics, nor one that was found while `Topic` was written by this `model`.
+    pub fn find(&self, name: &str, model: &str, own: &[Own]) -> Option<KbPage> {
         if name.eq_ignore_ascii_case(KbPage::Topic.name()) {
             return Some(KbPage::Topic);
         }
-        Memory::load(&self.memory_file, model).topic(name).map(|t| KbPage::Of(t.to_string()))
+        let memory = Memory::load(&self.memory_file, model);
+        let mine = || own.iter().map(|o| o.name.as_str()).find(|o| o.to_lowercase() == name.to_lowercase());
+        memory.topic(name).or_else(mine).map(|t| KbPage::Of(t.to_string()))
     }
 
     /// Takes the only slot, or a place in the queue.
@@ -245,19 +253,21 @@ impl KbJob {
 
     /// The topics with their notes and pages, as things are now. Blocks for as long as
     /// it takes to read all notes, unless nothing has changed since the last time.
-    fn snapshot(&self, notebook: &Path, software: &NotebookSoftware, model: &str) -> Result<Arc<Snapshot>, String> {
+    fn snapshot(&self, app: &AppState) -> Result<Arc<Snapshot>, String> {
+        let (notebook, software) = (Path::new(&app.server_info.notebook_path), &app.server_info.software);
+        let (model, own) = (app.backend.chat_model_label(), Pages::for_app(app).own());
         let mut files = walk_notebook_at(notebook, software).map_err(|e| e.to_string())?;
         files.sort();
         let mut state = DefaultHasher::new();
         let templates = (*software == NotebookSoftware::Obsidian).then(|| changed_at(&notebook.join(".obsidian/templates.json")));
-        (files, templates, changed_at(&self.memory_file), model).hash(&mut state);
+        (files, templates, changed_at(&self.memory_file), model, &own).hash(&mut state);
         let state = state.finish();
         let mut seen = self.seen.lock().unwrap();
         if let Some((_, snapshot)) = seen.as_ref().filter(|(then, _)| *then == state) {
             return Ok(snapshot.clone());
         }
         let corpus = topics::Corpus::read(notebook, software)?;
-        let snapshot = Arc::new(Snapshot::new(corpus, &Memory::load(&self.memory_file, model)));
+        let snapshot = Arc::new(Snapshot::new(corpus, &Memory::load(&self.memory_file, model), &own));
         *seen = Some((state, snapshot.clone()));
         Ok(snapshot)
     }
@@ -282,28 +292,33 @@ fn changed_at(path: &Path) -> Option<u128> {
     Some(time.duration_since(UNIX_EPOCH).ok()?.as_nanos())
 }
 
-/// The topic list for the panel (blocking). `None` if there is no `Topic` page yet.
+/// The page a request asks for, see `KbJob::find`.
+pub fn find(app: &AppState, job: &KbJob, name: &str) -> Option<KbPage> {
+    job.find(name, app.backend.chat_model_label(), &Pages::for_app(app).own())
+}
+
+/// The topic list for the panel (blocking). Without a `Topic` page only the topics of the
+/// user, and `None` if they have none.
 pub fn topics(app: &AppState, job: &KbJob) -> Result<Option<Vec<TopicRow>>, String> {
-    let notebook = Path::new(&app.server_info.notebook_path);
     let pages = Pages::for_app(app);
-    if !pages.file(KbPage::Topic.name()).is_some_and(|p| p.exists()) {
+    let only_own = !pages.file(KbPage::Topic.name()).is_some_and(|p| p.exists());
+    if only_own && pages.own().is_empty() {
         return Ok(None);
     }
-    let seen = job.snapshot(notebook, &app.server_info.software, app.backend.chat_model_label())?;
-    let list = seen.topics(&pages.topics());
+    let mut list = job.snapshot(app)?.topics(&pages.topics());
+    list.retain(|t| !only_own || !t.words.is_empty());
     Ok(list.iter().any(|t| t.notes.is_some()).then_some(list))
 }
 
 /// One topic with its notes and its page (blocking), or the notes of one of its
 /// sub-topics. `None` if there is neither.
 pub fn topic(app: &AppState, job: &KbJob, name: &str, sub: Option<&str>) -> Result<Option<TopicView>, String> {
-    let notebook = Path::new(&app.server_info.notebook_path);
-    let seen = job.snapshot(notebook, &app.server_info.software, app.backend.chat_model_label())?;
+    let seen = job.snapshot(app)?;
     if let Some(sub) = sub {
         return Ok(seen.sub_topic(name, sub));
     }
     let pages = Pages::for_app(app);
-    let page = pages.file(name).filter(|_| !name.eq_ignore_ascii_case(KbPage::Topic.name())).and_then(|path| {
+    let page = pages.file(name).filter(|_| !is_no_topic(name)).and_then(|path| {
         let text = std::fs::read_to_string(&path).ok()?;
         let written = property(&text, UPDATED).and_then(|t| t.get(..10)).map(str::to_string);
         let changed = || {
@@ -329,14 +344,11 @@ pub async fn ask(app: Arc<AppState>, job: Arc<KbJob>, question: String, topic: O
         let hits = semantic_query(&question, SEARCH_HITS, &app.backend, indexer, &app.store, app.min_score, &app.server_info).await?;
         found.extend(hits.into_iter().map(|h| h.rel_path));
     }
-    let (state, asked) = (app.clone(), topic.is_some());
+    let (state, asked, about) = (app.clone(), topic.is_some(), question.clone());
     let look = move || {
         let mut topics = match topic {
             Some(t) => vec![t],
-            None => {
-                let notebook = Path::new(&state.server_info.notebook_path);
-                job.snapshot(notebook, &state.server_info.software, state.backend.chat_model_label())?.topics_of(&found)
-            }
+            None => job.snapshot(&state)?.topics_of(&about, &found),
         }
         .into_iter();
         let view = topics.next().map(|t| self::topic(&state, &job, &t, None)).transpose()?.flatten();
@@ -356,6 +368,34 @@ pub async fn pick(app: Arc<AppState>, question: String) -> Result<Picks, String>
     let hits =
         semantic_query(&question, questions::PICK_FROM, &app.backend, indexer, &app.store, app.min_score, &app.server_info).await?;
     questions::pick(&ChatModel(&app.backend), hits, &question).await
+}
+
+/// What a topic of the user could be for the name they typed: how the notes write it, and the
+/// words to find them by. `None` if it is a question, too few notes have it, or it is a topic.
+pub async fn offer(app: Arc<AppState>, job: Arc<KbJob>, typed: String) -> Result<Option<Offer>, String> {
+    let (state, name) = (app.clone(), typed.clone());
+    let look = move || {
+        let seen = job.snapshot(&state)?;
+        Ok::<_, String>((!seen.has_topic(&name)).then_some(seen))
+    };
+    let Some(seen) = tokio::task::spawn_blocking(look).await.map_err(|e| e.to_string())?? else { return Ok(None) };
+    own::offer(&ChatModel(&app.backend), seen.corpus(), &typed).await
+}
+
+/// Writes a topic of the user into `My topics` (blocking), and returns its page to generate.
+/// `None` if the name can't be a page, or if no note has one of the words.
+pub fn define(app: &AppState, job: &KbJob, name: &str, words: &[String]) -> Result<Option<KbPage>, String> {
+    let pages = Pages::for_app(app);
+    let Some(name) = own::clean_name(name).filter(|n| pages.file(n).is_some()) else { return Ok(None) };
+    let words = own::clean_words(words.iter().map(String::as_str));
+    if job.snapshot(app)?.corpus().with_words(&words).iter().all(|notes| notes.is_empty()) {
+        return Ok(None);
+    }
+    let _one_at_a_time = job.own.lock().unwrap();
+    // "dota2" changes `Dota2`, and doesn't give it another page.
+    let name = pages.own().into_iter().map(|o| o.name).find(|n| n.to_lowercase() == name.to_lowercase()).unwrap_or(name);
+    pages.define(&Own { name: name.clone(), words })?;
+    find(app, job, &name).map(Some).ok_or_else(|| format!("{name} was not found again in {MY_TOPICS}"))
 }
 
 /// Generates `page` in the background, after those that are running or waiting. With
@@ -417,21 +457,32 @@ async fn generate(app: Arc<AppState>, job: Arc<KbJob>, page: KbPage, start_over:
     }
     let anew = !matches!(&page, KbPage::Of(topic) if memory.pages.contains_key(topic));
     let llm = ChatModel(&app.backend);
-    // Also for the page of one topic: new notes may belong to it.
-    let list = topics::build(&corpus, &llm, &mut memory, &progress).await?;
+    let own = pages.own();
+    // Also for the page of one topic: new notes may belong to it. Those of a topic that only
+    // the user defined are found by their words.
+    let mut list = match &page {
+        KbPage::Of(topic) if memory.topic(topic).is_none() && own.iter().any(|o| o.name == *topic) => topics::TopicList::default(),
+        _ => topics::build(&corpus, &llm, &mut memory, &progress).await?,
+    };
     // The page, and what it would be without the user's edits.
     let (properties, own, body, ours) = match &page {
         KbPage::Topic => {
             if list.listed(&corpus) == 0 {
                 return Err("no topic has enough notes for a list, so the page was left alone".to_string());
             }
-            let body = list.render(&corpus, |topic| pages.file(topic).is_some_and(|p| p.exists()));
+            let has_page = |topic: &str| pages.file(topic).is_some_and(|p| p.exists());
+            let mut body = list.render(&corpus, has_page);
+            for o in own.iter().filter(|o| list.find(&o.name).is_none() && has_page(&o.name)) {
+                body = topics::with_own_link(&body, &o.name).unwrap_or(body);
+            }
             let (reached, all) = list.reach(&corpus);
             (format!("fsq-topics:: {}\nfsq-notes:: {reached} of {all}", list.listed(&corpus)), Vec::new(), body.clone(), body)
         }
         KbPage::Of(topic) => {
-            let page = entries::write(&corpus, &list, topic, &llm, &mut memory, &progress).await?;
-            let page = page.ok_or_else(|| format!("{topic} is no longer a topic. Regenerate Topic to see the new list"))?;
+            corpus.add_own(&mut list.topics, &own, &memory);
+            topics::describe_own(&corpus, &mut list, topic, &llm, &mut memory).await?;
+            let found = list.find(topic).ok_or_else(|| format!("{topic} is no longer a topic. Regenerate Topic to see the new list"))?;
+            let page = entries::write(&corpus, found, &llm, &mut memory, &progress).await?;
             let ours = page.finish(page.body.clone());
             if ours.entries == 0 {
                 return Err(format!("nothing about {topic} was found in its notes, so there is no page"));
@@ -458,7 +509,8 @@ async fn generate(app: Arc<AppState>, job: Arc<KbJob>, page: KbPage, start_over:
         let _ = std::fs::remove_file(&copy); // an older copy would make the new text look like edits
     }
     if let KbPage::Of(topic) = &page {
-        if let Err(e) = pages.link_from_list(&job.written_file(KbPage::Topic.name()), topic) {
+        let mine = list.find(topic).is_some_and(|t| t.is_mine());
+        if let Err(e) = pages.link_from_list(&job.written_file(KbPage::Topic.name()), topic, mine) {
             warn!("knowledge base: Topic has no link to {topic} until it is regenerated: {e}");
         }
     }
@@ -466,6 +518,11 @@ async fn generate(app: Arc<AppState>, job: Arc<KbJob>, page: KbPage, start_over:
         warn!("knowledge base: the next run has to start over, {} was not saved: {e}", job.memory_file.display());
     }
     Ok(written)
+}
+
+/// The pages in the namespace that are not about a topic.
+fn is_no_topic(name: &str) -> bool {
+    [KbPage::Topic.name(), MY_TOPICS].iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
 /// Only on a topic's page: how many entries it has.
@@ -584,6 +641,23 @@ impl<'a> Pages<'a> {
         }
     }
 
+    /// The topics that the user defined. One whose name can't be a page is left out.
+    fn own(&self) -> Vec<Own> {
+        let text = self.file(MY_TOPICS).and_then(|path| std::fs::read_to_string(path).ok()).unwrap_or_default();
+        own::parse(&text).into_iter().filter(|o| self.file(&o.name).is_some()).collect()
+    }
+
+    /// Adds a topic of the user to `My topics`, or changes its words there.
+    fn define(&self, own: &Own) -> Result<(), String> {
+        let failed = |e: std::io::Error| format!("{MY_TOPICS} could not be changed: {e}");
+        let path = self.file(MY_TOPICS).ok_or_else(|| format!("unsafe page path for {MY_TOPICS}"))?;
+        let now = match std::fs::read_to_string(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            text => text.map_err(failed)?, // never start anew on a page that can't be read
+        };
+        self.swap_in(&path, &own::with_topic(&now, own)).map_err(failed)
+    }
+
     fn topics(&self) -> Vec<String> {
         if self.leads_away(&self.dir) {
             return Vec::new();
@@ -596,7 +670,7 @@ impl<'a> Pages<'a> {
             } else {
                 urlencoding::decode(&stem.replace("___", "/")).ok()?.into_owned()
             };
-            (!name.eq_ignore_ascii_case(KbPage::Topic.name()) && self.file(&name).is_some()).then_some(name)
+            (!is_no_topic(&name) && self.file(&name).is_some()).then_some(name)
         };
         let mut names: Vec<String> = std::fs::read_dir(&self.dir).into_iter().flatten().flatten().filter_map(name).collect();
         names.sort();
@@ -655,10 +729,11 @@ impl<'a> Pages<'a> {
     }
 
     /// Update both the live list and the copy used to recognize hand edits.
-    fn link_from_list(&self, copy: &Path, topic: &str) -> std::io::Result<()> {
+    fn link_from_list(&self, copy: &Path, topic: &str, mine: bool) -> std::io::Result<()> {
         let list = self.file(KbPage::Topic.name()).ok_or(std::io::ErrorKind::InvalidInput)?;
         self.check(&KbPage::Topic).map_err(std::io::Error::other)?;
-        let with_link = |path: &Path| std::fs::read_to_string(path).ok().and_then(|t| topics::with_page_link(&t, topic));
+        let add = if mine { topics::with_own_link } else { topics::with_page_link };
+        let with_link = |path: &Path| std::fs::read_to_string(path).ok().and_then(|t| add(&t, topic));
         if let Some(text) = with_link(&list) {
             self.swap_in(&list, &text)?;
         }
@@ -779,12 +854,15 @@ mod tests {
         )
         .unwrap();
         let job = KbJob::new(&d.path().join("notes.sqlite"));
-        assert_eq!(job.find("Topic", "m"), Some(KbPage::Topic));
-        assert_eq!(job.find("games", "m"), Some(KbPage::Of("Games".to_string())));
+        assert_eq!(job.find("Topic", "m", &[]), Some(KbPage::Topic));
+        assert_eq!(job.find("games", "m", &[]), Some(KbPage::Of("Games".to_string())));
         for unknown in ["Tea", "../x", ""] {
-            assert_eq!(job.find(unknown, "m"), None);
+            assert_eq!(job.find(unknown, "m", &[]), None);
         }
-        assert_eq!(job.find("Games", "another model"), None);
+        assert_eq!(job.find("Games", "another model", &[]), None);
+        // What the user defined doesn't depend on a model.
+        let own = own::parse("- Tea: tea");
+        assert_eq!(job.find("tea", "another model", &own), Some(KbPage::Of("Tea".to_string())));
         assert_eq!(serde_json::to_string(&KbPage::Of("Games".to_string())).unwrap(), "\"Games\"");
     }
 
@@ -821,13 +899,13 @@ mod tests {
     fn a_new_page_is_linked_from_the_list() {
         let g = graph("{:file/name-format :triple-lowbar}");
         let copy = g.path().join("copy.md");
-        pages(g.path()).link_from_list(&copy, "Tea").unwrap(); // no Topic page: nothing to do
+        pages(g.path()).link_from_list(&copy, "Tea", false).unwrap(); // no Topic page: nothing to do
         assert!(!copy.exists() && !pages(g.path()).file("Topic").unwrap().exists());
         let list = "- ## Records\n\t- **Tea**\n\t\t- 20 notes, 3 diary days · start from [[Tea]]\n";
         pages(g.path()).replace(&KbPage::Topic, &format!("{list}- mine\n"), &g.path().join("b")).unwrap();
         std::fs::write(&copy, list).unwrap();
         for _ in 0..2 {
-            pages(g.path()).link_from_list(&copy, "Tea").unwrap();
+            pages(g.path()).link_from_list(&copy, "Tea", false).unwrap();
         }
         let link = "\t\t- Page: [[fireSeqSearchKnowledgeBase/Tea]]\n";
         assert_eq!(std::fs::read_to_string(pages(g.path()).file("Topic").unwrap()).unwrap(), format!("{list}{link}- mine\n"));
@@ -857,5 +935,23 @@ mod tests {
         let g = graph("{:file/name-format :triple-lowbar}");
         let p = pages(g.path()).file("C#: why? 100%").unwrap();
         assert_eq!(p.file_name().unwrap().to_string_lossy(), "fireSeqSearchKnowledgeBase___C%23%3A why%3F 100%25.md");
+    }
+
+    #[test]
+    fn topics_of_the_user_are_in_a_page_that_is_no_topic_itself() {
+        for software in [NotebookSoftware::Logseq, NotebookSoftware::Obsidian] {
+            let g = graph("{:file/name-format :triple-lowbar}");
+            let pages = Pages::new(g.path(), &software);
+            assert!(pages.own().is_empty());
+            let own = |name: &str, word: &str| Own { name: name.into(), words: vec![word.into()] };
+            pages.define(&own("Tea", "tea")).unwrap();
+            pages.define(&own("C#", "c#")).unwrap();
+            pages.define(&own("Tea", "茶")).unwrap();
+            // Obsidian has no page with that name, so it is no topic there.
+            let all = if pages.obsidian { vec![own("Tea", "茶")] } else { vec![own("Tea", "茶"), own("C#", "c#")] };
+            assert_eq!(pages.own(), all);
+            assert!(pages.topics().is_empty() && pages.infos().is_empty());
+            assert!(std::fs::read_to_string(pages.file(MY_TOPICS).unwrap()).unwrap().starts_with("- One topic on each line"));
+        }
     }
 }

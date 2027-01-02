@@ -18,9 +18,11 @@ use regex::Regex;
 
 use super::memory::{text_key, KnownTopic, LeftLabel, Memory};
 use super::obsidian;
+use super::own::Own;
 use crate::indexer::pipeline::{walk_notebook_at, KB_NAMESPACE};
 use crate::note_intake::{strip_macros, NotebookSoftware};
 use crate::post_query::logseq_uri::parse_date_from_str;
+use crate::word_search::{has_word, place_of};
 
 /// A label needs this many notes before the model gets to see it.
 const LABEL_MIN_NOTES: usize = 5;
@@ -33,7 +35,7 @@ const STANDS_ALONE_NOTES: usize = 20;
 /// notes that were sorted into them.
 const PAGE_MIN_NOTES: usize = 15;
 /// Of what the user filed below a topic, the panel shows what has this many notes.
-const SUB_TOPIC_MIN_NOTES: usize = 5;
+pub(super) const SUB_TOPIC_MIN_NOTES: usize = 5;
 /// Keeps the longest prompt inside the 16K context of the default chat backend.
 const MAX_LABELS: usize = 250;
 const MAX_EXCERPT_CHARS: usize = 6000;
@@ -53,6 +55,8 @@ const MAX_TOPICS_PER_PART: usize = 4;
 const VOTES: usize = 5;
 /// Labels shown at once; the others are folded away under them.
 const LABELS_SHOWN: usize = 4;
+/// Passages that describe a topic of the user.
+const SAMPLED: usize = 20;
 /// An inbox rather than a subject: `SlipBox/Travel` counts as `Travel`.
 const INBOX: &str = "slipbox";
 /// Tick marks, quick notes and to-do lists, whatever the model says. A label like
@@ -263,9 +267,19 @@ fn text_parts(lines: &[String], max_chars: usize) -> Vec<String> {
 
 /// The line numbers with one of these labels, and what is nested under them.
 fn labelled(lines: &[Line], names: &HashSet<String>) -> BTreeSet<usize> {
+    with_nested(lines, |line| line.labels.iter().any(|l| names.contains(l)))
+}
+
+/// Whether a line is about a topic of the user because of this word. One like `travel/cruise`
+/// is a label, which a link can have without its text showing it. Both in lowercase.
+fn is_about(text: &str, labels: &[String], word: &str) -> bool {
+    has_word(text, word) || word.contains('/') && labels.iter().any(|l| l == word)
+}
+
+fn with_nested(lines: &[Line], wanted: impl Fn(&Line) -> bool) -> BTreeSet<usize> {
     let mut found = BTreeSet::new();
     for (i, line) in lines.iter().enumerate() {
-        if line.labels.iter().any(|l| names.contains(l)) {
+        if wanted(line) {
             let nested = (i + 1..lines.len()).take_while(|&k| lines[k].depth > line.depth);
             found.extend(nested.chain([i]));
         }
@@ -296,7 +310,13 @@ fn is_log(raw: &str) -> bool {
 /// The same lines as text. A label that stands alone belongs to the line above it, or
 /// else heads the next few, so those come along.
 fn around_labels(lines: &[Line], names: &HashSet<String>, obsidian: bool) -> Vec<String> {
-    let mut take = labelled(lines, names);
+    let bare = |line: &Line| without_labels(&line.words).chars().count() < 4 && line.labels.iter().any(|l| names.contains(l));
+    around(lines, labelled(lines, names), bare, obsidian)
+}
+
+/// The lines to `take` as text, with those they can't be understood without. `bare` are lines
+/// with a label or a word and nothing else.
+fn around(lines: &[Line], mut take: BTreeSet<usize>, bare: impl Fn(&Line) -> bool, obsidian: bool) -> Vec<String> {
     for i in take.clone() {
         let line = &lines[i];
         if obsidian {
@@ -306,8 +326,7 @@ fn around_labels(lines: &[Line], names: &HashSet<String>, obsidian: bool) -> Vec
             }
             continue;
         }
-        let bare = without_labels(&line.words).chars().count() < 4 && line.labels.iter().any(|l| names.contains(l));
-        if !bare || lines.get(i + 1).is_some_and(|next| next.depth > line.depth) {
+        if !bare(line) || lines.get(i + 1).is_some_and(|next| next.depth > line.depth) {
             continue;
         }
         match (0..i).rev().find(|&k| lines[k].depth < line.depth) {
@@ -462,16 +481,113 @@ impl Corpus {
         Corpus { notes, labels, obsidian: vault.is_some() }
     }
 
-    /// Whether the user filed this page under the topic: `Pet/food` under `Pet`.
+    /// Whether the user filed this page under the topic: `Pet/food` under `Pet`. For a topic
+    /// of the user, a part of the title is its name or one of its words: `Games/Dota2`.
     fn is_own_page(&self, t: &Topic, n: usize) -> bool {
         let note = &self.notes[n];
         let Some((root, _)) = split_label(&note.title).filter(|_| note.year.is_none()) else { return false };
+        let named = |part: &str| part == t.name.to_lowercase() || t.words.iter().any(|w| *w == part);
+        let under = || paths(&note.title).iter().any(|p| t.words.contains(p));
+        if t.is_mine() && (note.title.to_lowercase().split('/').any(|part| named(part.trim())) || under()) {
+            return true;
+        }
         t.labels.iter().any(|&l| self.labels[l].name.to_lowercase() == root.to_lowercase())
     }
 
     /// The pages the user filed under the topic.
     pub(super) fn own_pages(&self, t: &Topic) -> BTreeSet<usize> {
-        self.notes_of(&t.labels).into_iter().filter(|&n| self.is_own_page(t, n)).collect()
+        self.all_notes(t).into_iter().filter(|&n| self.is_own_page(t, n)).collect()
+    }
+
+    /// The notes that have each of these words, in their text or the title of a page.
+    pub(super) fn with_words(&self, words: &[String]) -> Vec<BTreeSet<usize>> {
+        let words: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
+        let mut found = vec![BTreeSet::new(); words.len()];
+        self.each_text(|n, text, labels| {
+            let low = text.to_lowercase();
+            for (word, notes) in words.iter().zip(&mut found) {
+                if !notes.contains(&n) && is_about(&low, labels, word) {
+                    notes.insert(n);
+                }
+            }
+        });
+        found
+    }
+
+    /// How the notes mostly write this, as `Dota2` for "dota2". `None` if it is in none.
+    pub(super) fn spelled(&self, text: &str) -> Option<String> {
+        let wanted = text.to_lowercase();
+        let mut found = BTreeMap::new();
+        self.each_text(|_, text, _| {
+            let low = text.to_lowercase();
+            let Some(at) = place_of(&low, &wanted).filter(|_| low.len() == text.len()) else { return };
+            if let Some(as_written) = text.get(at..at + wanted.len()) {
+                *found.entry(as_written.to_string()).or_default() += 1;
+            }
+        });
+        most_used(found).into_iter().next()
+    }
+
+    /// Every line of every note and the titles of pages, with their labels.
+    fn each_text<'a>(&'a self, mut f: impl FnMut(usize, &'a str, &[String])) {
+        for (n, note) in self.notes.iter().enumerate() {
+            if note.year.is_none() {
+                f(n, &note.title, &paths(&note.title));
+            }
+            note.lines.iter().for_each(|l| f(n, &l.words, &l.labels));
+        }
+    }
+
+    /// What the notes say that have one of the words: the lines with it and what is nested
+    /// under them, or all of a page with one in its title.
+    fn by_words(&self, words: &[String]) -> BTreeMap<usize, Vec<String>> {
+        let has = |text: &str, labels: &[String]| {
+            let low = text.to_lowercase();
+            words.iter().any(|w| is_about(&low, labels, w))
+        };
+        let longest = words.iter().filter(|w| !w.contains('/')).map(|w| w.chars().count()).max().unwrap_or_default();
+        let bare = |l: &Line| without_labels(&l.words).chars().count() < longest + 4 && has(&l.words, &l.labels);
+        let mut found = BTreeMap::new();
+        for (n, note) in self.notes.iter().enumerate() {
+            if note.year.is_none() && has(&note.title, &paths(&note.title)) {
+                found.insert(n, self.own_passages(note));
+                continue;
+            }
+            let take = with_nested(&note.lines, |l| has(&l.words, &l.labels));
+            if !take.is_empty() {
+                found.insert(n, around(&note.lines, take, bare, self.obsidian));
+            }
+        }
+        found
+    }
+
+    /// Adds the topics that the user defined. One that there is already, as the model found it
+    /// too, gets the notes it doesn't have. No other topic loses a note to them.
+    pub(super) fn add_own(&self, topics: &mut Vec<Topic>, own: &[Own], memory: &Memory) {
+        for o in own {
+            let words: Vec<String> = o.words.iter().map(|w| w.to_lowercase()).collect();
+            let found = self.by_words(&words);
+            if let Some(t) = position(topics, &o.name) {
+                let labelled = self.notes_of(&topics[t].labels);
+                for (n, texts) in found.into_iter().filter(|(n, _)| !labelled.contains(n)) {
+                    topics[t].by_text.entry(n).or_insert(texts);
+                }
+                topics[t].words = words;
+            } else {
+                let about = memory.pages.get(&o.name).filter(|p| p.words == words).map_or(String::new(), |p| p.about.clone());
+                let (labels, by_text) = (Vec::new(), found);
+                topics.push(Topic { name: o.name.clone(), about, kind: Kind::Personal, labels, by_text, words, described_at: 0 });
+            }
+        }
+    }
+
+    /// The topic that has most of the notes of this one, if that is at least half of them:
+    /// `Games` for `Dota2`.
+    pub(super) fn parent<'a>(&self, t: &Topic, topics: impl Iterator<Item = &'a Topic>) -> Option<&'a Topic> {
+        let notes = self.all_notes(t);
+        let shared = |p: &Topic| self.all_notes(p).intersection(&notes).count();
+        let best = topics.filter(|p| !p.is_mine()).map(|p| (shared(p), p)).max_by_key(|(n, _)| *n)?;
+        (2 * best.0 >= notes.len()).then_some(best.1)
     }
 
     /// The labels of a topic in lowercase, as they are in `Line`.
@@ -564,6 +680,11 @@ impl Corpus {
         }
     }
 
+    /// The label of a sub-topic, as the user writes it: what a page of its own is found by.
+    pub(super) fn sub_label(&self, t: &Topic, s: &SubTopic) -> String {
+        if s.name.to_lowercase() == s.path { s.name.clone() } else { format!("{}/{}", t.name, s.name) }
+    }
+
     /// Like `passages`, for a sub-topic.
     pub(super) fn sub_passages(&self, s: &SubTopic) -> Vec<(usize, String)> {
         let names = HashSet::from([s.path.clone()]);
@@ -634,7 +755,7 @@ impl Corpus {
 
     /// Big enough for a section of its own on the page.
     pub(super) fn is_listed(&self, t: &Topic) -> bool {
-        self.all_notes(t).len() >= PAGE_MIN_NOTES
+        !t.words.is_empty() || self.all_notes(t).len() >= PAGE_MIN_NOTES
     }
 
     /// A folder alone isn't a link target in Obsidian. Prefer its index note,
@@ -682,6 +803,7 @@ impl Corpus {
                     kind: k.kind,
                     labels,
                     by_text: BTreeMap::new(),
+                    words: Vec::new(),
                     described_at: k.described_at,
                 });
             }
@@ -816,8 +938,17 @@ pub(super) struct Topic {
     labels: Vec<usize>,
     /// Notes without one of the labels, with the texts that put them here.
     by_text: BTreeMap<usize, Vec<String>>,
+    /// What the user said that its notes have, in lowercase. Only for a topic they defined.
+    pub(super) words: Vec<String>,
     /// How many labelled notes it had when it was described.
     described_at: usize,
+}
+
+impl Topic {
+    /// Whether it is there only because the user defined it.
+    pub(super) fn is_mine(&self) -> bool {
+        self.labels.is_empty()
+    }
 }
 
 /// What the chat model sorts by its text.
@@ -831,8 +962,9 @@ struct Unsorted {
     day_texts: Vec<(usize, String)>,
 }
 
+#[derive(Default)]
 pub struct TopicList {
-    topics: Vec<Topic>,
+    pub(super) topics: Vec<Topic>,
     unplaced: Vec<usize>,
     bookkeeping: Vec<usize>,
     /// Notes with some text that the model found no topic for.
@@ -876,6 +1008,38 @@ fn position(topics: &[Topic], name: &str) -> Option<usize> {
 
 fn keeps_order(label: &str) -> bool {
     ALWAYS_BOOKKEEPING.contains(&label.to_lowercase().as_str())
+}
+
+/// What a topic is about, and which kind it is.
+async fn described<A: Ask>(llm: &A, name: &str, excerpts: &str) -> Result<(String, Kind), String> {
+    let reply = llm.ask(&DESCRIBE.replace("{topic}", name), &clip(excerpts, MAX_EXCERPT_CHARS), 150).await?;
+    let field = |f: &str| {
+        reply.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            (k.trim_matches([' ', '*', '-']).eq_ignore_ascii_case(f)).then(|| v.trim_matches([' ', '*']).to_string())
+        })
+    };
+    let kind = field("KIND").unwrap_or_default().to_lowercase();
+    let kind = if kind.contains("personal") {
+        Kind::Personal
+    } else if kind.contains("reference") {
+        Kind::Reference
+    } else {
+        Kind::Record
+    };
+    Ok((clip(field("ABOUT").unwrap_or_default().trim_end_matches('.'), 240), kind))
+}
+
+/// Describes a topic of the user from notes of all its years, unless `memory` knows.
+pub async fn describe_own<A: Ask>(corpus: &Corpus, list: &mut TopicList, name: &str, llm: &A, memory: &mut Memory) -> Result<(), String> {
+    let Some(t) = list.topics.iter_mut().find(|t| t.name == name && t.is_mine() && t.about.is_empty()) else { return Ok(()) };
+    let passages = corpus.passages(t);
+    let step = passages.len().div_ceil(SAMPLED).max(1);
+    let lines: Vec<String> = passages.iter().step_by(step).map(|(n, p)| format!("({}) {}", corpus.title(*n), clip(p, 260))).collect();
+    t.about = described(llm, name, &lines.join("\n")).await?.0;
+    let known = memory.pages.entry(name.to_string()).or_default();
+    (known.about, known.words) = (t.about.clone(), t.words.clone());
+    Ok(())
 }
 
 struct Builder<'a, A: Ask> {
@@ -1242,27 +1406,9 @@ impl<A: Ask> Builder<'_, A> {
                 excerpts += &format!("({stem}) {text}\n");
             }
         }
-        let reply = self
-            .llm
-            .ask(&DESCRIBE.replace("{topic}", name), &clip(&excerpts, MAX_EXCERPT_CHARS), 150)
-            .await?;
-        let field = |f: &str| {
-            reply.lines().find_map(|l| {
-                let (k, v) = l.split_once(':')?;
-                (k.trim_matches([' ', '*', '-']).eq_ignore_ascii_case(f)).then(|| v.trim_matches([' ', '*']).to_string())
-            })
-        };
-        let kind = field("KIND").unwrap_or_default().to_lowercase();
-        let kind = if kind.contains("personal") {
-            Kind::Personal
-        } else if kind.contains("reference") {
-            Kind::Reference
-        } else {
-            Kind::Record
-        };
-        let about = clip(field("ABOUT").unwrap_or_default().trim_end_matches('.'), 240);
+        let (about, kind) = described(self.llm, name, &excerpts).await?;
         let described_at = self.c.count(&labels);
-        Ok(Topic { name: name.to_string(), about, kind, labels, by_text: BTreeMap::new(), described_at })
+        Ok(Topic { name: name.to_string(), about, kind, labels, by_text: BTreeMap::new(), words: Vec::new(), described_at })
     }
 
     fn quote(&self, l: usize, n: usize) -> String {
@@ -1550,6 +1696,30 @@ pub fn with_page_link(list: &str, topic: &str) -> Option<String> {
     let next = (counts + 1..end).find(|&i| is_block(lines[i]) || lines[i].trim().is_empty()).unwrap_or(end);
     let line = format!("{}{link}", &lines[counts][..indent(lines[counts])]);
     lines.insert(next, &line);
+    Some(lines.join("\n") + "\n")
+}
+
+/// Heads the pages of the topics that the user defined.
+const OWN_HEADING: &str = "## Your own topics";
+
+/// The same for a topic of the user, which the list doesn't have.
+pub fn with_own_link(list: &str, topic: &str) -> Option<String> {
+    let link = page_link(topic);
+    if list.lines().any(|l| l.trim() == link) {
+        return None;
+    }
+    let mut lines: Vec<String> = list.lines().map(str::to_string).collect();
+    let is = |line: &str, heading: &str| line.trim_start_matches("- ").trim_end() == heading;
+    // In a vault the sections are headings, with a blank line before and after.
+    let vault = list.lines().any(|l| l.starts_with("## "));
+    if let Some(at) = lines.iter().position(|l| is(l, OWN_HEADING)) {
+        let next = (at + 1..lines.len()).find(|&i| !lines[i].trim().is_empty() && !lines[i].trim_start().contains("::")).unwrap_or(lines.len());
+        lines.insert(next, if vault { link } else { format!("\t{link}") });
+    } else {
+        let at = lines.iter().position(|l| is(l, "## Not used yet")).unwrap_or(lines.len());
+        let section = if vault { vec![OWN_HEADING.into(), String::new(), link, String::new()] } else { vec![format!("- {OWN_HEADING}"), format!("\t{link}")] };
+        lines.splice(at..at, section);
+    }
     Some(lines.join("\n") + "\n")
 }
 
@@ -1889,6 +2059,7 @@ mod tests {
             kind: Kind::Record,
             labels,
             by_text: BTreeMap::new(),
+            words: Vec::new(),
             described_at: 13,
         };
         let subs = c.sub_topics(&t);
@@ -1898,6 +2069,15 @@ mod tests {
         assert_eq!(said[0].1, "[[Travel/Cruise/HAL]] booked / cabin");
         assert_eq!(said.last().unwrap().1, "my own / words");
         assert!(c.is_under(said.last().unwrap().0, &subs[0]) && !c.is_under(said.last().unwrap().0, &subs[1]));
+
+        // As topics of the user they have the same notes, and say the same.
+        assert_eq!(subs.iter().map(|s| c.sub_label(&t, s)).collect::<Vec<_>>(), ["Travel/Cruise", "Travel/Cruise/HAL", "Trip/Bus"]);
+        let own: Vec<Own> = subs.iter().map(|s| Own { name: s.name.replace('/', " "), words: vec![c.sub_label(&t, s)] }).collect();
+        let mut topics = Vec::new();
+        c.add_own(&mut topics, &own, &Memory::new("m"));
+        for (t, s) in topics.iter().zip(&subs) {
+            assert_eq!((c.all_notes(t), c.passages(t)), (s.notes.clone(), c.sub_passages(s)), "{}", t.name);
+        }
     }
 
     #[test]
@@ -2182,5 +2362,78 @@ mod tests {
         assert!(build(&c, &Script::default(), &mut Memory::default(), &|_, _, _| {}).await.is_err());
         let s = Script { subject: "no", ..Default::default() };
         assert!(build(&corpus(), &s, &mut Memory::default(), &|_, _, _| {}).await.is_err());
+    }
+
+    /// Days of games, of which some have "zelda" and only one the label of it, and a page.
+    fn zelda() -> Corpus {
+        let mut files: Vec<_> = (0..12).map(|i| journal(i, &format!("- rent paid\n- [[Games]] level {i}\n\t- of Zelda2, too hard\n- called home\n"))).collect();
+        files.push(journal(12, "- [[Games/Zelda2]]\n- sold the cartridge\n- rent\n"));
+        files.push(journal(13, "- 塞尔达 with a friend\n"));
+        files.push(journal(14, "- europe trip\n"));
+        files.push(("pages/Games___Zelda2.md".into(), "- where the shrines are\n".into()));
+        files.push(("pages/Why zelda is hard.md".into(), "- an article\n".into()));
+        Corpus::from_notes(files)
+    }
+
+    fn mine(words: &[&str]) -> Own {
+        Own { name: "Zelda2".into(), words: words.iter().map(|w| w.to_string()).collect() }
+    }
+
+    #[test]
+    fn a_topic_of_the_user_has_the_notes_with_its_words_and_takes_none_away() {
+        let c = zelda();
+        let memory: Memory = serde_json::from_str(
+            r#"{"model":"m","topics":[{"name":"Games","about":"","kind":"Personal","labels":["Games"],"described_at":13}],"left":[],"lists":{},"texts":{}}"#,
+        )
+        .unwrap();
+        let games = c.all_notes(&c.recall(&memory)[0]);
+        let mut topics = c.recall(&memory);
+        c.add_own(&mut topics, &[mine(&["Zelda", "塞尔达", "eu"])], &memory);
+        assert_eq!(c.all_notes(&topics[0]), games, "an overlap is fine");
+        let t = &topics[1];
+        assert_eq!((t.name.as_str(), t.is_mine(), c.is_listed(t)), ("Zelda2", true, true));
+        assert_eq!(c.all_notes(t).len(), 16, "\"eu\" is not in europe");
+        let titles = |notes: BTreeSet<usize>| notes.into_iter().map(|n| c.title(n).to_string()).collect::<Vec<_>>();
+        assert_eq!(titles(c.own_pages(t)), ["Games/Zelda2"]);
+        assert_eq!(c.parent(t, topics.iter()).map(|p| p.name.as_str()), Some("Games"));
+
+        let said: HashMap<String, String> = c.passages(t).into_iter().map(|(n, text)| (c.title(n).to_string(), text)).collect();
+        assert_eq!(said["Jan 1st, 2025"], "of Zelda2, too hard", "not the rent");
+        assert_eq!(said["Jan 13th, 2025"], "[[Games/Zelda2]] / sold the cartridge / rent", "a word alone heads the next lines");
+        assert_eq!((said["Games/Zelda2"].as_str(), said["Why zelda is hard"].as_str()), ("where the shrines are", "an article"));
+
+        // Found by the model as well: then it has the notes of both.
+        let mut topics = c.recall(&memory);
+        c.add_own(&mut topics, &[Own { name: "games".into(), words: vec!["塞尔达".into()] }], &memory);
+        assert_eq!((topics.len(), c.all_notes(&topics[0]).len()), (1, games.len() + 1));
+        assert!(!topics[0].is_mine() && c.passages(&topics[0]).iter().any(|(_, text)| text.starts_with("塞尔达")));
+        // One that has little to do with any other.
+        c.add_own(&mut topics, &[Own { name: "Trips".into(), words: vec!["europe".into()] }], &memory);
+        assert!(c.parent(&topics[1], topics.iter()).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_topic_of_the_user_is_described_once_for_the_same_words() {
+        let (c, s, mut memory) = (zelda(), Script::default(), Memory::new("m"));
+        for (words, asked) in [(["zelda"], 1), (["zelda"], 1), (["塞尔达"], 2)] {
+            let mut list = TopicList::default();
+            c.add_own(&mut list.topics, &[mine(&words)], &memory);
+            describe_own(&c, &mut list, "Zelda2", &s, &mut memory).await.unwrap();
+            assert_eq!((list.find("Zelda2").unwrap().about.as_str(), s.asked.lock().unwrap().len()), ("What I noted about it", asked));
+        }
+    }
+
+    #[test]
+    fn pages_of_the_users_topics_are_linked_from_the_list() {
+        let link = "- Page: [[fireSeqSearchKnowledgeBase/Zelda2]]";
+        let list = "- ## Records\n\t- **Tea**\n- ## Not used yet\n\t- x\n";
+        let one = with_own_link(list, "Zelda2").unwrap();
+        assert_eq!(one, format!("- ## Records\n\t- **Tea**\n- ## Your own topics\n\t{link}\n- ## Not used yet\n\t- x\n"));
+        assert_eq!(with_own_link(&one, "Zelda2"), None);
+        let two = with_own_link(&one.replace("topics\n", "topics\n  collapsed:: true\n"), "Go").unwrap();
+        assert!(two.contains(&format!("topics\n  collapsed:: true\n\t- Page: [[fireSeqSearchKnowledgeBase/Go]]\n\t{link}\n- ## Not")), "{two}");
+        let vault = with_own_link("---\na: b\n---\n\n## Records\n\n- **Tea**\n\n## Not used yet\n\n- x\n", "Zelda2").unwrap();
+        assert_eq!(vault, format!("---\na: b\n---\n\n## Records\n\n- **Tea**\n\n## Your own topics\n\n{link}\n\n## Not used yet\n\n- x\n"));
+        assert!(with_own_link(&vault, "Go").unwrap().contains(&format!("topics\n\n- Page: [[fireSeqSearchKnowledgeBase/Go]]\n{link}\n")));
     }
 }

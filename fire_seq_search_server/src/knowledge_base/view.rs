@@ -9,9 +9,11 @@ use regex::Regex;
 use super::edits::Edits;
 use super::memory::{text_key, Memory};
 use super::obsidian;
+use super::own::Own;
 use super::repeats::REPEATED;
 use super::topics::{Corpus, Kind, SubTopic, Topic};
 use super::KB_NAMESPACE;
+use crate::word_search::has_word;
 
 const SNIPPET_CHARS: usize = 300;
 const OWN_PAGES: &str = "Your pages";
@@ -27,6 +29,10 @@ pub struct TopicRow {
     pub notes: Option<usize>,
     pub page: bool,
     pub subs: Vec<SubRow>,
+    /// What its notes have, if the user defined it.
+    pub words: Vec<String>,
+    /// The topic that most of its notes are in as well, for one that only the user defined.
+    pub under: Option<String>,
 }
 
 /// A sub-topic, like `Cruise` in `Travel`. Biggest first.
@@ -47,6 +53,9 @@ pub struct TopicView {
     /// Pages first, the topic's own before others, then diary days, newest first.
     pub list: Vec<NoteRow>,
     pub page: Option<PageView>,
+    /// What its notes have, if the user defined it. Of a sub-topic its label, by which it can
+    /// become a topic of the user.
+    pub words: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
@@ -113,8 +122,10 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn new(corpus: Corpus, memory: &Memory) -> Self {
-        let topics = corpus.recall(memory);
+    /// `own` are the topics that the user defined.
+    pub fn new(corpus: Corpus, memory: &Memory, own: &[Own]) -> Self {
+        let mut topics = corpus.recall(memory);
+        corpus.add_own(&mut topics, own, memory);
         let titles = (0..corpus.len()).map(|n| (corpus.title(n).to_lowercase(), n)).collect();
         let read = memory.pages.iter().map(|(name, p)| (name.clone(), p.entries.keys().cloned().collect())).collect();
         let subs = topics.iter().map(|t| (t.name.clone(), corpus.sub_topics(t))).collect();
@@ -133,20 +144,36 @@ impl Snapshot {
             notes: self.topics.iter().find(|t| t.name == *p).map(count),
             page: true,
             subs: self.sub_rows(p),
+            words: Vec::new(),
+            under: None,
         });
         let row = |t: &&Topic| TopicRow {
             name: t.name.clone(),
-            kind: Some(t.kind),
+            kind: (!t.is_mine()).then_some(t.kind),
             notes: Some(count(t)),
             page: pages.contains(&t.name),
             subs: self.sub_rows(&t.name),
+            words: t.words.clone(),
+            under: t.is_mine().then(|| self.corpus.parent(t, listed.iter().copied())).flatten().map(|p| p.name.clone()),
         };
         listed.iter().map(row).chain(gone).collect()
     }
 
+    pub fn corpus(&self) -> &Corpus {
+        &self.corpus
+    }
+
+    /// Whether the panel has a topic of this name already.
+    pub fn has_topic(&self, name: &str) -> bool {
+        self.listed.iter().any(|(t, _)| self.topics[*t].name.to_lowercase() == name.trim().to_lowercase())
+    }
+
     /// The topics of notes that a search found, the likeliest first. Each note votes for its
-    /// topics, the better it was found the more. `found` has their paths, best first.
-    pub fn topics_of(&self, found: &[String]) -> Vec<String> {
+    /// topics, the better it was found the more. `found` has their paths, best first. A
+    /// question with a word of a topic of the user is about that.
+    pub fn topics_of(&self, question: &str, found: &[String]) -> Vec<String> {
+        let question = question.to_lowercase();
+        let named = |t: usize| self.topics[t].words.iter().any(|w| has_word(&question, w));
         let mut votes: HashMap<usize, f32> = HashMap::new();
         for (rank, path) in found.iter().map(|p| p.replace('\\', "/")).enumerate() {
             let Some(n) = (0..self.corpus.len()).find(|&n| self.corpus.rel_path(n) == path) else { continue };
@@ -155,7 +182,7 @@ impl Snapshot {
             }
         }
         let mut best: Vec<(usize, f32)> = votes.into_iter().collect();
-        best.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        best.sort_by(|a, b| named(b.0).cmp(&named(a.0)).then(b.1.total_cmp(&a.1)).then(a.0.cmp(&b.0)));
         best.into_iter().map(|(t, _)| self.topics[t].name.clone()).collect()
     }
 
@@ -179,15 +206,17 @@ impl Snapshot {
         let all: BTreeSet<usize> = on_page.filter_map(|t| self.find(t)).chain(notes.iter().copied()).collect();
         let list = self.rows(all, |n| own.contains(&n), passages);
         let notes = if topic.is_some() { notes.len() } else { list.len() };
-        Some(TopicView { name: name.to_string(), sub: None, notes, subs: self.sub_rows(name), list, page })
+        let words = topic.map_or(Vec::new(), |t| t.words.clone());
+        Some(TopicView { name: name.to_string(), sub: None, notes, subs: self.sub_rows(name), list, page, words })
     }
 
     /// The notes of a sub-topic, with what they say about that.
     pub fn sub_topic(&self, name: &str, sub: &str) -> Option<TopicView> {
         let s = self.subs.get(name)?.iter().find(|s| s.name == sub)?;
         let list = self.rows(s.notes.clone(), |n| self.corpus.is_under(n, s), self.corpus.sub_passages(s));
+        let words = self.topics.iter().find(|t| t.name == name).map(|t| self.corpus.sub_label(t, s)).into_iter().collect();
         let (name, sub) = (name.to_string(), Some(sub.to_string()));
-        Some(TopicView { name, sub, notes: list.len(), subs: Vec::new(), list, page: None })
+        Some(TopicView { name, sub, notes: list.len(), subs: Vec::new(), list, page: None, words })
     }
 
     fn sub_rows(&self, topic: &str) -> Vec<SubRow> {
@@ -383,7 +412,7 @@ mod tests {
 
     fn snapshot() -> Snapshot {
         let (corpus, memory) = notes();
-        Snapshot::new(corpus, &memory)
+        Snapshot::new(corpus, &memory, &[])
     }
 
     fn page(text: &str, original: Option<&str>) -> Option<PageText> {
@@ -397,7 +426,7 @@ mod tests {
 
     #[test]
     fn the_list_has_all_notes_of_a_topic_and_keeps_pages_without_one() {
-        let row = |name: &str, kind, notes, page| TopicRow { name: name.into(), kind, notes, page, subs: vec![] };
+        let row = |name: &str, kind, notes, page| TopicRow { name: name.into(), kind, notes, page, subs: vec![], words: vec![], under: None };
         let s = snapshot();
         assert_eq!(s.topics(&[]), [row("Pet", Some(Kind::Record), Some(18), false)]);
         let pages = ["Pet".to_string(), "Old".to_string()];
@@ -409,8 +438,8 @@ mod tests {
     fn found_notes_vote_for_their_topics() {
         let paths = |p: &[&str]| p.iter().map(|p| p.to_string()).collect::<Vec<_>>();
         let s = snapshot();
-        assert_eq!(s.topics_of(&paths(&["pages/Shoes.md", "journals/2026_02_01.md"])), ["Pet"]);
-        assert!(s.topics_of(&paths(&["pages/Shoes.md", "pages/Gone.md"])).is_empty());
+        assert_eq!(s.topics_of("", &paths(&["pages/Shoes.md", "journals/2026_02_01.md"])), ["Pet"]);
+        assert!(s.topics_of("", &paths(&["pages/Shoes.md", "pages/Gone.md"])).is_empty());
     }
 
     #[test]
@@ -432,7 +461,7 @@ mod tests {
             .map(|d| (format!("journals/2026_01_{d:02}.md"), format!("- [[Pet]] walk\n- {} number {d}", if d < 6 { "[[Pet/Food]] bag" } else { "tea" })))
             .collect();
         files.push(("pages/Pet___food.md".into(), "- the blue bag".into()));
-        let s = Snapshot::new(Corpus::from_notes(files), &memory);
+        let s = Snapshot::new(Corpus::from_notes(files), &memory, &[]);
         let food = SubRow { name: "Food".into(), notes: 6 };
         assert_eq!(s.topics(&[])[0].subs, [food.clone()]);
         let all = s.topic("Pet", None).unwrap();
@@ -470,7 +499,7 @@ mod tests {
         let (corpus, mut memory) = notes();
         let read = KnownPage { entries: BTreeMap::from([(text_key("Feb 1st, 2026", WALK), vec![])]), ..Default::default() };
         memory.pages.insert("Pet".to_string(), read);
-        let t = Snapshot::new(corpus, &memory).topic("Pet", page(&written, Some(&written))).unwrap();
+        let t = Snapshot::new(corpus, &memory, &[]).topic("Pet", page(&written, Some(&written))).unwrap();
         assert_eq!(t.page.unwrap().fresh, 1);
 
         // From an earlier version: what it left out can't be told from what is new.
@@ -521,5 +550,27 @@ mod tests {
                 ("Games/HOI4".to_string(), vec!["lost > Jan 7th, 2026".to_string()]),
             ]
         );
+    }
+
+    #[test]
+    fn a_topic_of_the_user_is_listed_under_the_one_it_shares_its_notes_with() {
+        let (corpus, memory) = notes();
+        let own = super::super::own::parse("- River: river\n- Walks: walk number\n- Bags: bag");
+        let s = Snapshot::new(corpus, &memory, &own);
+        let rows: Vec<_> = s.topics(&["Walks".into()]).into_iter().map(|t| (t.name, t.kind, t.notes, t.page, t.words, t.under)).collect();
+        let row = |name: &str, notes, page, word: &str| (name.to_string(), None, Some(notes), page, vec![word.to_string()], Some("Pet".to_string()));
+        assert_eq!(rows[0].2, Some(18), "Pet keeps its notes");
+        assert_eq!(rows[1..], [row("River", 1, false, "river"), row("Walks", 16, true, "walk number"), row("Bags", 1, false, "bag")]);
+        let t = s.topic("River", None).unwrap();
+        assert_eq!((t.notes, t.list[0].snippet.as_str(), t.words), (1, WALK, vec!["river".to_string()]));
+        assert!(s.has_topic(" walks") && s.has_topic("pet") && !s.has_topic("Tea") && !s.has_topic("walk"));
+
+        // A question with its word is about it, also if Pet has as many of the notes that were found.
+        let found = ["journals/2026_01_02.md".to_string()];
+        assert_eq!(s.topics_of("when was walk number 2?", &found), ["Walks", "Pet"]);
+        assert_eq!(s.topics_of("what about the park?", &found), ["Pet", "Walks"]);
+        // It can be written again, unlike the page of a topic that is gone.
+        let text = "fsq-entries:: 1\n\n- ## Walks (1)\n\t- one [[Jan 2nd, 2026]]\n";
+        assert_eq!(s.topic("Walks", page(text, Some(text))).unwrap().page.unwrap().fixed, None);
     }
 }

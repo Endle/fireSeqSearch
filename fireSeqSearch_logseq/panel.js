@@ -3,11 +3,13 @@
    const panel = fsqPanel(element, { source, host });
 
    source  talks to the server. Every method may return a promise.
-     topics()          -> [{name, kind, notes, page, subs:[{name, notes}]}] or null if there is no topic list yet
-                          kind is 0, 1 or 2: the three sections of the Topic page, or 3: no longer listed there, but it has a page
+     topics()          -> [{name, kind, notes, page, subs:[{name, notes}], words, under}] or null if there is no topic list yet
+                          kind is 0, 1 or 2: the three sections of the Topic page, or 3: no longer listed there, but it has a page,
+                          or 4: only there because the user defined it. That can be without a topic list, too
+                          words: what its notes have, if the user defined it. under: the topic it shares most notes with, or null
                           page: true if a page was generated. notes can be null for kind 3
                           subs: what was filed below it, like Restaurant for [[Food/Restaurant]], biggest first
-     topic(name, sub)  -> {name, sub, notes, subs, list:[note], page: null or
+     topic(name, sub)  -> {name, sub, notes, subs, words, list:[note], page: null or
                            {title, written:'2026-09-20', fresh: 3, edited: 4, sections:[{name, repeated, entries:[{text, notes:[title]}]}]}}
                           list: pages first, the topic's own before others, then days, newest first
                           repeated: its entries say the same again and again, so it opens folded
@@ -24,6 +26,11 @@
                           entries: best first. others: more topics that it may be about. Leave it out if the server can't do that
      pick(text)        -> {yes:[note], maybe:[note]}, what the chat model picks from a long list of search results, best first.
                           Asked after ask(), as there is one chat model. Takes 5 to 10 s too
+     terms(name)       -> {name, notes, words:[{word, notes}]}, the words to find a thing by that could be a topic of the user. The chat
+                          model thinks of them in 1 to 2 s. null if the name is a question, a topic already, or in too few notes.
+                          Leave it out if the server can't do that
+     define(name, words) makes it a topic, and its page. An error says why not. For a sub-topic the words are those of topic(name, sub)
+     openMyTopics()    -> {title} of the page with the topics of the user
      prompts()         -> [{step, when, text}]
      openTopicPage()   -> {title} of the page with the topic list
      makeTopics()      makes the topic list, or makes it again
@@ -55,7 +62,8 @@ const fsqPanel = (function () {
 'use strict';
 
 const SEARCH_PAUSE = 450;
-const KINDS = ['Experiences and opinions', 'Records', 'Study and reference', 'No longer in the list'];
+const KINDS = ['Experiences and opinions', 'Records', 'Study and reference', 'No longer in the list', 'Your own topics'];
+const ORDER = [4, 0, 1, 2, 3], MINE = 4;
 const SUBS_FOUND = 10;     // sub-topics shown by a search
 const MAYBE = 'ask|maybe', MAYBE_NOTES = 'pick|maybe';  // the less certain parts of an answer, folded
 const LONG_PAGE = 60;      // entries. A longer page opens with its sections folded
@@ -85,7 +93,7 @@ return function (root, { source, host = {}, onview = () => {} }) {
     view: 'home', trail: [], opened: null, seen: new Set(), met: new Set(),
     via: null, q: '', hits: null, hitsFor: '', finding: false, asked: null, picks: null,
     topics: undefined, topic: null, parent: null, walking: false, groups: new Set(), folded: new Set(host.folded || []), sure: false, hot: null,
-    server: null, sv: null, prompts: null, open: new Set(),
+    server: null, sv: null, prompts: null, open: new Set(), named: null, making: null,
   };
   let findNo = 0, topicNo = 0, findTimer, scrolls = {}, lastJob = '';
 
@@ -158,16 +166,18 @@ return function (root, { source, host = {}, onview = () => {} }) {
   const bar = ([n, of]) => `<div class="fsq-bar"><i style="width:${of ? 100 * n / of : 0}%"></i></div>`;
   const count = (title, n) => `<h3 class="fsq-h"><span>${esc(title)}</span>${n == null ? '' : `<small>${esc(n)}</small>`}</h3>`;
 
-  function topicRow(t) {
+  function topicRow(t, inside) {
     const m = job(), mine = m && m.page === t.name, k = esc(t.name);
     const slot = mine ? `<span class="mk on">${ring(m.done / m.total)}${steps(m)}</span>`
       : queue().includes(t.name) ? '<span class="mk">waiting</span>'
       : t.page ? `<span class="mk has">${ICON.page}page</span>`
       : !source.makePage ? '' : `<button class="mk btn" data-act="write" data-name="${k}" data-k="w-${k}" tabindex="-1"${chatDown() ? ' disabled title="The chat model isn’t connected"' : ''}>Make page</button>`;
     const said = mine ? ', its page is being written' : t.page ? ', has a page' : '';
-    return `<div class="fsq-row${S.hot === t.name ? ' hot' : ''}"><button class="go" data-act="topic" data-name="${k}" data-k="t-${k}" data-step tabindex="-1" title="${k}" aria-label="${k}${t.notes == null ? '' : ', ' + plural(t.notes, 'note')}${said}">${k}</button>${slot}<span class="ct">${t.notes == null ? '' : num(t.notes)}</span></div>`;
+    return `<div class="fsq-row${S.hot === t.name ? ' hot' : ''}${inside ? ' in' : ''}"><button class="go" data-act="topic" data-name="${k}" data-k="t-${k}" data-step tabindex="-1" title="${k}" aria-label="${k}${t.notes == null ? '' : ', ' + plural(t.notes, 'note')}${said}">${k}</button>${slot}<span class="ct">${t.notes == null ? '' : num(t.notes)}</span></div>`;
   }
 
+  /* A topic of the user comes right after the one it shares most notes with, like Dota2 after Games. */
+  const byParent = T => { const top = T.filter(t => !t.under || !T.some(p => p.name === t.under && p.kind !== MINE)); return { top, below: t => T.filter(x => !top.includes(x) && x.under === t.name).sort(byName) }; };
   const path = sub => sub.split('/').join(' › ');
   function subRow(topic, s, full) {
     const name = (full ? topic + ' › ' : '') + path(s.name), k = esc(`${topic}/${s.name}`);
@@ -180,17 +190,19 @@ return function (root, { source, host = {}, onview = () => {} }) {
       const T = S.topics;
       let list;
       if (T === undefined) list = '<div class="fsq-say soft">Opening…</div>';
-      else if (!T) {
+      else if (!T || !T.some(t => t.kind !== MINE)) {
         const m = job();
         list = m && isList(m) ? `<div class="fsq-say"><h2>Your topics will appear here</h2>${bar([m.done, m.total])}<p>${esc(m.step)}, ${steps(m)}. This usually takes ${takes()}. You can search meanwhile.</p></div>`
           : `<div class="fsq-say"><h2>No topic list yet</h2><p>The chat model can sort your ${ok() && S.server.indexer ? num(S.server.indexer.total_notes) + ' ' : ''}notes into topics. Your notes stay as they are.</p><p class="soft">It takes ${takes()}. Search works meanwhile.</p>${S.sv && S.sv.topicError ? `<p><b>${esc(S.sv.topicError)}</b></p>` : ''}<button class="btn" data-act="make" data-k="make"${chatDown() ? ' disabled' : ''}>Make topic list</button>${chatDown() ? '<p class="soft">The chat model isn’t connected.</p>' : ''}</div>`;
+        if (T) list = `<section>${count(KINDS[MINE], 'notes')}${[...T].sort(byName).map(t => topicRow(t)).join('')}</section>${list}`;
       } else {
-        list = KINDS.map((title, i) => {
-          const t = T.filter(x => (x.kind || 0) === i).sort(byName), id = 'home|' + title, p = t.filter(x => x.page).length;
-          return t.length ? section(title, id, 'h' + i, S.folded.has(id) ? plural(t.length, 'topic') + (p ? `, ${plural(p, 'page')}` : '') : 'notes', () => t.map(topicRow).join('')) : '';
+        const { top, below } = byParent(T);
+        list = ORDER.map(i => {
+          const title = KINDS[i], t = top.filter(x => (x.kind || 0) === i).sort(byName), id = 'home|' + title, p = t.filter(x => x.page).length;
+          return t.length ? section(title, id, 'h' + i, S.folded.has(id) ? plural(t.length, 'topic') + (p ? `, ${plural(p, 'page')}` : '') : 'notes', () => t.map(x => topicRow(x) + below(x).map(y => topicRow(y, true)).join('')).join('')) : '';
         }).join('') + reach();
       }
-      return `${stateLines()}${T ? listBar(T) : ''}<div class="fsq-scroll fsq-home">${list}</div>`;
+      return `${stateLines()}${T && T.some(t => t.kind !== MINE) ? listBar(T) : ''}<div class="fsq-scroll fsq-home">${list}</div>`;
     },
 
     find() {
@@ -208,13 +220,13 @@ return function (root, { source, host = {}, onview = () => {} }) {
           : S.lost ? `<div class="fsq-say"><p><b>The search didn’t answer.</b></p><p class="soft">The server may be busy or still starting. Press Enter to try again.</p></div>`
           : `<div class="fsq-say"><p><b>No note found for “${esc(q)}”.</b></p><p class="soft">The search goes by meaning, in Chinese and English. A few plain words about what happened work best.</p></div>`;
       }
-      return `<div class="fsq-scroll">${tops.length || subs.length ? count('Topics', 'notes') + tops.map(topicRow).join('') + under : ''}${answer(q)}${notes}</div>`;
+      return `<div class="fsq-scroll">${tops.length || subs.length ? count('Topics', 'notes') + tops.map(t => topicRow(t)).join('') + under : ''}${offer(q)}${answer(q)}${notes}</div>`;
     },
 
     topic() {
       const T = S.topic; if (!T) return '<div class="fsq-scroll"><div class="fsq-say soft">Opening…</div></div>';
       const P = T.page, L = T.list, subs = !T.sub && T.subs || [];
-      const head = `<div class="fsq-tt"><div class="hd"><h2>${T.sub ? `<button class="nm" data-act="topic" data-name="${esc(T.name)}" data-k="parent" title="All notes of this topic">${esc(T.name)}</button> › ${esc(path(T.sub))}` : P ? `<button class="nm${P.title === S.opened ? ' here' : ''}" data-act="openpage" data-k="name" title="Show the page">${esc(T.name)}</button>` : esc(T.name)}</h2><span class="sub">${plural(T.notes, 'note')}</span></div>${T.sub ? '' : pageBar(T)}</div>`;
+      const head = `<div class="fsq-tt"><div class="hd"><h2>${T.sub ? `<button class="nm" data-act="topic" data-name="${esc(T.name)}" data-k="parent" title="All notes of this topic">${esc(T.name)}</button> › ${esc(path(T.sub))}` : P ? `<button class="nm${P.title === S.opened ? ' here' : ''}" data-act="openpage" data-k="name" title="Show the page">${esc(T.name)}</button>` : esc(T.name)}</h2><span class="sub">${plural(T.notes, 'note')}</span></div>${T.sub ? subPage(T) : pageBar(T) + alsoIn(T)}${!T.sub && (T.words || []).length ? `<p class="fsq-with">Notes with ${esc(T.words.join(', '))} <button class="link" data-act="openmine" data-k="openmine">Change</button></p>` : ''}</div>`;
       const under = subs.length ? section('Sub-topics', T.name + '|subs', 'subs', 'notes', () => `<div class="fsq-subs">${subs.map(s => subRow(T.name, s)).join('')}</div>`) : '';
       const list = !L.length ? `<div class="fsq-say soft">${esc(T.empty || 'No notes in this topic.')}</div>` : P ? index(T) : byDate(L);
       return `${head}<div class="fsq-scroll">${under}${list}</div>`;
@@ -261,6 +273,21 @@ return function (root, { source, host = {}, onview = () => {} }) {
     return `<div class="fsq-pb row made"><p>${ICON.page}<span>Written ${when}<br><b>${P.fresh ? plural(P.fresh, 'new note') + ' since' : 'Up to date'}</b>${P.edited ? `<br><small>You edited ${plural(P.edited, 'line')}, kept when it is written again</small>` : ''}${P.fixed ? `<br><small>${esc(P.fixed)}</small>` : ''}${left ? `<br><button class="link" data-act="rest" data-k="rest">${plural(left, 'note')} not on the page</button>` : ''}</span></p>${write('Regenerate')}${chatDown() && source.makePage && !P.fixed ? `<p class="in">The chat model isn’t connected. ${fix}</p>` : ''}</div>`;
   }
 
+  /* A topic of the user shares its notes with a bigger one, which may be the page somebody is looking for. */
+  function alsoIn(T) {
+    const all = S.topics || [], t = all.find(x => x.name === T.name), up = t && t.under && all.find(x => x.name === t.under);
+    return up ? `<p class="fsq-with">Also in <button class="link" data-act="also" data-name="${esc(up.name)}" data-k="also">${esc(up.name)}</button>, ${plural(up.notes, 'note')}</p>` : '';
+  }
+
+  /* A sub-topic gets a page by becoming a topic of the user, as the chat model never lists it by itself. */
+  function subPage(T) {
+    const same = name => (S.topics || []).find(t => t.name.toLowerCase() === name.toLowerCase()), last = T.sub.split('/').pop();
+    const label = (T.words || [])[0], name = same(last) ? `${T.name} ${last}` : last;      // Dog/Food is not the topic Food
+    const has = (S.topics || []).find(t => (t.words || []).includes((label || '').toLowerCase())) || [same(last)].find(t => t && t.kind === MINE);
+    if (has) return `<div class="fsq-pb row"><p>${ICON.page}Also a topic: <button class="link" data-act="topic" data-name="${esc(has.name)}" data-k="same">${esc(has.name)}</button></p></div>`;
+    return source.define && label ? `<div class="fsq-pb row"><p>${ICON.page}No page yet</p><button class="btn" data-act="create" data-name="${esc(name)}" data-words="${esc(label)}" data-k="create"${chatDown() ? ' disabled title="The chat model isn’t connected"' : isMaking(name) ? ' disabled' : ''}>Make page</button>${whyNot(name)}</div>` : '';
+  }
+
   /* The notes of a search. Their keys are titles, so that a note keeps the focus when the chat model changes the order. */
   const found = L => L.map(n => noteRow(n, 'n-' + n.title, true)).join('');
   const further = (title, L) => `<div class="fsq-far"><h3 class="fsq-h"><span class="stale">${title}</span></h3>${found(L)}</div>`;
@@ -270,6 +297,17 @@ return function (root, { source, host = {}, onview = () => {} }) {
     return `<h3 class="fsq-h"><span>Notes that fit</span><small aria-live="polite">${r.yes.length || ''}</small></h3>${r.yes.length ? found(r.yes) : '<p class="fsq-end in">The chat model found none that surely fits.</p>'}`
       + (r.maybe.length ? section('Maybe', MAYBE_NOTES, 'pm', r.maybe.length, () => found(r.maybe)) : '') + (left.length ? further('Other results', left) : '');
   }
+
+  /* What was typed can be the name of something that is no topic: dota2. */
+  const namedFor = q => S.named && S.named.q === q ? S.named : {};
+  function offer(q) {
+    const N = namedFor(q).r; if (!N || !source.define) return '';
+    const words = N.words.map(w => w.word), more = words.filter(w => w.toLowerCase() !== N.name.toLowerCase()).map(esc), last = more.pop();
+    const or = last ? (more.length ? ', ' + more.join(', ') : '') + ' or ' + last : '';
+    return `<div class="fsq-ask"><span class="on">${plural(N.notes, 'note')} ${N.notes === 1 ? 'mentions' : 'mention'} <b>${esc(N.name)}</b>${or}.</span><button class="btn" data-act="create" data-name="${esc(N.name)}" data-words="${esc(words.join('\n'))}" data-k="create"${chatDown() || isMaking(N.name) ? ' disabled' : ''}>Make ${esc(N.name)} page</button>${whyNot(N.name)}</div>`;
+  }
+  const isMaking = name => !!S.making && S.making.name === name && !S.making.error;
+  const whyNot = name => S.making && S.making.name === name && S.making.error ? `<p class="in"><b>${esc(S.making.error)}</b></p>` : '';
 
   /* What the topic pages have about the question. The search results stay below it. */
   const canAsk = () => source.ask && !chatDown() && !searchDown();
@@ -283,7 +321,7 @@ return function (root, { source, host = {}, onview = () => {} }) {
     const has = t => (S.topics || []).some(x => x.name === t && x.page), more = A.others.filter(t => t !== r.topic && has(t));
     const also = more.length ? `<p class="fsq-end in">Look in another page: ${more.map(t => `<button class="link" data-act="ask" data-name="${esc(t)}" data-k="ask-${esc(t)}">${esc(t)}</button>`).join(' · ')}</p>` : '';
     if (!r.topic) return '<div class="fsq-say"><p class="soft">None of your topics fits.</p></div>';
-    if (!r.page) return `<div class="fsq-ask"><span>This looks like ${name(r.topic)}, which has no page yet.</span>${source.makePage ? `<button class="btn" data-act="write" data-name="${esc(r.topic)}" data-k="w-${esc(r.topic)}"${job() && job().page === r.topic || queue().includes(r.topic) ? ' disabled' : ''}>Make page</button>` : ''}</div>${also}`;
+    if (!r.page) return `<div class="fsq-ask"><span class="on">This looks like ${name(r.topic)}, which has no page yet.</span>${source.makePage ? `<button class="btn" data-act="write" data-name="${esc(r.topic)}" data-k="w-${esc(r.topic)}"${job() && job().page === r.topic || queue().includes(r.topic) ? ' disabled' : ''}>Make ${esc(r.topic)} page</button>` : ''}</div>${also}`;
     const maybe = r.maybe.length ? section('Maybe', MAYBE, 'am', r.maybe.length, () => rows(r.maybe, 'am')) : '';
     return `<div class="fsq-ans">${head(`From the page ${name(r.topic)}`, r.entries.length || '')}${r.entries.length ? rows(r.entries, 'a') : '<p class="fsq-end in">Nothing on this page fits.</p>'}${maybe}${also}</div>`;
   }
@@ -383,9 +421,9 @@ return function (root, { source, host = {}, onview = () => {} }) {
   function up() {
     if (S.view === 'home') return act.close();
     topicNo++;
-    if (S.view === 'topic' && S.parent) {      // from a sub-topic to its topic
-      const sub = S.topic && S.topic.sub; S.topic = S.parent; S.parent = S.spot = null; render(); refresh();
-      const e = main.querySelector(`[data-k="${CSS.escape(`s-${S.topic.name}/${sub}`)}"]`); if (e) focus(e); return;
+    if (S.view === 'topic' && S.parent) {      // from a sub-topic to its topic, or back to the one that links here
+      const sub = S.topic && S.topic.sub; S.topic = S.parent; S.parent = S.spot = null; const P = S.topic.page; if (sub || !P || P.title === S.opened) render(); else showPage(); refresh();
+      const e = main.querySelector(`[data-k="${CSS.escape(sub ? `s-${S.topic.name}/${sub}` : 'also')}"]`); if (e) focus(e); return;
     }
     if (S.view === 'find') clearFind();
     S.view = S.trail.pop() || 'home'; S.sure = false; if (S.view === 'find' && !S.q.trim()) S.view = 'home';
@@ -407,8 +445,8 @@ return function (root, { source, host = {}, onview = () => {} }) {
     render();
     if (host.open) host.open(title, { sidebar: !!sidebar, from: S.view });
   }
-  async function openTopic(name, sidebar, sub) {
-    const no = ++topicNo; S.parent = sub && S.view === 'topic' ? S.topic : null;
+  async function openTopic(name, sidebar, sub, back) {
+    const no = ++topicNo; S.parent = (sub || back) && S.view === 'topic' ? S.topic : null;
     S.topic = null; S.walking = false; S.spot = null; go('topic');
     const T = await source.topic(name, sub); if (S.view !== 'topic' || no !== topicNo) return;
     S.topic = T; foldLong(T); if (T.page) showPage(sidebar, { top: true }); else render({ top: true });
@@ -440,7 +478,10 @@ return function (root, { source, host = {}, onview = () => {} }) {
     clear() { clearFind(); if (S.view === 'find') S.view = S.trail.pop() || 'home'; input.focus(); render(); },
     topic(b, e) { openTopic(b.dataset.name, e.shiftKey); },
     sub(b) { openTopic(b.dataset.name, false, b.dataset.sub); },
+    also(b, e) { openTopic(b.dataset.name, e.shiftKey, null, true); },
     ask(b) { ask(b.dataset.name); },
+    create(b) { create(b.dataset.name, b.dataset.words.split('\n')); },
+    async openmine() { openPage(source.openMyTopics && await source.openMyTopics()); },
     open(b, e) { openNote(b.dataset.t, e.shiftKey, b.dataset.k); },
     group(b) { const id = b.dataset.id; S.groups.has(id) ? S.groups.delete(id) : S.groups.add(id); render(); },
     fold(b) { const id = b.dataset.id; S.folded.has(id) ? S.folded.delete(id) : S.folded.add(id); render(); if (host.remember) host.remember([...S.folded].filter(x => x.startsWith('home|'))); },
@@ -479,13 +520,31 @@ return function (root, { source, host = {}, onview = () => {} }) {
      page of a topic first, and then picks from the search results. */
   async function ask(topic) {
     const q = S.q.trim(); if (!q || !canAsk()) return;
-    if (!(S.topics || []).length) return pick(q);
+    const naming = topic ? null : name(q);
+    if (!(S.topics || []).some(t => t.kind !== MINE || t.page)) { await naming; return S.q.trim() === q ? pick(q) : undefined; }
     const old = S.asked && S.asked.q === q && S.asked.others || [], A = S.asked = { q, topic, busy: true, others: old };
     S.folded.add(MAYBE); render({ top: true });
     try { A.r = await source.ask(q, topic); } catch (e) { /* said on the screen */ }
+    await naming;            // both at once, so that nothing moves down later
     if (S.asked !== A) return;
     A.busy = false; if (!topic) A.others = A.r && A.r.topic ? [A.r.topic, ...A.r.others] : [];      // all pages to choose from, for this question
     S.spot = null; redraw(); if (S.q.trim() === q) pick(q);
+  }
+  async function name(q) {
+    if (!source.terms || namedFor(q).r !== undefined || namedFor(q).busy) return;
+    const N = S.named = { q, busy: true };
+    try { N.r = await source.terms(q) || null; } catch (e) { /* no offer then */ }
+    N.busy = false; if (S.named === N && S.view === 'find') redraw();
+  }
+
+  /* A topic of the user. Its words can be changed on the page My topics. */
+  async function create(name, words) {
+    if (isMaking(name)) return;
+    const here = () => [S.view, S.q, S.topic && S.topic.sub].join('|'), at = here(), M = S.making = { name }; render();
+    try { await source.define(name, words); } catch (e) { M.error = e.message; }
+    if (M.error) return redraw();
+    S.making = S.named = null; S.topics = await source.topics() || null;
+    if (here() === at) openTopic(name); else redraw();      // not if the user went on meanwhile
   }
   async function pick(q) {
     const P = picksFor(q); if (!source.pick || P.busy || P.r || !canAsk()) return;

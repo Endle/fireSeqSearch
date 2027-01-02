@@ -13,7 +13,7 @@ use regex::Regex;
 use super::edits;
 use super::memory::{text_key, KnownPage, Memory, Sections};
 use super::repeats::{self, REPEATED};
-use super::topics::{Ask, Corpus, Progress, Prompt, Topic, TopicList};
+use super::topics::{Ask, Corpus, Progress, Prompt, Topic};
 
 const PASSAGE_BATCH: usize = 8;
 const MAX_ENTRIES_PER_PASSAGE: usize = 3;
@@ -73,22 +73,20 @@ impl TopicPage {
 }
 
 /// Asks only about passages and entries `memory` doesn't know, and adds the answers.
-/// `None` if there is no such topic.
-pub async fn write<A: Ask>(
+pub(super) async fn write<A: Ask>(
     corpus: &Corpus,
-    list: &TopicList,
-    name: &str,
+    topic: &Topic,
     llm: &A,
     memory: &mut Memory,
     progress: Progress<'_>,
-) -> Result<Option<TopicPage>, String> {
-    let Some(topic) = list.find(name) else { return Ok(None) };
+) -> Result<TopicPage, String> {
+    let name = &topic.name;
     let passages = corpus.passages(topic);
     let mut known = memory.pages.remove(name).unwrap_or_default();
     let w = Writer { c: corpus, t: topic, llm, progress };
     let page = w.run(&passages, &mut known).await;
     memory.pages.insert(name.to_string(), known);
-    page.map(Some)
+    page
 }
 
 struct Passage<'a> {
@@ -447,7 +445,11 @@ impl<A: Ask> Writer<'_, A> {
         known: &mut BTreeMap<String, Vec<String>>,
     ) -> Result<(), String> {
         let names: Vec<&str> = self.c.label_names(self.t).filter(|l| *l != self.t.name).take(LABELS_NAMED).collect();
-        let also = if names.is_empty() { String::new() } else { format!(" It includes: {}.", names.join(", ")) };
+        let also = match &self.t.words {
+            words if !words.is_empty() => format!(" In the notes it is called: {}.", words.join(", ")),
+            _ if names.is_empty() => String::new(),
+            _ => format!(" It includes: {}.", names.join(", ")),
+        };
         let system = prompt
             .replace("{topic}", &self.t.name)
             .replace("{about}", self.t.about.trim_end_matches('.'))
@@ -840,7 +842,7 @@ mod tests {
     async fn page(files: &[(String, String)], s: &Script, memory: &mut Memory) -> Finished {
         let c = Corpus::from_notes(files.iter().cloned());
         let list = topics::build(&c, s, memory, &|_, _, _| {}).await.unwrap();
-        let page = write(&c, &list, "Pet", s, memory, &|_, _, _| {}).await.unwrap().unwrap();
+        let page = write(&c, list.find("Pet").unwrap(), s, memory, &|_, _, _| {}).await.unwrap();
         page.finish(page.body.clone())
     }
 

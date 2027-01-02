@@ -657,7 +657,7 @@ mod tests {
         let result = pages.replace(&KbPage::Topic, &list, backup.path()).unwrap();
         assert_eq!(result.file, format!("{KB_NAMESPACE}/Topic.md"));
         let copy = backup.path().join("copy.md");
-        pages.link_from_list(&copy, "T&T").unwrap();
+        pages.link_from_list(&copy, "T&T", false).unwrap();
         let text = fs::read_to_string(pages.file("Topic").unwrap()).unwrap();
         assert!(text.contains("    - Page: [[fireSeqSearchKnowledgeBase/T&T]]\n\n## Other"));
         assert!(!text.contains("::"));
@@ -688,7 +688,7 @@ mod tests {
         );
         fs::write(pages.file("Topic").unwrap(), "my own list").unwrap();
         assert!(pages.check(&KbPage::Topic).is_err());
-        assert!(pages.link_from_list(&copy, "T&T").is_err());
+        assert!(pages.link_from_list(&copy, "T&T", false).is_err());
     }
 
     const OUTLINE: &str = "- What my dog does
@@ -804,7 +804,7 @@ mod tests {
         let corpus = Corpus::read(root.path(), &NotebookSoftware::Obsidian).unwrap();
         assert_eq!(corpus.len(), 18);
         let memory: Memory = serde_json::from_str(r#"{"model":"m","topics":[{"name":"Coffee","about":"","kind":"Personal","labels":["Coffee"],"described_at":17}],"left":[],"lists":{},"texts":{}}"#).unwrap();
-        let snapshot = Snapshot::new(corpus, &memory);
+        let snapshot = Snapshot::new(corpus, &memory, &[]);
         let original = markdown(
             "m",
             "2027-01-01",

@@ -1,6 +1,7 @@
 // Shared by the Logseq and Obsidian panels. Each host supplies its own transport and navigation.
 const GENERATED = 'fireSeqSearchKnowledgeBase/'
 const TOPIC = 'Topic' // the page with the topic list; the others are called like their topic
+const MY_TOPICS = 'My topics' // the one with the topics that the user defined
 const DEFAULT_SERVER = 'http://127.0.0.1:3030'
 const POLL_MS = 2000
 const ANSWER_MS = 6000 // the server itself waits up to 2 s for a model
@@ -99,7 +100,8 @@ function describe(status, { graph, server, serverCommand, modelCommand, now }) {
 
 const SECTIONS = { Personal: 0, Record: 1, Reference: 2 }
 const NO_LONGER_LISTED = 3
-const toTopic = (t) => ({ ...t, kind: SECTIONS[t.kind] ?? NO_LONGER_LISTED })
+const MINE = 4
+const toTopic = (t) => ({ ...t, kind: SECTIONS[t.kind] ?? (t.words?.length ? MINE : NO_LONGER_LISTED) })
 
 function connectPanel(element, { host, graph: getGraph, settings, serverUrl, call, toNote, leave, announce }) {
   let shown = false // the panel is open
@@ -205,6 +207,28 @@ function connectPanel(element, { host, graph: getGraph, settings, serverUrl, cal
     makeTopics: () => generate(TOPIC),
     startOver: () => generate(TOPIC, true),
     openTopicPage: async () => ({ title: GENERATED + TOPIC }),
+    openMyTopics: async () => ({ title: GENERATED + MY_TOPICS }),
+    async terms(name) {
+      if (!connected) throw new Error('not connected')
+      const found = await call('/kb/terms', { body: { name }, limit: ASK_MS })
+      if (found && !Array.isArray(found.words)) throw new Error('no answer')
+      return found
+    },
+    async define(name, words) {
+      if (!connected) throw new Error('The server isn’t connected.')
+      await Promise.all([name, MY_TOPICS].map((page) => leave(page).catch(() => {})))
+      try {
+        await call('/kb/topics', { body: { name, words } })
+      } catch (e) {
+        // Logseq doesn't say what the server refused, so look whether it is there at all.
+        const there = await call('/status').then(() => true, () => false)
+        throw new Error(there
+          ? 'The server did not take this name. Some characters can’t be in the name of a page.'
+          : 'The server didn’t answer. Is it still running?')
+      }
+      watch()
+      return true
+    },
     async search(text) {
       if (!connected) throw new Error('not connected')
       const hits = await call(`/query/${encodeURIComponent(text)}`, { limit: SEARCH_MS })
