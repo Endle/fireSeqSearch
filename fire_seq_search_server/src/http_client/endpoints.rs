@@ -149,7 +149,7 @@ pub struct TopicQuery {
 }
 
 /// The notes of a topic with what they say about it, and its page if it has one. With
-/// `?sub=Cruise`, only the notes of that sub-topic.
+/// `?sub=Train`, only the notes of that sub-topic.
 pub async fn kb_topic(
     Path(name): Path<String>,
     Query(query): Query<TopicQuery>,

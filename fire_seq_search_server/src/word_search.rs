@@ -19,7 +19,7 @@ const PART_OF_A_WORD: usize = 4;
 #[derive(Debug, PartialEq)]
 pub struct WordMatch {
     pub chunk_id: i64,
-    /// The question is the title of the note, or its last part, as in `Travel/Cruise`.
+    /// The question is the title of the note, or its last part, as in `Travel/Train`.
     pub is_title: bool,
     /// The chunk has the question word for word, and not as the inside of other words.
     pub verbatim: bool,
@@ -140,8 +140,8 @@ fn verbatim_score(question: &str, text: &str) -> f32 {
 }
 
 /// Whether `text` has this name of something, and not as a part of another word. If it isn't
-/// very short, a number or a plural can follow: "dota" is in "dota2" and "tire" in "tires", but
-/// not in "tired", and "eu" is not in "eu4". Both in lowercase.
+/// very short, a number or a plural can follow: "hades" is in "hades2" and "tire" in "tires", but
+/// not in "tired", and "ck" is not in "ck3". Both in lowercase.
 pub fn has_word(text: &str, word: &str) -> bool {
     place_of(text, word).is_some()
 }
@@ -276,13 +276,13 @@ mod tests {
     #[test]
     fn a_title_is_known_in_any_spelling() {
         let titled = |question: &str, title: &str| {
-            let text = format!("# {title}\n\nsomething about the chain of a cruise");
+            let text = format!("# {title}\n\nsomething about the chain of a train");
             word_search(question, &[ChunkDetail { id: 1, note_id: 1, text }])[0].is_title
         };
         assert!(titled("proton proton chain", "Proton-Proton Chain"));
-        assert!(titled("Cruise", "Travel/Cruise"));
-        assert!(titled("travel/cruise", "Travel___Cruise"));
-        assert!(!titled("travel", "Travel/Cruise"));
+        assert!(titled("Train", "Travel/Train"));
+        assert!(titled("travel/train", "Travel___Train"));
+        assert!(!titled("travel", "Travel/Train"));
         assert!(!titled("chain", "Proton-Proton Chain"));
     }
 
@@ -299,10 +299,10 @@ mod tests {
 
     #[test]
     fn a_name_is_not_found_inside_of_another_word() {
-        for (text, word) in [("dota2 after dinner", "dota"), ("two tires", "tire"), ("打dota了", "dota"), ("see [[games/eu4]]", "eu4"), ("去健身房", "健身"), ("the d4-d5", "d4")] {
+        for (text, word) in [("hades2 after dinner", "hades"), ("two tires", "tire"), ("打hades了", "hades"), ("see [[games/ck3]]", "ck3"), ("去图书馆", "图书"), ("the d4-d5", "d4")] {
             assert!(has_word(text, word), "{word} in {text}");
         }
-        for (text, word) in [("so tired", "tire"), ("entire", "tire"), ("eu4", "eu"), ("europe", "eu"), ("dota2x", "dota"), ("gyms", "gym")] {
+        for (text, word) in [("so tired", "tire"), ("entire", "tire"), ("ck3", "ck"), ("ckd", "ck"), ("hades2x", "hades"), ("gyms", "gym")] {
             assert!(!has_word(text, word), "{word} in {text}");
         }
         assert_eq!(place_of("tired of tires", "tire"), Some(9));

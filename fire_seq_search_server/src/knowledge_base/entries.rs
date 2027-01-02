@@ -119,7 +119,7 @@ fn plain(entry: &str, topic: &str) -> Option<String> {
         inside.unwrap_or(s).to_string()
     };
     let mut s = trim(&MARKUP.replace_all(entry, "$1").replace("::", ":"));
-    // "Hakobi: …" or "Hakobi/food: …" on every line of the page called Hakobi.
+    // "Rex: …" or "Rex/food: …" on every line of the page called Rex.
     if let Some(c) = PREFIX.captures(&s) {
         if c[1].split('/').next().unwrap_or_default().trim().to_lowercase() == topic.to_lowercase() {
             s = c[2].to_string();
@@ -450,7 +450,9 @@ impl<A: Ask> Writer<'_, A> {
             _ if names.is_empty() => String::new(),
             _ => format!(" It includes: {}.", names.join(", ")),
         };
-        let system = prompt
+        // Among Chinese notes the model writes about English ones in Chinese too, unless told.
+        let mixed = prompt == ENTRIES && passages.iter().any(|p| language(p.text) == Some("Chinese"));
+        let system = if mixed { prompt.replace(ANY_LANGUAGE, MARKED_LANGUAGE) } else { prompt.to_string() }
             .replace("{topic}", &self.t.name)
             .replace("{about}", self.t.about.trim_end_matches('.'))
             .replace("{also}", &also);
@@ -460,6 +462,7 @@ impl<A: Ask> Writer<'_, A> {
                 known.remove(&p.key);
             }
         }
+        let mark = |p: &Passage| language(p.text).filter(|_| mixed).map_or(String::new(), |l| format!("[{l}] "));
         // Retry skipped or unsupported answers in smaller batches.
         for attempt in 0..2 {
             let size = if self.c.obsidian && attempt > 0 { PASSAGE_BATCH / 2 } else { PASSAGE_BATCH };
@@ -470,7 +473,7 @@ impl<A: Ask> Writer<'_, A> {
                 let texts: Vec<String> = batch
                     .iter()
                     .enumerate()
-                    .map(|(k, p)| format!("{}. ({}) {}", k + 1, self.c.title(p.note), p.text))
+                    .map(|(k, p)| format!("{}. ({}) {}{}", k + 1, self.c.title(p.note), mark(p), p.text))
                     .collect();
                 let reply = self.llm.ask(&system, &texts.join("\n\n"), 700).await?;
                 for (k, answer) in answers(&reply) {
@@ -566,7 +569,7 @@ impl<A: Ask> Writer<'_, A> {
     ) -> Result<Vec<(String, Vec<&'e str>)>, String> {
         let mut s = before.remove(within).unwrap_or_default();
         let title = if within.is_empty() { self.t.name.clone() } else { format!("{}: {within}", self.t.name) };
-        // "规模比2小很多" says little by itself. The title of its note tells more, even if it
+        // "长度比3短一点" says little by itself. The title of its note tells more, even if it
         // is only a date: the entries of one day often belong together.
         let from = |e: &str| {
             let title: String = found[e].last().map_or("", |n| self.c.subject(*n)).chars().take(MAX_TITLE_CHARS).collect();
@@ -641,6 +644,24 @@ impl<A: Ask> Writer<'_, A> {
     }
 }
 
+/// Chinese if it has more Chinese characters than other words. Anything in plain letters
+/// passes for English. `None` for the rest, such as Japanese or German: better no name
+/// than a wrong one.
+fn language(text: &str) -> Option<&'static str> {
+    let is_kana = |c: char| matches!(c, '\u{3040}'..='\u{30FF}');
+    let is_chinese = |c: char| matches!(c, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}');
+    let words = text.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| w.len() > 1).count();
+    if text.contains(is_kana) {
+        None
+    } else if text.chars().filter(|&c| is_chinese(c)).count() > words {
+        Some("Chinese")
+    } else if words > 0 && text.chars().all(|c| !c.is_alphabetic() || c.is_ascii() || is_chinese(c)) {
+        Some("English")
+    } else {
+        None
+    }
+}
+
 // ---------------------------------------------------------------- the prompts
 
 const VAULT_ENTRIES: &str = r#"Make a searchable index of private notes about "{topic}": {about}.{also}
@@ -655,10 +676,14 @@ Use the language of the supplied entries. For English entries write only English
 One entry per line, no commentary."#;
 
 const ENTRIES: &str = r#"You make the index of one person's private notes, like the index at the back of a book. This part is about "{topic}": {about}.{also}
-For each numbered passage, write index entries for what it says about this topic. An entry names the thing and what is said about it, in 3 to 12 words, for example "剑星：画面晃动" or "Costco card: price after renewal". Use the language and the names of the passage. Do not judge the writer, do not give advice, and do not add anything that is not in the passage. At most 3 entries for one passage, the most specific ones. Leave out everything that is not about "{topic}". If nothing in the passage is, write None.
+For each numbered passage, write index entries for what it says about this topic. An entry names the thing and what is said about it, in 3 to 12 words, for example "旧相机：快门卡住" or "library card: fee for late returns". Use the language and the names of the passage. Do not judge the writer, do not give advice, and do not add anything that is not in the passage. At most 3 entries for one passage, the most specific ones. Leave out everything that is not about "{topic}". If nothing in the passage is, write None.
 Output one line per passage and nothing else: the number, "=>", and the entries separated by ";". For example:
 1 => first entry; second entry
 2 => None"#;
+
+/// The sentence of `ENTRIES` about the language, and what it is if the passages are marked.
+const ANY_LANGUAGE: &str = "Use the language and the names of the passage.";
+const MARKED_LANGUAGE: &str = "Each passage starts with its language in brackets: write its entries in that language, with the names of the passage.";
 
 const MENTIONS: &str = r#"Each numbered passage is from one person's private notes and was filed under "{topic}": {about}.{also}
 At first sight nothing in it is about that, but a short mention counts too, such as a single to-do. Copy the few words of the passage that have to do with "{topic}", 2 to 12 words, without changing them. At most 2 such mentions for one passage. Do not copy anything else. If there really is none, write None.
@@ -667,7 +692,7 @@ Output one line per passage and nothing else: the number, "=>", and the mentions
 2 => None"#;
 
 const COMBINE: &str = r#"The index entries below all come from one note, "{title}", and stand on a page about "{topic}". They are too many: an index leads to a note, it does not retell it. Replace them by at most {max} that say what the note is about, so that its owner recognises it. {kind}
-An entry names a subject and what about it, in 3 to 12 words, for example "剑星：画面晃动" or "Costco card: price after renewal". Leave out single arguments and details. Never join two unrelated things in one entry, and do not add anything that is not in the entries. Use the language of the entries.
+An entry names a subject and what about it, in 3 to 12 words, for example "旧相机：快门卡住" or "library card: fee for late returns". Leave out single arguments and details. Never join two unrelated things in one entry, and do not add anything that is not in the entries. Use the language of the entries.
 Output one entry per line and nothing else."#;
 
 /// The `{kind}` of note.
@@ -689,7 +714,7 @@ pub const VAULT_PROMPTS: [Prompt; 5] = prompts(VAULT_ENTRIES, VAULT_COMBINE);
 
 const fn prompts(entries: &'static str, combine: &'static str) -> [Prompt; 5] {
     [
-        Prompt { step: "Write the entries", when: "For what the notes of the topic say, 8 passages of about 600 characters at a time.", text: entries },
+        Prompt { step: "Write the entries", when: "For what the notes of the topic say, 8 passages of about 600 characters at a time. If some are Chinese, each is marked with its language, and has to get entries in that.", text: entries },
         Prompt { step: "Look for short mentions", when: "For the notes that gave no entry, 8 passages at a time.", text: MENTIONS },
         Prompt { step: "Combine the entries of long notes", when: "For each page with more than 3 entries, each article or paper with more than 1, each diary day with more than 6, and each page that lists things by date with more than 12.", text: combine },
         Prompt { step: "Name the sections", when: "Once, with the entries, and once more for each section with more than 30 of them.", text: SECTIONS },
@@ -724,9 +749,9 @@ mod tests {
             ["Ordered NS2 bundle · $790.99 with game"]);
         assert_eq!(compact_passage(&["[ ] Buy rice".into(), "before the long weekend in the mountains with Mei and Jules".into()], ""),
             ["Buy rice", "before the long weekend in the mountains with Mei and Jules"]);
-        let games = ["剑星：画面晃动让人头晕，只能玩半小时".to_string(), "黑神话：第三章的路太难找".to_string()];
+        let games = ["星际花园：画面太暗看不清，只能玩半小时".to_string(), "纸船冒险：第三章的路太难找".to_string()];
         assert_eq!(compact_passage(&games, ""), games);
-        assert_eq!(compact_passage(&["剑星".into(), "画面晃动".into()], ""), ["剑星 · 画面晃动"]);
+        assert_eq!(compact_passage(&["旧相机".into(), "快门卡住".into()], ""), ["旧相机 · 快门卡住"]);
     }
 
     #[test]
@@ -739,7 +764,7 @@ mod tests {
         assert!(!check("Shop/Log", bill));
         assert!(!check("大米 $50", bill));
         assert!(check("大米 $50", "大米 $50.00"));
-        assert!(supported("信用卡: $50 back", "$50.00 back", "2026-01-02", "信用卡"));
+        assert!(supported("园艺: $50 back", "$50.00 back", "2026-01-02", "园艺"));
         // The same amount in another form.
         for source in ["Flight $1,000.50", "Flight 1000.5 CAD", "Flight: CA$1000.50"] {
             assert!(check("Flight for $1,000.50", source), "{source}");
@@ -763,7 +788,7 @@ mod tests {
         let mut files: Vec<_> = (0..16).map(|i| day(i, &format!("- [[Pet]] walk number {i} in the park with {}\n- paid the rent\n", MET[i]))).collect();
         files.push(day(20, "- the vet looked at her paw for a long time and found nothing at all\n"));
         files.push(("pages/Pet___food.md".into(), "- TODO buy the blue bag of food again, she liked it\n".into()));
-        files.push(("pages/Pet___license.md".into(), "- silent page about the license and what it costs\n".into()));
+        files.push(("pages/Pet___papers.md".into(), "- silent page about the license and what it costs\n".into()));
         files.push(("pages/prices.md".into(), "- eggs are 3.69 this week at the market\n- toys\n\t- [[Pet]]\n- milk is 5.20\n".into()));
         files
     }
@@ -916,8 +941,8 @@ mod tests {
         }
         let read = s.asked(ENTRIES).join("\n");
         assert!(!read.contains("rent") && !read.contains("eggs") && !read.contains("milk"), "{read}");
-        assert!(read.contains("toys") && read.contains("the vet looked"), "{read}");
-        assert!(page.body.starts_with("- What my dog does\n- Your pages: [[Pet/food]] [[Pet/license]]\n- ## Walks (16)\n"), "{}", page.body);
+        assert!(read.contains("papers") && read.contains("the vet looked"), "{read}");
+        assert!(page.body.starts_with("- What my dog does\n- Your pages: [[Pet/food]] [[Pet/papers]]\n- ## Walks (16)\n"), "{}", page.body);
         assert!(page.body.contains("- ## Shopping (1)\n\t- buy the blue bag of food again, she liked it [[Pet/food]]\n"), "{}", page.body);
         // The newest day comes first.
         assert!(page.body.find("walk number 15").unwrap() < page.body.find("walk number 2 ").unwrap());
@@ -1027,6 +1052,29 @@ mod tests {
         let s = Script::default();
         assert_eq!(page(&notes(), &s, &mut memory).await.body, body);
         assert_eq!(s.asked(SECTIONS).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn passages_say_their_language_among_chinese_ones() {
+        for (text, is) in [
+            ("DONE renew the license", Some("English")), ("买了 two toys，很喜欢", Some("Chinese")), ("went to 公园 with the dog", Some("English")),
+            ("Der Hund mag Käse", None), ("犬と公園に行った", None), ("12 / 30", None),
+        ] {
+            assert_eq!(language(text), is, "{text}");
+        }
+        let s = Script::default();
+        page(&notes(), &s, &mut Memory::default()).await;
+        assert!(!s.asked(ENTRIES).join("\n").contains("[English]"));
+        let told = |s: &Script, what: &str| s.asked.lock().unwrap().iter().any(|(system, _)| system.contains(what));
+        assert!(told(&s, ANY_LANGUAGE) && !told(&s, MARKED_LANGUAGE));
+        let mut files = notes();
+        files.push(day(31, "- [[Pet]] 今天带狗去公园走了很久，它很高兴\n"));
+        let s = Script::default();
+        page(&files, &s, &mut Memory::default()).await;
+        let read = s.asked(ENTRIES).join("\n");
+        assert!(read.contains(") [Chinese] ") && read.contains(") [English] "), "{read}");
+        assert!(told(&s, MARKED_LANGUAGE) && !told(&s, ANY_LANGUAGE));
+        assert!(!s.asked(MENTIONS).join("\n").contains("[English]"));
     }
 
     #[tokio::test]

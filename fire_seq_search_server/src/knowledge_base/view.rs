@@ -35,7 +35,7 @@ pub struct TopicRow {
     pub under: Option<String>,
 }
 
-/// A sub-topic, like `Cruise` in `Travel`. Biggest first.
+/// A sub-topic, like `Train` in `Travel`. Biggest first.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct SubRow {
     pub name: String,
@@ -535,7 +535,7 @@ mod tests {
 
     #[test]
     fn pages_in_another_form_can_be_read_too() {
-        let text = "fsq-sources:: 3\n- ## 喜欢的（2）\n\t- **Noodle House** · ramen — good [[Jan 2nd, 2026]]\n\t  id:: 1-2\n\t\t- North\n\t\t- > good [[Jan 2nd, 2026]]\n\t\t- > again [[Jan 5th, 2026]]\n\t- **Road trip** [[Jan 3rd, 2026]] – [[Jan 4th, 2026]] — long · [[Travel]]\n- ## [[Games/EU4]]\n\t- [[Jan 6th, 2026]]\n\t- no link here\n- ## [[Games/HOI4]]\n\t- lost [[Jan 7th, 2026]]\n";
+        let text = "fsq-sources:: 3\n- ## 喜欢的（2）\n\t- **Noodle House** · ramen — good [[Jan 2nd, 2026]]\n\t  id:: 1-2\n\t\t- North\n\t\t- > good [[Jan 2nd, 2026]]\n\t\t- > again [[Jan 5th, 2026]]\n\t- **Road trip** [[Jan 3rd, 2026]] – [[Jan 4th, 2026]] — long · [[Travel]]\n- ## [[Games/Chess]]\n\t- [[Jan 6th, 2026]]\n\t- no link here\n- ## [[Games/HOI4]]\n\t- lost [[Jan 7th, 2026]]\n";
         assert_eq!(
             shape(text),
             [
@@ -546,7 +546,7 @@ mod tests {
                         "Road trip Jan 3rd, 2026 – Jan 4th, 2026 — long > Jan 3rd, 2026 + Jan 4th, 2026 + Travel".to_string(),
                     ]
                 ),
-                ("Games/EU4".to_string(), vec!["Games/EU4 > Games/EU4".to_string(), "Jan 6th, 2026 > Jan 6th, 2026".to_string()]),
+                ("Games/Chess".to_string(), vec!["Games/Chess > Games/Chess".to_string(), "Jan 6th, 2026 > Jan 6th, 2026".to_string()]),
                 ("Games/HOI4".to_string(), vec!["lost > Jan 7th, 2026".to_string()]),
             ]
         );

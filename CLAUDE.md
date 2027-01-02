@@ -28,7 +28,7 @@ so finding them is enough.
   `GET /kb/prompts` — the prompts of each page, read-only, for the panel.
   `GET /kb/topics` — the topics with their number of notes, `null` without a `Topic` page;
   `GET /kb/topics/:name` — the notes of a topic with what they say about it, and its page
-  as sections and entries. With `?sub=Cruise`, only the notes of that sub-topic. Both are
+  as sections and entries. With `?sub=Train`, only the notes of that sub-topic. Both are
   worked out from the notes as they are now (`view.rs`), without asking the model.
   `POST /kb/ask` — body `{question, topic?}`: the entries of a topic's page that fit the question,
   `{topic, page, entries, maybe, list, others}`. `page` is `null` if the topic has none. Takes as long
@@ -171,8 +171,8 @@ so finding them is enough.
   user can write only in Markdown (paragraphs, tables, numbered lists, `###`) is a block
   with `NO_BULLET` in front there. Obsidian indents with tabs and the server with four
   spaces, so count columns.
-- **A topic's page is only replaced if it has `fsq-entries`.** The author's Food, Games
-  and Travel pages come from a prototype and are corrected by hand.
+- **A topic's page is only replaced if it has `fsq-entries`.** A few of the author's
+  pages come from a prototype and are corrected by hand.
 - **Generate = force regenerate.** `Topic` is replaced, hand edits included. The
   old text is first copied next to the database (`<db>.kb_backup/`). A failed job
   leaves the page alone.
@@ -196,9 +196,9 @@ so finding them is enough.
   25 entries in 4 places, and 19 notes gave 225 of the 357 entries of a page. So the
   entries of such a note are shown to it together once more. Letting it choose the best
   ones instead kept details and lost the subject. Days got 6 because 3 lost whole
-  subjects. Lists got 12 because 3 turned a page of trips into "北美各地行程记录". A higher
+  subjects. Lists got 12 because 3 turned a page with a list into the name of its kind. A higher
   limit alone gives only categories there; the prompt has to ask for names.
-- **Repeats are folded** (`repeats.rs`): "3rd reload in April" and 51 more like it came first in
+- **Repeats are folded** (`repeats.rs`): "2nd refill in July" (made up) and 51 more like it came first in
   a section and buried what mattered. They are the last part of their section now, `collapsed::`, with
   all their links; one of them is filed for all. Found by code alone: without numbers and dates, every
   word of an entry has to be in 3 of a group of 8 or more. In 1,841 entries of six real pages that found one
@@ -209,8 +209,8 @@ so finding them is enough.
   and is asked for again in another order: the same question gets the same answer.
 - **A section has an explanation** (`Sections::about`, not on the page), and an entry is
   filed with the title of its note, even if that is a date. With the bare names 71 of 200
-  entries of one page were in the wrong place, and "Other" was almost never used: 茶饭, a
-  website, was taken for small talk and got films, news and an article about 996. Of 77
+  entries of one page were in the wrong place, and "Other" was almost never used: a
+  section named after a website was taken for small talk and got all sorts of things. Of 77
   wrong ones (the same question again), titles alone left 60, explanations alone 56, the
   stricter question alone 47, all three 21. Names the model explains itself left about 10.
   The title of a clipped article goes without its website (`subject`).
@@ -223,7 +223,7 @@ so finding them is enough.
   the rest of `Topic`, hand edits included, stays.
 - **The page is the only store of its entries.** The panel reads them back from the
   Markdown (`view::sections`), so hand edits show up in it. It reads the prototype's form
-  (Food, Games, Travel) too; those have `fixed`, and the panel has no Regenerate there.
+  too; those pages have `fixed`, and the panel has no Regenerate there.
 - **`edited`** is the number of lines that the user changed, also before the last run. Folding
   a block is not an edit. `fresh` is the number of notes that came to the topic after it was
   written: neither linked in `<db>.kb_written/` nor among the texts it was made from.
@@ -241,30 +241,31 @@ so finding them is enough.
   index*: all labels with their notes, made by code alone. *Candidate*: a label with
   ≥10 notes. *Topic*: an accepted candidate plus the labels filed under it; *listed*
   with ≥15 notes. *Loose note*: no listed topic reaches it through a label.
-  *Sub-topic*: what the user filed below a topic (`Travel/Cruise`), with ≥5 notes.
+  *Sub-topic*: what the user filed below a topic (`Travel/Train`), with ≥5 notes.
 - **Sub-topics are only shown in the panel**, in its search and at the top of their topic,
   not on its first screen: that would add 124 rows to 39. The model isn't asked about them. They get a page only
-  if the user asks for one, by becoming a topic of the user with its label as the word (`- Cruise: Travel/Cruise`).
+  if the user asks for one, by becoming a topic of the user with its label as the word (`- Train: Travel/Train`).
   So it has the notes that the panel shows for it, and not each one with the word "air".
   Looked into 2027-01-01 for the biggest five (30 to 85 notes): the page of the topic has all their
-  notes already, mostly in one section. And the number of notes says little: the biggest was one event, 85 times.
-  Searching "restaurant" used to give 10 of the 44 notes of `Food/Restaurant`. Notes
+  notes already, mostly in one section. And the number of notes says little: the biggest was the same small record, 85 times.
+  Searching for the name of one used to give 10 of its 44 notes. Notes
   found by their text count for the topic only.
-- **Topics of the user** (`own.rs`) are lines on the page `My topics`, `- Dota2: dota, dota2`. The server adds or
+- **Topics of the user** (`own.rs`) are lines on the page `My topics`, `- Hades2: hades, hades2`. The server adds or
   changes one line there and never writes the page anew, so it survives a start over and another model. They are for
-  what has too few labels to be found: 34 notes mention dota and 3 have its label. Their notes are those with one of
-  the words (`has_word`: whole words, and from 4 letters on also with a number or an s behind: "dota" in "dota2",
+  what has too few labels to be found: 34 notes mention one game and 3 have its label. Their notes are those with one of
+  the words (`has_word`: whole words, and from 4 letters on also with a number or an s behind: "hades" in "hades2",
   "tire" in "tires" but not in "tired"). Nothing is sorted by its text for them, so a page takes half a minute and
   needs no `Topic` list. If the model has a topic of the same name, that gets the notes as well.
-- **Pages may overlap**, the author's wish: Dota2 takes nothing from Games, nor Cruise from Travel. Don't remove
+- **Pages may overlap**, the author's wish: Hades2 takes nothing from Games, nor Train from Travel. Don't remove
   doubles between pages. The panel lists such a topic under the one that has at least half of its notes,
   and its screen links there ("Also in Coffee, 36 notes").
   One step of indentation is enough there, the author doesn't need a good hierarchy.
 - **One click makes the page** of a typed name. A form to check the words first was built and put off by the author as
   too heavy, so the words have to be good without it, and are corrected on `My topics`.
 - **The model only thinks of words, code counts them** (`own::offer`). Words in no note, in over 5 times as many
-  as the name itself (twice for two letters, like "AM" for airmiles), or with another of the words in them are left out. The 5 is there for "RD" (38 notes, rustdesk has 6) and "cruise" (65, for MSC 邮轮), while "dota"
-  and "gym" have about 3 times as many as what was typed. Asking for no unusual abbreviations lost "D4" and "Torn". Measured
+  as the name itself (twice for two letters), or with another of the words in them are left out. The 5 is there for
+  a short form that means something else as well (38 notes, its name has 6) and for what the thing belongs to (65), while
+  good words have about 3 times as many as what was typed. Asking for no unusual abbreviations lost right ones. Measured
   2027-01-02 with 12 names: 109 notes as typed, 273 with the words, and 68 of 105 sampled new ones were right, by
   Qwen4's own judgement and before whole words were required. For questions the words were useless (0 of 20), so those
   are not sent (`is_name`).
@@ -284,7 +285,7 @@ so finding them is enough.
   part, and their loose notes count towards the 15. `fsq-notes` on the page says how
   many notes it leads to.
 - **Labelled diary days are sorted by their text too**, without the lines around their
-  labels: a day labelled `Gym` can go on about the dog. In parts of 300 characters with
+  labels: a day labelled with one subject can go on about another. In parts of 300 characters with
   a question of its own (`SORT_DAYS`): a sample of 40 days gained 62 topics, of which
   about 42 right and 6 wrong, against 38 and 14 of 76 with the question for loose notes
   on the whole day. Not done for pages: of 20, 6 gained one, nearly all a neighbouring
@@ -301,6 +302,13 @@ so finding them is enough.
   remembered; sections are named anew once there are half as many entries again.
   `plain()` takes out what Logseq would act on: a copied `TODO` would turn up in the
   user's task queries.
+- **Code says which language a passage is in** (`language`, `MARKED_LANGUAGE`), if a topic has Chinese notes: among those the
+  model writes about English ones in Chinese too. Measured 2027-01-02. On five requests that are mostly English: 39 of 59
+  entries for English passages were in Chinese, and 2 of 63 with the mark. On two whole pages: 18 of 236 entries for Chinese
+  notes were in English, now 1 of 239; 38 of 58 for English notes were in Chinese, now 34 of 60, so a short English to-do
+  among Chinese ones still gets a Chinese entry. Sentences that leave it to the model fixed one and broke the other, and
+  even the examples in the prompt change this, so compare before changing one. In a notebook in one language nothing is
+  marked. Vaults have their own prompt and no marks.
 - **A question goes against a page** (`questions.rs`), the author's idea. The model sees all entries
   with numbers and answers with numbers, so it can't make anything up, and a list with links is
   what the old `/ask` lacked: that missed notes and explained things out of the model's own knowledge.
@@ -330,6 +338,9 @@ so finding them is enough.
 - **No CORS headers.** `/kb/generate` takes JSON only, so a website would need a
   preflight that never succeeds. The plugins use `logseq.Request` and Obsidian's
   `requestUrl` to make requests outside the browser.
+
+- **Nothing from the author's notebook in this repository**, which is public: examples in prompts, tests, comments and
+  here are made up, and checked against the notebook. The panel shows the prompts to everybody.
 
 ## Don't propose these
 
@@ -412,8 +423,8 @@ so finding them is enough.
 
   `.claude/agents/obsidian-smoke.md` drives both and judges snippet
   *quality* — the part the script can't assert.
-- **Eval regression set:** `tests/eval_retrieval.py` (built-in set = the author's
-  Logseq corpus; `--set FILE --base URL` runs a portable set, e.g.
+- **Eval regression set:** `tests/eval_retrieval.py` (without `--set` it takes the
+  author's own searches from `private_notes/logseq_eval.json`, not committed; `--set FILE --base URL` runs a portable set, e.g.
   `tests/astro_wiki_eval.json` for the Obsidian full smoke)
 - **Manual HTTP client** for a live server on `127.0.0.1:3030`: `tests/test_endpoints.py <query>`
   renders `/query` hits.

@@ -392,7 +392,7 @@ pub fn define(app: &AppState, job: &KbJob, name: &str, words: &[String]) -> Resu
         return Ok(None);
     }
     let _one_at_a_time = job.own.lock().unwrap();
-    // "dota2" changes `Dota2`, and doesn't give it another page.
+    // "hades2" changes `Hades2`, and doesn't give it another page.
     let name = pages.own().into_iter().map(|o| o.name).find(|n| n.to_lowercase() == name.to_lowercase()).unwrap_or(name);
     pages.define(&Own { name: name.clone(), words })?;
     find(app, job, &name).map(Some).ok_or_else(|| format!("{name} was not found again in {MY_TOPICS}"))
@@ -917,13 +917,13 @@ mod tests {
         for config in ["{:file/name-format :triple-lowbar}", ""] {
             let g = graph(config);
             assert!(pages(g.path()).topics().is_empty());
-            for page in [KbPage::Topic, KbPage::Of("C#: why?".to_string()), KbPage::Of("信用卡".to_string())] {
+            for page in [KbPage::Topic, KbPage::Of("C#: why?".to_string()), KbPage::Of("园艺".to_string())] {
                 pages(g.path()).replace(&page, "fsq-updated:: 2026-01-02\n", &g.path().join("b")).unwrap();
             }
             for other in ["Food.md", "fireSeqSearchKnowledgeBase___Food___old.md", "fireSeqSearchKnowledgeBase.md"] {
                 std::fs::write(g.path().join("pages").join(other), "").unwrap();
             }
-            assert_eq!(pages(g.path()).topics(), ["C#: why?", "信用卡"]);
+            assert_eq!(pages(g.path()).topics(), ["C#: why?", "园艺"]);
             let infos = pages(g.path()).infos();
             assert_eq!((infos.len(), &infos[0].page), (3, &KbPage::Topic));
             assert!(infos.iter().all(|i| i.changed_at > 0));

@@ -1,5 +1,5 @@
-//! Finds the entries of a page that say the same again and again, such as "3rd reload in
-//! April" and "4th reload in May". They would bury the others, so the page folds them.
+//! Finds the entries of a page that say the same again and again, such as "2nd refill in
+//! July" and "5th refill in June". They would bury the others, so the page folds them.
 //!
 //! Done by counting words, without a model: an entry is a repeat if, without its numbers
 //! and dates, every word of it is in some of the others too. So "Alder: delivered"
@@ -94,24 +94,24 @@ mod tests {
     use super::*;
 
     const LOADS: [&str; 10] = [
-        "LoadCard: 2nd reload in May at Corner Shop",
-        "LoadCard: 4th reload in April",
-        "LoadCard: 3rd use in Dec at Corner Shop",
-        "LoadCard：本月第4次充值",
-        "loadcard九月第三次充值400",
-        "LoadCard: 7月第1次充值",
-        "LoadCard: 1st use in Jan",
-        "LoadCard: 4th use in Feb, corner shop",
-        "LoadCard: April 19th reload at Corner Shop",
-        "LoadCard: 2nd use in November",
+        "BusPass: 5th refill in June at Corner Shop",
+        "BusPass: 2nd refill in July",
+        "BusPass: 4th use in Nov at Corner Shop",
+        "BusPass：本月第4次充值",
+        "buspass十月第二次充值50",
+        "BusPass: 7月第1次充值",
+        "BusPass: 1st use in Jan",
+        "BusPass: 4th use in Feb, corner shop",
+        "BusPass: August 6th refill at Corner Shop",
+        "BusPass: 2nd use in November",
     ];
 
     #[test]
     fn the_same_again_is_one_group_in_any_language() {
-        let others = ["LoadCard充值失败并退款", "LoadCard: 3rd use near the library", "LoadCard fees compared", "Shop: new opening hours in May"];
+        let others = ["BusPass充值失败并退款", "BusPass: 3rd use near the library", "BusPass fees compared", "Shop: new opening hours in May"];
         let all: Vec<&str> = LOADS[..5].iter().chain(&others).chain(&LOADS[5..]).copied().collect();
         // What says anything more stays out, and so visible.
-        assert_eq!(find(&all), [("LoadCard".to_string(), LOADS.to_vec())]);
+        assert_eq!(find(&all), [("BusPass".to_string(), LOADS.to_vec())]);
     }
 
     #[test]
@@ -129,7 +129,7 @@ mod tests {
         let walks: Vec<String> = (1..=9).map(|i| format!("{i}月{i}日早上遛狗{}", ["", "半小时"][i % 2])).collect();
         let all: Vec<&str> = walks.iter().map(String::as_str).chain(LOADS).collect();
         let names: Vec<(String, usize)> = find(&all).into_iter().map(|(n, g)| (n, g.len())).collect();
-        assert_eq!(names, [("LoadCard".to_string(), 10), ("早上遛狗".to_string(), 9)]);
+        assert_eq!(names, [("BusPass".to_string(), 10), ("早上遛狗".to_string(), 9)]);
     }
 
     #[test]

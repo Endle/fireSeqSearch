@@ -6,12 +6,12 @@ expected page title appears in the top-K results, and (if the entry names a
 `max_rank`) whether it appears that high.
 
 Designed to be re-run after every change so regressions are visible
-instead of vibes-based. Edit EVAL_SET with queries you
+instead of vibes-based. Fill a set with queries you
 remember the answers to; each value is a list of acceptable page titles
 (any match counts as a pass).
 
-The built-in set below is the author's Logseq corpus. `--set FILE`
-loads a portable set instead — that's how the Obsidian smoke test grades
+Without `--set` it takes `private_notes/logseq_eval.json`, for your own
+notebook (git-ignored). `--set FILE` loads another set — that's how the Obsidian smoke test grades
 ranking against the AstroWiki vault (tests/astro_wiki_eval.json):
 
     {"top_k": 5,
@@ -27,29 +27,16 @@ import json
 import sys
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 BASE = "http://127.0.0.1:3030"
 TOP_K = 5
 TIMEOUT = 30
 
 
-# Personal eval set. Add more entries as you find queries that should
-# always work. Each value is a list — a hit on ANY of the listed page
-# titles passes that query.
-EVAL_SET = {
-    "softmax": ["Softmax"],
-    "what is softmax?": ["Softmax"],
-    "coffee machine": [
-        "Home In Canada/Electronics/CoffeeMachine",
-        "Home In Canada___Electronics___CoffeeMachine",
-    ],
-    "what coffee machine do I have at home?": [
-        "Home In Canada/Electronics/CoffeeMachine",
-        "Home In Canada___Electronics___CoffeeMachine",
-    ],
-    "cruise": ["Travel/Cruise", "Travel___Cruise"],
-    # add more pairs here
-}
+# The author's own searches, which are not in the repository. Same form as `--set FILE`.
+PERSONAL_SET = Path(__file__).resolve().parent.parent / "private_notes" / "logseq_eval.json"
+EVAL_SET = {}
 
 
 def fetch_query(term):
@@ -109,7 +96,7 @@ def run_retrieval_eval():
 
 
 def load_set(path):
-    """Replace the built-in Logseq set with a portable one from JSON."""
+    """Read the queries and their expected titles from JSON."""
     global EVAL_SET, TOP_K
     with open(path) as f:
         spec = json.load(f)
@@ -120,14 +107,15 @@ def load_set(path):
 def main():
     global BASE
     ap_ = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap_.add_argument("--set", metavar="FILE",
-                     help="JSON eval set (default: the built-in Logseq one)")
+    ap_.add_argument("--set", metavar="FILE", default=PERSONAL_SET,
+                     help="JSON eval set (default: private_notes/logseq_eval.json)")
     ap_.add_argument("--base", default=BASE, help=f"server base URL (default: {BASE})")
     args = ap_.parse_args()
 
     BASE = args.base.rstrip("/")
-    if args.set:
-        load_set(args.set)
+    if not Path(args.set).is_file():
+        ap_.error(f"no eval set at {args.set}, give one with --set")
+    load_set(args.set)
 
     passed, failed = run_retrieval_eval()
     total = passed + failed

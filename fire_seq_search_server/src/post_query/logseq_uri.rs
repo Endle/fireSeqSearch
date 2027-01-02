@@ -16,12 +16,12 @@ use url::Url;
 /// ```
 /// use fire_seq_search_server::post_query::logseq_uri::process_note_title;
 /// let server_info = fire_seq_search_server::generate_server_info_for_test();
-/// let r = process_note_title("Canada___Clothes", &server_info);
-/// assert_eq!("Canada/Clothes", &r);
+/// let r = process_note_title("Garden___Tools", &server_info);
+/// assert_eq!("Garden/Tools", &r);
 /// let r = process_note_title("C++", &server_info);
 /// assert_eq!("C++", &r);
-/// let r = process_note_title("Programming Languages%2FTypes", &server_info);
-/// assert_eq!("Programming Languages/Types", &r);
+/// let r = process_note_title("Musical Instruments%2FTypes", &server_info);
+/// assert_eq!("Musical Instruments/Types", &r);
 /// let r = process_note_title("Context of Std%3A%3Astring (highlights)", &server_info);
 /// assert_eq!("Context of Std::string (highlights)", &r);
 /// ```
@@ -202,11 +202,11 @@ mod test_logseq_uri {
         let server_info = generate_server_info_for_test();
 
         // Don't encode / at here. It would be processed by serde. - 2022-11-27
-        let r = generate_logseq_uri("Games/EU4", true, &server_info);
-        assert_eq!(&r, "logseq://graph/logseq_notebook?page=Games%2FEU4");
+        let r = generate_logseq_uri("Games/Chess", true, &server_info);
+        assert_eq!(&r, "logseq://graph/logseq_notebook?page=Games%2FChess");
 
-        let r = generate_logseq_uri("Games/赛马娘", true, &server_info);
-        assert_eq!(&r, "logseq://graph/logseq_notebook?page=Games%2F%E8%B5%9B%E9%A9%AC%E5%A8%98");
+        let r = generate_logseq_uri("Games/俄罗斯方块", true, &server_info);
+        assert_eq!(&r, "logseq://graph/logseq_notebook?page=Games%2F%E4%BF%84%E7%BD%97%E6%96%AF%E6%96%B9%E5%9D%97");
         let r = generate_logseq_journal_uri("2022_12_14", &server_info);
         assert_eq!(&r,"logseq://graph/logseq_notebook?page=Dec+14th%2C+2022");
 

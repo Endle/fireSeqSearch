@@ -83,7 +83,7 @@ pub fn strip(input: &str) -> String {
 /// promoted to depth-0 bullets and reach the LLM unprefixed.
 ///
 /// Match is exact (case-insensitive, trimmed) on the bullet body — a real
-/// content bullet like `- Journal Template - DONE 厕所纸 20元40个` is left
+/// content bullet like `- Journal Template - DONE 买牛奶 3盒` is left
 /// alone because its body isn't *just* the template name.
 fn unwrap_template_bullets(s: &str) -> String {
     const TEMPLATE_NAMES: &[&str] = &["journal template"];
@@ -196,7 +196,7 @@ mod tests {
     #[test]
     fn journal_template_with_inline_content_is_not_touched() {
         // Content bullet that happens to start with "Journal Template" — leave alone.
-        let md = "- Journal Template - DONE 厕所纸 20元40个\n";
+        let md = "- Journal Template - DONE 买牛奶 3盒\n";
         let out = preprocess(LOGSEQ, md);
         assert!(out.contains("Journal Template - DONE"));
     }
@@ -238,9 +238,9 @@ mod tests {
         // Logseq emits `SCHEDULED: <date>` as a continuation line under a
         // task-state bullet. Keep the task (it conveys state to the LLM);
         // drop the timestamp continuation.
-        let md = "- DONE 确定旅游计划\n  SCHEDULED: <2023-10-16 Mon>\n- next bullet\n";
+        let md = "- DONE 整理书架\n  SCHEDULED: <2024-02-05 Mon>\n- next bullet\n";
         let out = preprocess(LOGSEQ, md);
-        assert!(out.contains("- DONE 确定旅游计划"), "task line stripped: {out:?}");
+        assert!(out.contains("- DONE 整理书架"), "task line stripped: {out:?}");
         assert!(!out.contains("SCHEDULED"), "schedule line kept: {out:?}");
         assert!(out.contains("- next bullet"));
     }
@@ -248,7 +248,7 @@ mod tests {
     #[test]
     fn task_state_with_multiple_timestamp_lines() {
         // A task bullet may have several continuation timestamps. All should go.
-        let md = "- TODO ship it\n  SCHEDULED: <2023-10-16 Mon>\n  DEADLINE: <2023-10-30 Mon>\n";
+        let md = "- TODO ship it\n  SCHEDULED: <2024-02-05 Mon>\n  DEADLINE: <2024-02-19 Mon>\n";
         let out = preprocess(LOGSEQ, md);
         assert!(out.contains("- TODO ship it"));
         assert!(!out.contains("SCHEDULED"));
@@ -293,14 +293,14 @@ mod tests {
 
     #[test]
     fn block_embed_macro_is_stripped() {
-        // The Bin Ma case: a page whose only content is a {{embed ((uuid))}}
+        // A page whose only content is a {{embed ((uuid))}}
         // block-embed marker. The on-disk UUID is meaningless to the LLM and
         // dominates any embedding it lands in. After stripping, the page has
         // no narrative content (`embed_only_page_passes_through_to_zero_chunks`).
-        let md = "- {{embed ((63509f59-0731-4231-ba77-91096fb044db))}}\n- \n- \n";
+        let md = "- {{embed ((12345678-1234-4123-8123-123456789abc))}}\n- \n- \n";
         let out = preprocess(LOGSEQ, md);
         assert!(!out.contains("embed"), "macro survived: {out:?}");
-        assert!(!out.contains("63509f59"), "uuid survived: {out:?}");
+        assert!(!out.contains("12345678"), "uuid survived: {out:?}");
     }
 
     #[test]
@@ -335,9 +335,9 @@ mod tests {
     #[test]
     fn bare_block_reference_uuid_is_stripped() {
         // Logseq inserts ((uuid)) when you alias another block.
-        let md = "- See also ((63509f59-0731-4231-ba77-91096fb044db)) for context\n";
+        let md = "- See also ((12345678-1234-4123-8123-123456789abc)) for context\n";
         let out = preprocess(LOGSEQ, md);
-        assert!(!out.contains("63509f59"), "UUID survived: {out:?}");
+        assert!(!out.contains("12345678"), "UUID survived: {out:?}");
         assert!(out.contains("See also"), "prose around it eaten: {out:?}");
         assert!(out.contains("for context"), "prose around it eaten: {out:?}");
     }
@@ -357,8 +357,8 @@ mod tests {
         // End-to-end: a Bin-Ma-shape page goes through chunker as zero chunks
         // (is_stub_unit drops the macro line after strip).
         use crate::indexer::chunker::chunk_note;
-        let md = "- {{embed ((63509f59-0731-4231-ba77-91096fb044db))}}\n- \n- \n";
-        let chunks = chunk_note(LOGSEQ, "Bin Ma", md);
+        let md = "- {{embed ((12345678-1234-4123-8123-123456789abc))}}\n- \n- \n";
+        let chunks = chunk_note(LOGSEQ, "Only an embed", md);
         assert_eq!(chunks.len(), 0, "embed-only page should produce no chunks");
     }
 }

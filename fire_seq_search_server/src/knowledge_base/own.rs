@@ -2,10 +2,10 @@
 //! what has too few labels to be found as a topic, like a game that is mentioned in 30
 //! diary days and labelled in 3.
 //!
-//! They are lines of a page, `Dota2: dota, dota2`, which the user can edit. So they are in
+//! They are lines of a page, `Hades2: hades, hades2`, which the user can edit. So they are in
 //! the notebook and survive a start over, another model and another computer.
 //!
-//! Such a topic takes nothing from the others: a note can be in `Games` and in `Dota2`.
+//! Such a topic takes nothing from the others: a note can be in `Games` and in `Hades2`.
 
 use super::topics::{Ask, Corpus, Prompt, SUB_TOPIC_MIN_NOTES};
 use crate::word_search::{has_word, says_something};
@@ -17,9 +17,9 @@ const EXPLAINED: &str = "- One topic on each line. First its name and a colon, t
 const MAX_NAME_CHARS: usize = 50;
 const MAX_WORDS: usize = 20;
 /// A word of the model that is in this many times more notes than the name itself means
-/// something else, or what the thing belongs to: "RD" for rustdesk, "cruise" for MSC.
+/// something else, or what the thing belongs to: "PS" for a program called PaperSort.
 const MUCH_MORE: usize = 5;
-/// Two letters mean all sorts of things: "AM" for airmiles.
+/// Two letters mean all sorts of things: "PM" for a game called Paper Mill.
 const MUCH_MORE_OF_TWO_LETTERS: usize = 2;
 
 const TERMS: &str = r#"Somebody looks for all notes about one thing in their own private notes. These are in Chinese and English, often mixed, and name the same thing in different ways. Write the words to look for.
@@ -177,7 +177,7 @@ pub async fn offer<A: Ask>(llm: &A, corpus: &Corpus, typed: &str) -> Result<Opti
         times * named.max(SUB_TOPIC_MIN_NOTES)
     };
     found.retain(|(w, notes)| !notes.is_empty() && (typed.contains(w) || notes.len() <= common(w)));
-    // "dota" finds "dota 2 match" too.
+    // "hades" finds "hades 2 match" too.
     let all: Vec<String> = found.iter().map(|(w, _)| w.to_lowercase()).collect();
     found.retain(|(w, _)| typed.contains(w) || !all.iter().any(|o| *o != w.to_lowercase() && has_word(&w.to_lowercase(), o)));
     found.sort_by_key(|(w, notes)| (!typed.contains(w), std::cmp::Reverse(notes.len())));
@@ -215,21 +215,21 @@ mod tests {
 
     #[test]
     fn topics_are_lines_that_the_user_can_edit() {
-        let text = "id:: 1-2\n- One topic on each line, with its words\n- Dota2: dota, Dota,  刀塔 、“d2”\n\t- **Cruise**： cruise，邮轮\n\t  collapsed:: true\n- dota2: twice\n- No words:\n- Topic: x\n- ../etc: passwd\n";
-        assert_eq!(parse(text), [own("Dota2", &["dota", "刀塔", "d2"]), own("Cruise", &["cruise", "邮轮"])]);
+        let text = "id:: 1-2\n- One topic on each line, with its words\n- Hades2: hades, Hades,  哈迪斯 、“h2”\n\t- **Train**： train，火车\n\t  collapsed:: true\n- hades2: twice\n- No words:\n- Topic: x\n- ../etc: passwd\n";
+        assert_eq!(parse(text), [own("Hades2", &["hades", "哈迪斯", "h2"]), own("Train", &["train", "火车"])]);
         assert_eq!(parse("---\naliases: mine\n---\nTea: tea\n"), [own("Tea", &["tea"])]);
         assert!(parse(EXPLAINED).is_empty() && parse("").is_empty());
 
         let first = with_topic("", &own("Tea", &["tea", "茶"]));
         assert_eq!(first, format!("{EXPLAINED}- Tea: tea, 茶\n"));
-        let second = with_topic(&first, &own("Dota2", &["dota"]));
-        assert_eq!(parse(&second), [own("Tea", &["tea", "茶"]), own("Dota2", &["dota"])]);
+        let second = with_topic(&first, &own("Hades2", &["hades"]));
+        assert_eq!(parse(&second), [own("Tea", &["tea", "茶"]), own("Hades2", &["hades"])]);
         assert_eq!(with_topic("---\na: b\n---\n- mine\n\t- tea: kettle\n- y", &own("Tea", &["tea"])), "---\na: b\n---\n- mine\n\t- Tea: tea\n- y\n");
     }
 
     #[test]
     fn a_name_can_be_a_page_but_no_path_and_no_page_of_the_server() {
-        assert_eq!(clean_name("  Dota  2 ").as_deref(), Some("Dota 2"));
+        assert_eq!(clean_name("  Hades  2 ").as_deref(), Some("Hades 2"));
         assert_eq!(clean_name("C#").as_deref(), Some("C#"));
         for bad in ["", "../x", "a/b", "a\\b", ".hidden", "a: b", "[[a]]", "topic", "my Topics", "- a", "a\u{0}b", &"x".repeat(51)] {
             assert_eq!(clean_name(bad), None, "{bad:?}");
@@ -238,10 +238,10 @@ mod tests {
 
     #[test]
     fn a_question_is_no_name() {
-        for name in ["dota2", "MSC 邮轮", "健身房", "Mass Spectrometry Software", "茶"] {
+        for name in ["hades2", "Nikon 相机", "图书馆", "Antique Map Collection", "茶"] {
             assert!(is_name(name), "{name}");
         }
-        for other in ["which cards did I cancel?", "哪些餐厅还想去", "where to cut hair", "笔记本过热的问题", "tea, coffee", "one two three four"] {
+        for other in ["which plants did I water?", "哪些电影还想看", "where to buy paint", "自行车漏气的问题", "tea, coffee", "one two three four"] {
             assert!(!is_name(other), "{other}");
         }
     }

@@ -29,12 +29,12 @@ Do not write opinionated verdicts. A one-sentence factual summary at the end ("m
 
 The user must specify two model GGUF paths. They may supply a question list; if not, use this default set (mixed shapes):
 
-- `What did I write about Dota?` — narrow proper noun, many notes; control.
+- `What did I write about coffee?` — narrow subject; control.
 - `What are my travel notes?` — broad category, diverse sources; tests how many of them it finds.
-- `What did I do in Japan?` — likely-empty topic; tests whether it picks nothing.
-- `What hotels did I stay at in Japan?` — multi-keyword combination; tests retrieval on intersecting terms.
-- `What hotels did I stay at in Las Vegas?` — combination that should co-occur strongly.
-- `我在拉斯维加斯做了什么？` — Chinese question; tests picking across languages.
+- `What did I do in Antarctica?` — empty topic; tests whether it picks nothing.
+- `Which books did I read on a train?` — multi-keyword combination; tests retrieval on intersecting terms.
+- `What did I buy for the kitchen?` — combination that should co-occur strongly.
+- `我写过哪些关于咖啡的笔记？` — Chinese question; tests picking across languages.
 
 If the user supplies their own list, use it verbatim and skip the defaults.
 
@@ -52,7 +52,7 @@ If the user supplies their own list, use it verbatim and skip the defaults.
 
    a. **Launch:**
       ```
-      cd /var/home/lizhenbo/src/fireSeqSearch && \
+      cd "$(git rev-parse --show-toplevel)" && \
       RUST_LOG="warn,fire_seq_search_server=info" RUST_BACKTRACE=1 \
       nohup ./fire_seq_search_server/target/debug/fire_seq_search_server \
         --notebook-path ~/logseq --enable-journal-query \

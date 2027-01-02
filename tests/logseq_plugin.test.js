@@ -144,12 +144,12 @@ test('failures say why', async () => {
 test('the panel asks the server for the right thing', async () => {
   const p = await start({ '/status': [status()], '/reindex': [''], '/kb/generate': [{ state: 'running' }] })
   for (const method of ['scan', 'makeTopics', 'startOver']) await p.press(method)
-  await p.press('makePage', '信用卡')
+  await p.press('makePage', '园艺')
   assert.deepEqual(p.posts(), [
     ['/reindex', '{}'],
     ['/kb/generate', '{"page":"Topic"}'],
     ['/kb/generate', '{"page":"Topic","start_over":true}'],
-    ['/kb/generate', '{"page":"信用卡"}'],
+    ['/kb/generate', '{"page":"园艺"}'],
   ])
   assert.ok(p.seen.calls.every((c) => c.headers['Content-Type'] === 'application/json'))
   assert.ok(!p.seen.view.topicError && !p.seen.view.notesError)
@@ -177,28 +177,28 @@ test('a refused request is shown where it was made, until the next one', async (
 
 test('topics, their notes and hits are handed on in the form the panel wants', async () => {
   const p = await start({
-    '/status': [status((s) => { s.kb.failed = { '信用卡': 'the chat model did not answer' } })],
+    '/status': [status((s) => { s.kb.failed = { '园艺': 'the chat model did not answer' } })],
     '/kb/topics': [[
-      { name: 'Food', kind: 'Personal', notes: 9, page: true }, { name: 'Visa', kind: 'Record', notes: 3, page: false },
-      { name: 'Nix', kind: 'Reference', notes: 2, page: false }, { name: 'Old', kind: null, notes: null, page: true },
+      { name: 'Food', kind: 'Personal', notes: 9, page: true }, { name: 'Garden', kind: 'Record', notes: 3, page: false },
+      { name: 'Tea', kind: 'Reference', notes: 2, page: false }, { name: 'Old', kind: null, notes: null, page: true },
     ], null],
-    [`/kb/topics/${encodeURIComponent('信用卡')}`]: [{ name: '信用卡', notes: 1, list: [], page: null }, new Error('404')],
-    '/kb/topics/Travel?sub=Cruise%2FA%26B': [{ name: 'Travel', sub: 'Cruise/A&B', notes: 7, list: [], page: null }, new Error('404')],
+    [`/kb/topics/${encodeURIComponent('园艺')}`]: [{ name: '园艺', notes: 1, list: [], page: null }, new Error('404')],
+    '/kb/topics/Travel?sub=Train%2FA%26B': [{ name: 'Travel', sub: 'Train/A&B', notes: 7, list: [], page: null }, new Error('404')],
     [`/query/${encodeURIComponent('a/b 茶?')}`]: [[
       { title: '2026_11_07', logseq_uri: 'logseq://graph/logseq?page=Nov%207th%2C%202026', top_snippet: 'tea', score: 0.1, near: true },
       { title: 'Home___T%26T', logseq_uri: 'logseq://graph/logseq?page=Home%2FT%26T+Supermarket', top_snippet: '- oolong\n\n\t- *very* good - 2 - 3\n\t  price:: 4', score: 0.1, near: false },
     ]],
   })
   const plain = (x) => JSON.parse(JSON.stringify(x))
-  assert.deepEqual(plain(await p.seen.source.topics()).map((t) => [t.name, t.kind]), [['Food', 0], ['Visa', 1], ['Nix', 2], ['Old', 3]])
+  assert.deepEqual(plain(await p.seen.source.topics()).map((t) => [t.name, t.kind]), [['Food', 0], ['Garden', 1], ['Tea', 2], ['Old', 3]])
   assert.ok(!(await p.seen.source.topics()), 'no list yet')
-  const topic = await p.seen.source.topic('信用卡')
+  const topic = await p.seen.source.topic('园艺')
   assert.deepEqual([topic.notes, topic.failed], [1, 'The chat model did not answer.'])
-  assert.equal((await p.seen.source.topic('信用卡')).notes, 1, 'no answer: what was there before')
+  assert.equal((await p.seen.source.topic('园艺')).notes, 1, 'no answer: what was there before')
   assert.match((await p.seen.source.topic('Tea')).empty, /did not send/)
-  const cruise = await p.seen.source.topic('Travel', 'Cruise/A&B')
-  assert.deepEqual([cruise.sub, cruise.notes], ['Cruise/A&B', 7])
-  assert.equal((await p.seen.source.topic('Travel', 'Cruise/A&B')).notes, 7, 'no answer: what was there before')
+  const train = await p.seen.source.topic('Travel', 'Train/A&B')
+  assert.deepEqual([train.sub, train.notes], ['Train/A&B', 7])
+  assert.equal((await p.seen.source.topic('Travel', 'Train/A&B')).notes, 7, 'no answer: what was there before')
   assert.match((await p.seen.source.topic('Travel')).empty, /did not send/, 'the topic is not its sub-topic')
   assert.deepEqual(plain(await p.seen.source.search('a/b 茶?')), [
     { title: 'Nov 7th, 2026', date: '2026-11-07', snippet: 'tea', near: true },
@@ -234,26 +234,26 @@ test('the notes that the chat model picks look like those of a search', async ()
 })
 
 test('a typed name can become a topic of the user', async () => {
-  const offer = { name: 'Dota2', notes: 33, words: [{ word: 'dota', notes: 33 }] }
+  const offer = { name: 'Hades2', notes: 33, words: [{ word: 'hades', notes: 33 }] }
   const p = await start({
     '/status': [status()], '/kb/terms': [offer, null, { error: 'old server' }], '/kb/topics': [{}, new Error('400'), new Error('400'), new Error('400')],
   }, { editing: 'fireseqsearchknowledgebase/my topics' })
-  assert.deepEqual(await p.seen.source.terms('dota2'), offer)
+  assert.deepEqual(await p.seen.source.terms('hades2'), offer)
   assert.equal(await p.seen.source.terms('which cards?'), null)
-  await assert.rejects(p.seen.source.terms('dota2'))
-  assert.deepEqual(p.posts().map((c) => c[1]), ['{"name":"dota2"}', '{"name":"which cards?"}', '{"name":"dota2"}'])
+  await assert.rejects(p.seen.source.terms('hades2'))
+  assert.deepEqual(p.posts().map((c) => c[1]), ['{"name":"hades2"}', '{"name":"which cards?"}', '{"name":"hades2"}'])
 
   // The cursor must not be in a page that the server is about to change.
-  assert.equal(await p.seen.source.define('Dota2', ['dota']), true)
+  assert.equal(await p.seen.source.define('Hades2', ['hades']), true)
   assert.equal(p.seen.left, 1)
-  assert.deepEqual(p.posts().at(-1), ['/kb/topics', '{"name":"Dota2","words":["dota"]}'])
+  assert.deepEqual(p.posts().at(-1), ['/kb/topics', '{"name":"Hades2","words":["hades"]}'])
   assert.deepEqual({ ...await p.seen.source.openMyTopics() }, { title: 'fireSeqSearchKnowledgeBase/My topics' })
-  await assert.rejects(p.seen.source.define('a/b', ['dota']), /did not take this name/)
+  await assert.rejects(p.seen.source.define('a/b', ['hades']), /did not take this name/)
 })
 
 test('a topic of the user that could not be made because the server is gone is not about its name', async () => {
   const p = await start({ '/status': [status(), new Error('gone')], '/kb/topics': [new Error('gone')] })
-  await assert.rejects(p.seen.source.define('Dota2', ['dota']), /Is it still running/)
+  await assert.rejects(p.seen.source.define('Hades2', ['hades']), /Is it still running/)
 })
 
 test('the panel looks again when a page or the notes have changed, and only then', async () => {

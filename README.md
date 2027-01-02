@@ -127,32 +127,32 @@ curl http://127.0.0.1:3030/kb/status
 Click a topic in the panel to see its notes and what each says about it. Click a note to
 open it, or Shift-click to open it in a new Obsidian tab or Logseq's sidebar.
 
-What you filed below a topic, such as `[[Food/Restaurant]]`, is listed at the top of it if
+What you filed below a topic, such as `[[Food/Recipe]]`, is listed at the top of it if
 it has at least 5 notes. Click it to see only those. The search field finds it by name too.
 
 **Make page** writes a **page of its own** for a topic. You can ask for several, they are
 written one after the other. Once there is a page, the app opens it and the panel becomes its
 index. The panel says how many newer notes aren't on it yet, and **Regenerate** adds them.
 
-**Topics of your own:** type a name that isn't a topic, such as `dota2`, and press Enter. If at
+**Topics of your own:** type a name that isn't a topic, such as `hades2`, and press Enter. If at
 least 5 notes mention it, or another word for it that the chat model thinks of, the panel offers
-to make a page for it. What you filed below a topic, like `[[Travel/Cruise]]`, can get a page too.
-The notes stay in their other topics: one about a cruise can be on both the Travel and the
-Cruise page, and the panel links from Cruise to Travel. This works without a topic list as well.
+to make a page for it. What you filed below a topic, like `[[Travel/Train]]`, can get a page too.
+The notes stay in their other topics: one about a train can be on both the Travel and the
+Train page, and the panel links from Train to Travel. This works without a topic list as well.
 
 Your topics are lines on the page `fireSeqSearchKnowledgeBase/My topics`. If the words are not
 right, change them there and regenerate the page:
 
 ```
-- Dota2: dota, dota2
+- Hades2: hades, hades2
 ```
 
-A note belongs to the topic if it has one of the words, in upper or lower case. `dota` also finds
-`dota2`, but not a longer word that only starts like it. Without the plugin:
+A note belongs to the topic if it has one of the words, in upper or lower case. `hades` also finds
+`hades2`, but not a longer word that only starts like it. Without the plugin:
 
 ```bash
-curl -X POST -H 'Content-Type: application/json' -d '{"name":"dota2"}' http://127.0.0.1:3030/kb/terms
-curl -X POST -H 'Content-Type: application/json' -d '{"name":"Dota2","words":["dota","dota2"]}' http://127.0.0.1:3030/kb/topics
+curl -X POST -H 'Content-Type: application/json' -d '{"name":"hades2"}' http://127.0.0.1:3030/kb/terms
+curl -X POST -H 'Content-Type: application/json' -d '{"name":"Hades2","words":["hades","hades2"]}' http://127.0.0.1:3030/kb/topics
 ```
 
 **Find notes by describing them:** type what you are looking for and press Enter. The chat model
@@ -170,12 +170,12 @@ before it replaces the page. A note whose entry you deleted is still listed in
 the panel. Without the plugin:
 
 ```bash
-curl -X POST -H 'Content-Type: application/json' -d '{"page":"Poker"}' http://127.0.0.1:3030/kb/generate
+curl -X POST -H 'Content-Type: application/json' -d '{"page":"Coffee"}' http://127.0.0.1:3030/kb/generate
 ```
 
 It reads like the index at the back of a book: short entries sorted into sections, each
 with links to the notes it comes from. Entries that say the same again and again, such as
-"3rd reload in April", are put together at the end of their section, in Logseq folded. The
+"2nd refill in July", are put together at the end of their section, in Logseq folded. The
 first time takes one or two minutes for a hundred notes. `Topic` then links to the page.
 
 In Obsidian, the server groups notes by the target of a wikilink and keeps its

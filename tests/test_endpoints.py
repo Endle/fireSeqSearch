@@ -2,7 +2,7 @@
 """Smoke test for the fire_seq_search_server HTTP API.
 
 Hits /server_info once, then either runs a single query passed on the
-command line (`tests/test_endpoints.py cruise`) or drops into an interactive
+command line (`tests/test_endpoints.py train`) or drops into an interactive
 loop. Renders each hit with its title, score and top_snippet.
 """
 import json

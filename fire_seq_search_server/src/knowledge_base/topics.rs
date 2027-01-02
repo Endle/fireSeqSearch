@@ -28,7 +28,7 @@ use crate::word_search::{has_word, place_of};
 const LABEL_MIN_NOTES: usize = 5;
 /// From this size a label is a candidate: it can be a topic of its own.
 const OWN_TOPIC_MIN_NOTES: usize = 10;
-/// Two topics of this size are never merged, whatever the model says: `Poker`
+/// Two topics of this size are never merged, whatever the model says: `Pottery`
 /// isn't lost in `Games` just because both are games.
 const STANDS_ALONE_NOTES: usize = 20;
 /// Smaller topics are only named at the bottom of the page. Counted with the loose
@@ -84,7 +84,7 @@ pub type Progress<'a> = &'a (dyn Fn(&str, usize, usize) + Send + Sync);
 struct Line {
     depth: usize,
     words: String,
-    /// The labels on it in lowercase, each as `travel`, `travel/cruise` and so on down.
+    /// The labels on it in lowercase, each as `travel`, `travel/train` and so on down.
     labels: Vec<String>,
 }
 
@@ -103,13 +103,13 @@ struct Note {
     parts: Vec<String>,
 }
 
-/// What the user filed below a topic, such as `Travel/Cruise`.
+/// What the user filed below a topic, such as `Travel/Train`.
 pub(super) struct SubTopic {
-    /// Without the name of the topic: `Cruise`.
+    /// Without the name of the topic: `Train`.
     pub name: String,
     /// In lowercase, as in `Line`.
     path: String,
-    /// `Travel/Cruise/HAL` counts here too.
+    /// `Travel/Train/ICE` counts here too.
     pub notes: BTreeSet<usize>,
 }
 
@@ -148,7 +148,7 @@ fn most_used(counts: BTreeMap<String, usize>) -> Vec<String> {
     v.into_iter().map(|(s, _)| s).collect()
 }
 
-/// `Travel/Cruise` → `("Travel", Some("Cruise"))`. `None` if it can't be a subject.
+/// `Travel/Train` → `("Travel", Some("Train"))`. `None` if it can't be a subject.
 fn split_label(label: &str) -> Option<(&str, Option<&str>)> {
     let mut path = label;
     if let Some(head) = label.get(..INBOX.len()) {
@@ -167,7 +167,7 @@ fn split_label(label: &str) -> Option<(&str, Option<&str>)> {
     Some((root, sub))
 }
 
-/// `Travel/Cruise/HAL` → `travel`, `travel/cruise`, `travel/cruise/hal`.
+/// `Travel/Train/ICE` → `travel`, `travel/train`, `travel/train/ice`.
 fn paths(label: &str) -> Vec<String> {
     let Some((root, sub)) = split_label(label) else { return Vec::new() };
     let mut all = vec![root.to_lowercase()];
@@ -270,7 +270,7 @@ fn labelled(lines: &[Line], names: &HashSet<String>) -> BTreeSet<usize> {
     with_nested(lines, |line| line.labels.iter().any(|l| names.contains(l)))
 }
 
-/// Whether a line is about a topic of the user because of this word. One like `travel/cruise`
+/// Whether a line is about a topic of the user because of this word. One like `travel/train`
 /// is a label, which a link can have without its text showing it. Both in lowercase.
 fn is_about(text: &str, labels: &[String], word: &str) -> bool {
     has_word(text, word) || word.contains('/') && labels.iter().any(|l| l == word)
@@ -482,7 +482,7 @@ impl Corpus {
     }
 
     /// Whether the user filed this page under the topic: `Pet/food` under `Pet`. For a topic
-    /// of the user, a part of the title is its name or one of its words: `Games/Dota2`.
+    /// of the user, a part of the title is its name or one of its words: `Games/Hades2`.
     fn is_own_page(&self, t: &Topic, n: usize) -> bool {
         let note = &self.notes[n];
         let Some((root, _)) = split_label(&note.title).filter(|_| note.year.is_none()) else { return false };
@@ -514,7 +514,7 @@ impl Corpus {
         found
     }
 
-    /// How the notes mostly write this, as `Dota2` for "dota2". `None` if it is in none.
+    /// How the notes mostly write this, as `Hades2` for "hades2". `None` if it is in none.
     pub(super) fn spelled(&self, text: &str) -> Option<String> {
         let wanted = text.to_lowercase();
         let mut found = BTreeMap::new();
@@ -582,7 +582,7 @@ impl Corpus {
     }
 
     /// The topic that has most of the notes of this one, if that is at least half of them:
-    /// `Games` for `Dota2`.
+    /// `Games` for `Hades2`.
     pub(super) fn parent<'a>(&self, t: &Topic, topics: impl Iterator<Item = &'a Topic>) -> Option<&'a Topic> {
         let notes = self.all_notes(t);
         let shared = |p: &Topic| self.all_notes(p).intersection(&notes).count();
@@ -696,7 +696,7 @@ impl Corpus {
         s.notes.iter().flat_map(texts).collect()
     }
 
-    /// Whether it is a page of the sub-topic: `Travel/Cruise` itself, or below it.
+    /// Whether it is a page of the sub-topic: `Travel/Train` itself, or below it.
     pub(super) fn is_under(&self, n: usize, s: &SubTopic) -> bool {
         self.notes[n].year.is_none() && paths(&self.notes[n].title).contains(&s.path)
     }
@@ -1420,8 +1420,8 @@ impl<A: Ask> Builder<'_, A> {
         Ok(reply.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase().starts_with("yes"))
     }
 
-    /// Either mistake shows on the page, a lost `Nix` as much as a topic made of
-    /// `I DONT KNOW`, so the majority of several answers counts.
+    /// Either mistake shows on the page, a lost subject as much as a topic made of
+    /// `To sort out`, so the majority of several answers counts.
     async fn is_subject(&self, l: usize) -> Result<bool, String> {
         let (mut yes, mut no) = (0, 0);
         while yes.max(no) <= VOTES / 2 {
@@ -1739,7 +1739,7 @@ const BELONGS: &str = r#"You sort one person's private notes into pages. Decide 
 const SUBJECT: &str = r#"A person uses LABEL in their private notes. Is it a subject they write about, or does it only organise notes? Answer yes if the notes under it share a subject (a hobby, a place, a person, a product or app, health, a project, drafts of their own writing or thoughts). Answer no if it is only a tool for keeping order, such as a to-do list, a sprint, an inbox, a tick mark, attachments, clippings or a document type, with notes about all sorts of things. Answer with one word: yes or no."#;
 
 const DESCRIBE: &str = r#"You see excerpts from one person's private notes, all filed under the topic "{topic}". Answer in exactly two lines:
-ABOUT: one line in English, 8 to 20 words, saying what a page on this topic should collect for its owner, in the style of "My feelings and experiences of games I've played". Base it on what the excerpts really contain.
+ABOUT: one line in English, 8 to 20 words, saying what a page on this topic should collect for its owner, in the style of "What I thought of the films I've seen". Base it on what the excerpts really contain.
 KIND: personal (their own experiences, opinions, decisions), log (short records such as purchases, sign-ups, to-dos), or reference (study notes, copied text, documentation). Choose the one that fits most excerpts."#;
 
 const PLACE: &str = r#"Decide where each item goes in one person's knowledge base.
@@ -1893,12 +1893,12 @@ mod tests {
 
     #[test]
     fn inbox_and_generated_links_are_not_subjects() {
-        let files = (0..5).map(|i| journal(i, "- [[SlipBox/Travel/air]] and [[SlipBox]] and [[fireSeqSearchKnowledgeBase/Games]]\n"));
+        let files = (0..5).map(|i| journal(i, "- [[SlipBox/Travel/bus]] and [[SlipBox]] and [[fireSeqSearchKnowledgeBase/Games]]\n"));
         let c = Corpus::from_notes(files);
         let names: Vec<_> = c.labels.iter().map(|l| l.name.as_str()).collect();
         assert_eq!(names, ["Travel"]);
         // Text whose first bytes aren't a character boundary must not panic.
-        let files = (0..5).map(|i| journal(i, "- [[里程积分卡片整理]]\n"));
+        let files = (0..5).map(|i| journal(i, "- [[阳台花盆尺寸整理]]\n"));
         assert_eq!(Corpus::from_notes(files).labels.len(), 1);
     }
 
@@ -2046,10 +2046,10 @@ mod tests {
     #[test]
     fn sub_topics_are_found_at_every_level() {
         let day = |i: usize, text: &str| (format!("journals/2025_01_{i:02}.md"), text.to_string());
-        let mut files: Vec<_> = (1..=5).map(|i| day(i, "- rent\n- [[Travel/Cruise/HAL]] booked\n\t- cabin\n")).collect();
-        files.push(day(6, "- #travel/cruise too expensive\n"));
-        files.push(day(7, "- [[Travel/Air]] late\n- [[Cruise/HAL]]\n"));
-        files.push(("pages/Travel___Cruise.md".into(), "- my own\n- words\n".into()));
+        let mut files: Vec<_> = (1..=5).map(|i| day(i, "- rent\n- [[Travel/Train/ICE]] booked\n\t- cabin\n")).collect();
+        files.push(day(6, "- #travel/train too expensive\n"));
+        files.push(day(7, "- [[Travel/Air]] late\n- [[Train/ICE]]\n"));
+        files.push(("pages/Travel___Train.md".into(), "- my own\n- words\n".into()));
         files.extend((10..15).map(|i| day(i, "- [[Trip/Bus]] was full\n")));
         let c = Corpus::from_notes(files);
         let labels = ["Travel", "Trip"].map(|n| c.labels.iter().position(|l| l.name == n).unwrap()).to_vec();
@@ -2064,14 +2064,14 @@ mod tests {
         };
         let subs = c.sub_topics(&t);
         let shape: Vec<_> = subs.iter().map(|s| (s.name.as_str(), s.notes.len())).collect();
-        assert_eq!(shape, [("Cruise", 7), ("Cruise/HAL", 5), ("Trip/Bus", 5)]); // `Air` is too small
+        assert_eq!(shape, [("Train", 7), ("Train/ICE", 5), ("Trip/Bus", 5)]); // `Air` is too small
         let said = c.sub_passages(&subs[0]);
-        assert_eq!(said[0].1, "[[Travel/Cruise/HAL]] booked / cabin");
+        assert_eq!(said[0].1, "[[Travel/Train/ICE]] booked / cabin");
         assert_eq!(said.last().unwrap().1, "my own / words");
         assert!(c.is_under(said.last().unwrap().0, &subs[0]) && !c.is_under(said.last().unwrap().0, &subs[1]));
 
         // As topics of the user they have the same notes, and say the same.
-        assert_eq!(subs.iter().map(|s| c.sub_label(&t, s)).collect::<Vec<_>>(), ["Travel/Cruise", "Travel/Cruise/HAL", "Trip/Bus"]);
+        assert_eq!(subs.iter().map(|s| c.sub_label(&t, s)).collect::<Vec<_>>(), ["Travel/Train", "Travel/Train/ICE", "Trip/Bus"]);
         let own: Vec<Own> = subs.iter().map(|s| Own { name: s.name.replace('/', " "), words: vec![c.sub_label(&t, s)] }).collect();
         let mut topics = Vec::new();
         c.add_own(&mut topics, &own, &Memory::new("m"));
@@ -2098,8 +2098,8 @@ mod tests {
 
     #[test]
     fn texts_by_others_are_told_from_the_users_own() {
-        assert!(is_clipped("996 - 知乎", "---\ncreated: 2021-11-11\nsource: https://www.zhihu.com/question/1\nauthor: E\n---\n# 996\n"));
-        assert!(is_clipped("996 - 知乎", "---\r\ncreated: 2021-11-11\r\nsource: https://www.zhihu.com/question/1\r\n---\n\n- # 996"));
+        assert!(is_clipped("早睡早起 - 知乎", "---\ncreated: 2021-11-11\nsource: https://www.zhihu.com/question/1\nauthor: E\n---\n# 早睡早起\n"));
+        assert!(is_clipped("早睡早起 - 知乎", "---\r\ncreated: 2021-11-11\r\nsource: https://www.zhihu.com/question/1\r\n---\n\n- # 早睡早起"));
         assert!(is_clipped("@GhostCell: separating", "url:: https://dl.acm.org/\n- notes\n"));
         assert!(!is_clipped("Wi-Fi", "---\ntags: net\n---\nsource: https://example.org\n"));
         assert!(!is_clipped("Wi-Fi", "source:: https://example.org\n- [[Pet]]\n"));
@@ -2332,12 +2332,12 @@ mod tests {
     #[tokio::test]
     async fn big_topics_are_never_merged_and_small_ones_join_the_big() {
         let day = |i: usize, l: &str| journal(i, &format!("- [[{l}]] something long enough to be an excerpt, day {i}\n"));
-        let files = (0..25).map(|i| day(i, "Games")).chain((25..45).map(|i| day(i, "Poker"))).chain((45..57).map(|i| day(i, "Chess")));
+        let files = (0..25).map(|i| day(i, "Games")).chain((25..45).map(|i| day(i, "Pottery"))).chain((45..57).map(|i| day(i, "Chess")));
         let c = Corpus::from_notes(files);
-        let s = Script { merge: "Poker => Games\nGames => Chess", ..Default::default() };
+        let s = Script { merge: "Pottery => Games\nGames => Chess", ..Default::default() };
         let p = page(&c, &s).await;
         assert!(p.contains("37 notes, 37 diary days, 2025 · start from [[Games]] [[Chess]]"), "{p}");
-        assert!(p.contains("- **Poker**") && !p.contains("- **Chess**"), "{p}");
+        assert!(p.contains("- **Pottery**") && !p.contains("- **Chess**"), "{p}");
     }
 
     #[tokio::test]

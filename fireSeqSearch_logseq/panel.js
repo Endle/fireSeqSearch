@@ -8,7 +8,7 @@
                           or 4: only there because the user defined it. That can be without a topic list, too
                           words: what its notes have, if the user defined it. under: the topic it shares most notes with, or null
                           page: true if a page was generated. notes can be null for kind 3
-                          subs: what was filed below it, like Restaurant for [[Food/Restaurant]], biggest first
+                          subs: what was filed below it, like Restaurant for [[Food/Recipe]], biggest first
      topic(name, sub)  -> {name, sub, notes, subs, words, list:[note], page: null or
                            {title, written:'2026-09-20', fresh: 3, edited: 4, sections:[{name, repeated, entries:[{text, notes:[title]}]}]}}
                           list: pages first, the topic's own before others, then days, newest first
@@ -176,7 +176,7 @@ return function (root, { source, host = {}, onview = () => {} }) {
     return `<div class="fsq-row${S.hot === t.name ? ' hot' : ''}${inside ? ' in' : ''}"><button class="go" data-act="topic" data-name="${k}" data-k="t-${k}" data-step tabindex="-1" title="${k}" aria-label="${k}${t.notes == null ? '' : ', ' + plural(t.notes, 'note')}${said}">${k}</button>${slot}<span class="ct">${t.notes == null ? '' : num(t.notes)}</span></div>`;
   }
 
-  /* A topic of the user comes right after the one it shares most notes with, like Dota2 after Games. */
+  /* A topic of the user comes right after the one it shares most notes with, like Hades2 after Games. */
   const byParent = T => { const top = T.filter(t => !t.under || !T.some(p => p.name === t.under && p.kind !== MINE)); return { top, below: t => T.filter(x => !top.includes(x) && x.under === t.name).sort(byName) }; };
   const path = sub => sub.split('/').join(' › ');
   function subRow(topic, s, full) {
@@ -298,7 +298,7 @@ return function (root, { source, host = {}, onview = () => {} }) {
       + (r.maybe.length ? section('Maybe', MAYBE_NOTES, 'pm', r.maybe.length, () => found(r.maybe)) : '') + (left.length ? further('Other results', left) : '');
   }
 
-  /* What was typed can be the name of something that is no topic: dota2. */
+  /* What was typed can be the name of something that is no topic: hades2. */
   const namedFor = q => S.named && S.named.q === q ? S.named : {};
   function offer(q) {
     const N = namedFor(q).r; if (!N || !source.define) return '';
