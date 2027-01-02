@@ -322,6 +322,10 @@ as an entry point to them. Search itself needs no chat model.
   the pinned llamafile ran on the CPU, which is far slower. It holds that GGUF, `unzip`
   gets it out.
 - **Tests:** `cd fire_seq_search_server && cargo test --all-targets`
+  Needs Rust 1.89. `tests/launch.rs` starts the real server with `stand_in_llama_server.py` in
+  place of the models, and is the quickest way to see whether everything still starts.
+- **CI** runs on pushes to `master` and `dev/**` and on PRs: all tests on Linux, macOS and
+  Windows, and the plugin tests. Jobs with real models (`live-llm.yml`) only for `master` and PRs.
 - **/query smoke:** `.claude/agents/fsq-smoke.md` (Logseq, boots
   `tests/run_logseq.sh` against `~/logseq`). Obsidian is scripted:
   `bash tests/run_smoke.sh [llamacpp|ollama] [lite|full] [query]` composes a vault

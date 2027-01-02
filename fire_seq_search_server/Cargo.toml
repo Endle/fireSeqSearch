@@ -58,7 +58,7 @@ serde_derive = "1.0.209"
 thiserror = "1"
 
 # Indexer (phase 2)
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 blake3 = "1"
 # SHA-256 for verifying the pinned auto-downloaded bge-m3 llamafile. (Note
 # GitHub Releases publishes asset digests as SHA-256, hence sha2 here rather
