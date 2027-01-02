@@ -214,6 +214,16 @@ test('a search that failed is not the same as no notes', async () => {
   await assert.rejects(q.seen.source.search('tea'))
 })
 
+test('a question goes to the topic pages, and no answer is an error', async () => {
+  const answer = { topic: 'Tea', page: 'fireSeqSearchKnowledgeBase/Tea', entries: [{ text: 'green tea', notes: ['Home'] }], maybe: [], list: [], others: [] }
+  const p = await start({ '/status': [status()], '/kb/ask': [answer, { error: 'busy' }] })
+  assert.equal((await p.seen.source.ask('which tea?')).entries[0].text, 'green tea')
+  await assert.rejects(p.seen.source.ask('which tea?', 'Food'))
+  assert.deepEqual(p.posts(), [['/kb/ask', '{"question":"which tea?"}'], ['/kb/ask', '{"question":"which tea?","topic":"Food"}']])
+  const q = await start({ '/status': [status()] })
+  await assert.rejects(q.seen.source.ask('which tea?'))
+})
+
 test('the panel looks again when a page or the notes have changed, and only then', async () => {
   const edited = status((s) => { s.kb.pages[0].changed_at = 5 })
   const p = await start({ '/status': [status(), status(), status(), edited, edited] })

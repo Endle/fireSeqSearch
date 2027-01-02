@@ -161,6 +161,12 @@ html, body, #panel { height: 100%; margin: 0; }
 .fsq-far .sn{-webkit-line-clamp:1;color:var(--soft)}
 .fsq section .fsq-far .fsq-note{padding-left:33px}
 .fsq-yr{position:sticky;top:0;z-index:1;background:var(--back);padding:7px 14px 5px;font-size:13px;font-weight:600;color:var(--strong)}
+.fsq-ask{display:flex;align-items:center;gap:6px 10px;flex-wrap:wrap;padding:12px 14px 2px;font-size:13px;color:var(--soft)}
+.fsq-ask .btn{flex:none}
+.fsq-h .link,.fsq-ask .link,.fsq-end .link{min-height:0;font:inherit}
+.fsq-ans .fsq-en{padding-left:14px}
+.fsq-ans .fsq-en.sub{padding-left:28px}
+.fsq-end.in{padding-top:4px}
 .fsq-look{animation:fsq-look 1.6s ease-in-out infinite}
 @keyframes fsq-look{50%{opacity:.45}}
 

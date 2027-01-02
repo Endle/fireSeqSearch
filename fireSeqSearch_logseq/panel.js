@@ -19,6 +19,9 @@
                           With a sub, list has only the notes of that sub-topic, and page is null
      makePage(name)    writes the page, or writes it again. Leave it out while the server can't do that: no "Make page" buttons then
      search(text)      -> [note]
+     ask(text, topic)  -> what the page of a topic has about a question. Takes 5 to 10 s. Without a topic, the server finds it
+                          {topic: name or null, page: null if it has none, entries, maybe:[{text, notes:[title]}], list:[note], others:[name]}
+                          entries: best first. others: more topics that it may be about. Leave it out if the server can't do that
      prompts()         -> [{step, when, text}]
      openTopicPage()   -> {title} of the page with the topic list
      makeTopics()      makes the topic list, or makes it again
@@ -52,6 +55,7 @@ const fsqPanel = (function () {
 const SEARCH_PAUSE = 450;
 const KINDS = ['Experiences and opinions', 'Records', 'Study and reference', 'No longer in the list'];
 const SUBS_FOUND = 10;     // sub-topics shown by a search
+const MAYBE = 'ask|maybe';  // the less certain part of an answer, folded
 const LONG_PAGE = 60;      // entries. A longer page opens with its sections folded
 const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 
@@ -77,11 +81,11 @@ const byName = (a, b) => han(a.name) - han(b.name) || a.name.localeCompare(b.nam
 return function (root, { source, host = {}, onview = () => {} }) {
   const S = {
     view: 'home', trail: [], opened: null, seen: new Set(), met: new Set(),
-    via: null, q: '', hits: null, hitsFor: '', finding: false,
+    via: null, q: '', hits: null, hitsFor: '', finding: false, asked: null,
     topics: undefined, topic: null, parent: null, walking: false, groups: new Set(), folded: new Set(host.folded || []), sure: false, hot: null,
     server: null, sv: null, prompts: null, open: new Set(),
   };
-  let findNo = 0, topicNo = 0, findTimer, scrolls = {}, lastJob = '';
+  let findNo = 0, askNo = 0, topicNo = 0, findTimer, scrolls = {}, lastJob = '';
 
   root.classList.add('fsq'); root.tabIndex = -1;
   root.innerHTML = `
@@ -201,7 +205,7 @@ return function (root, { source, host = {}, onview = () => {} }) {
           : S.lost ? `<div class="fsq-say"><p><b>The search didn’t answer.</b></p><p class="soft">The server may be busy or still starting. Press Enter to try again.</p></div>`
           : `<div class="fsq-say"><p><b>No note found for “${esc(q)}”.</b></p><p class="soft">The search goes by meaning, in Chinese and English. A few plain words about what happened work best.</p></div>`;
       }
-      return `<div class="fsq-scroll">${tops.length || subs.length ? count('Topics', 'notes') + tops.map(topicRow).join('') + under : ''}${notes}</div>`;
+      return `<div class="fsq-scroll">${tops.length || subs.length ? count('Topics', 'notes') + tops.map(topicRow).join('') + under : ''}${answer(q)}${notes}</div>`;
     },
 
     topic() {
@@ -254,20 +258,40 @@ return function (root, { source, host = {}, onview = () => {} }) {
     return `<div class="fsq-pb row made"><p>${ICON.page}<span>Written ${when}<br><b>${P.fresh ? plural(P.fresh, 'new note') + ' since' : 'Up to date'}</b>${P.edited ? `<br><small>You edited ${plural(P.edited, 'line')}${P.keeps_edits ? ', kept when it is written again' : ''}</small>` : ''}${P.fixed ? `<br><small>${esc(P.fixed)}</small>` : ''}${left ? `<br><button class="link" data-act="rest" data-k="rest">${plural(left, 'note')} not on the page</button>` : ''}</span></p>${write('Regenerate')}${chatDown() && source.makePage && !P.fixed ? `<p class="in">The chat model isn’t connected. ${fix}</p>` : ''}</div>`;
   }
 
+  /* What the topic pages have about the question. The search results stay below it. */
+  const canAsk = () => source.ask && !chatDown() && (S.topics || []).some(t => t.page);
+  function answer(q) {
+    const A = S.asked && S.asked.q === q ? S.asked : null, name = t => `<button class="link" data-act="topic" data-name="${esc(t)}" data-k="at-${esc(t)}">${esc(t)}</button>`;
+    if (!A) return canAsk() ? '<div class="fsq-ask"><button class="btn" data-act="ask" data-k="ask">Ask your topic pages</button><span>or press Enter</span></div>' : '';
+    const head = (title, n) => `<h3 class="fsq-h"><span>${title}</span><small aria-live="polite">${n}</small></h3>`;
+    if (A.busy) return head(A.topic ? `From the page ${name(A.topic)}` : 'From your topic pages', '<span class="fsq-look">Reading…</span>') + `<p class="fsq-end in">${job() ? 'The chat model is also writing a page, so this can take a minute.' : 'This takes 5 to 10 seconds.'}</p>`;
+    const r = A.r, by = new Map((r && r.list || []).map(n => [n.title, n])), rows = (L, k) => L.map((e, i) => entryRow(e, k + i, by, MAYBE)).join('');
+    if (!r) return '<div class="fsq-say"><p><b>The chat model didn’t answer.</b></p><p class="soft">Press Enter to try again.</p></div>';
+    const has = t => (S.topics || []).some(x => x.name === t && x.page), more = A.others.filter(t => t !== r.topic && has(t));
+    const also = more.length ? `<p class="fsq-end in">Ask another page: ${more.map(t => `<button class="link" data-act="ask" data-name="${esc(t)}" data-k="ask-${esc(t)}">${esc(t)}</button>`).join(' · ')}</p>` : '';
+    if (!r.topic) return '<div class="fsq-say"><p class="soft">None of your topics fits this question.</p></div>';
+    if (!r.page) return `<div class="fsq-ask"><span>This looks like ${name(r.topic)}, which has no page yet.</span>${source.makePage ? `<button class="btn" data-act="write" data-name="${esc(r.topic)}" data-k="w-${esc(r.topic)}"${job() && job().page === r.topic || queue().includes(r.topic) ? ' disabled' : ''}>Make page</button>` : ''}</div>${also}`;
+    const maybe = r.maybe.length ? section('Maybe', MAYBE, 'am', r.maybe.length, () => rows(r.maybe, 'am')) : '';
+    return `<div class="fsq-ans">${head(`From the page ${name(r.topic)}`, r.entries.length || '')}${r.entries.length ? rows(r.entries, 'a') : '<p class="fsq-end in">Nothing on this page fits the question.</p>'}${maybe}${also}</div>`;
+  }
+
   /* The notes of a topic that no entry of its page mentions. */
   function rest(T) { const used = new Set(T.page.sections.flatMap(s => s.entries.flatMap(e => e.notes))); return T.list.filter(n => !used.has(n.title)); }
+
+  /* An entry of a page. `by` has the notes by title, `scope` tells the same entry apart in two lists. */
+  function entryRow(e, k, by, scope) {
+    const N = e.notes.map(t => by.get(t)).filter(Boolean), id = scope + '|' + k;
+    if (!N.length) return `<div class="fsq-en gone" title="${esc(e.notes.join(', '))}: renamed or deleted since the page was written"><span class="tx">${esc(e.text)}</span><span class="wh">note not found</span></div>`;
+    if (N.length === 1) return `<button class="fsq-en${cls(N[0].title, k)}" ${opens(N[0], k)} title="${esc(N[0].title)}"><span class="tx">${esc(e.text)}</span><span class="wh">${month(N[0].date)}</span></button>`;
+    const open = S.groups.has(id), here = !open && N.some((n, x) => isNow(n.title, k + '-' + x)), all = N.every(n => S.seen.has(n.title));
+    return `<button class="fsq-en many${here ? ' now' : ''}${all ? ' seen' : ''}" data-act="group" data-id="${esc(id)}" data-k="${k}" data-step tabindex="-1" aria-expanded="${open}"><span class="tx">${esc(e.text)}</span><span class="wh">${N.length} notes${ICON.fold}</span></button>${open ? N.map((n, x) => `<button class="fsq-en sub${cls(n.title, k + '-' + x)}" ${opens(n, k + '-' + x)}><span class="ti">${esc(n.title)}</span><span class="sn">${snippet(n.snippet)}</span></button>`).join('') : ''}`;
+  }
 
   /* With a page: its sections and entries, like the index of a book. */
   function index(T) {
     const by = new Map(T.list.map(n => [n.title, n])), left = rest(T);
     const sec = (title, i, n, inner) => section(title, T.name + '|' + i, 's' + i, n, () => inner);
-    const out = T.page.sections.map((s, i) => sec(s.name, i, s.entries.length, s.entries.map((e, j) => {
-      const N = e.notes.map(t => by.get(t)).filter(Boolean), k = `e${i}-${j}`, id = T.name + '|' + k;
-      if (!N.length) return `<div class="fsq-en gone" title="${esc(e.notes.join(', '))}: renamed or deleted since the page was written"><span class="tx">${esc(e.text)}</span><span class="wh">note not found</span></div>`;
-      if (N.length === 1) return `<button class="fsq-en${cls(N[0].title, k)}" ${opens(N[0], k)} title="${esc(N[0].title)}"><span class="tx">${esc(e.text)}</span><span class="wh">${month(N[0].date)}</span></button>`;
-      const open = S.groups.has(id), here = !open && N.some((n, x) => isNow(n.title, k + '-' + x)), all = N.every(n => S.seen.has(n.title));
-      return `<button class="fsq-en many${here ? ' now' : ''}${all ? ' seen' : ''}" data-act="group" data-id="${esc(id)}" data-k="${k}" data-step tabindex="-1" aria-expanded="${open}"><span class="tx">${esc(e.text)}</span><span class="wh">${N.length} notes${ICON.fold}</span></button>${open ? N.map((n, x) => `<button class="fsq-en sub${cls(n.title, k + '-' + x)}" ${opens(n, k + '-' + x)}><span class="ti">${esc(n.title)}</span><span class="sn">${snippet(n.snippet)}</span></button>`).join('') : ''}`;
-    }).join(''))).join('');
+    const out = T.page.sections.map((s, i) => sec(s.name, i, s.entries.length, s.entries.map((e, j) => entryRow(e, `e${i}-${j}`, by, T.name)).join(''))).join('');
     return out + (left.length ? sec('Not on the page', 'rest', left.length, `<div class="fsq-far">${left.map((n, i) => noteRow(n, 'r' + i)).join('')}</div>`) : '');
   }
 
@@ -403,6 +427,7 @@ return function (root, { source, host = {}, onview = () => {} }) {
     clear() { clearFind(); if (S.view === 'find') S.view = S.trail.pop() || 'home'; input.focus(); render(); },
     topic(b, e) { openTopic(b.dataset.name, e.shiftKey); },
     sub(b) { openTopic(b.dataset.name, false, b.dataset.sub); },
+    ask(b) { ask(b.dataset.name); },
     open(b, e) { openNote(b.dataset.t, e.shiftKey, b.dataset.k); },
     group(b) { const id = b.dataset.id; S.groups.has(id) ? S.groups.delete(id) : S.groups.add(id); render(); },
     fold(b) { const id = b.dataset.id; S.folded.has(id) ? S.folded.delete(id) : S.folded.add(id); render(); if (host.remember) host.remember([...S.folded].filter(x => x.startsWith('home|'))); },
@@ -436,6 +461,16 @@ return function (root, { source, host = {}, onview = () => {} }) {
     if (!S.finding) { S.hits = null; S.hitsFor = ''; if (S.view === 'find') S.view = S.trail.pop() || 'home'; }
     render(); if (S.finding) findTimer = setTimeout(find, SEARCH_PAUSE);
   });
+  /* Reading a page takes the chat model seconds, so it is only asked on Enter or a click. */
+  async function ask(topic) {
+    const no = ++askNo, q = S.q.trim(); if (!q || !canAsk()) return;
+    const old = S.asked && S.asked.q === q && S.asked.others || [];
+    S.asked = { q, topic, busy: true, others: old }; S.folded.add(MAYBE); render({ top: true });
+    let r = null; try { r = await source.ask(q, topic); } catch (e) { /* said on the screen */ }
+    if (no !== askNo) return;
+    const others = topic ? old : r && r.topic ? [r.topic, ...r.others] : [];      // all pages to choose from, for this question
+    S.asked = { q, topic, r, others }; S.spot = null; if (pressed) later = true; else render();
+  }
   async function find() {
     clearTimeout(findTimer); const no = ++findNo, q = S.q.trim(); if (!q || searchDown()) { S.finding = false; return render(); }
     S.finding = true; render();
@@ -449,7 +484,10 @@ return function (root, { source, host = {}, onview = () => {} }) {
     const typing = e.target === input, k = e.key, stop = () => { e.preventDefault(); e.stopPropagation(); }, b = e.target;
     if (k === 'Escape') { stop(); if (typing && input.value) return act.clear(); return up(); }
     if (typing) {
-      if (k === 'Enter' && S.q.trim()) { stop(); find(); }
+      if (k === 'Enter' && S.q.trim()) {
+        stop(); const q = S.q.trim(), A = S.asked; if (S.hitsFor !== q || S.lost) find();
+        if (!A || A.q !== q || !A.busy && !A.r) ask();
+      }
       if (k === 'ArrowDown') { stop(); const f = main.querySelector('.fsq-scroll [data-step]'); if (f) { focus(f); inSight(f); } }
       return;
     }

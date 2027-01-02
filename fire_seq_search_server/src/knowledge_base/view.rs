@@ -102,6 +102,8 @@ pub struct PageText {
 pub struct Snapshot {
     corpus: Corpus,
     topics: Vec<Topic>,
+    /// Those on the `Topic` page, with their notes.
+    listed: Vec<(usize, BTreeSet<usize>)>,
     /// Notes by their title in lowercase.
     titles: HashMap<String, usize>,
     /// Topic → the texts its page was made from, by `text_key`.
@@ -116,7 +118,9 @@ impl Snapshot {
         let titles = (0..corpus.len()).map(|n| (corpus.title(n).to_lowercase(), n)).collect();
         let read = memory.pages.iter().map(|(name, p)| (name.clone(), p.entries.keys().cloned().collect())).collect();
         let subs = topics.iter().map(|t| (t.name.clone(), corpus.sub_topics(t))).collect();
-        Snapshot { corpus, topics, titles, read, subs }
+        let all = topics.iter().enumerate().filter(|(_, t)| corpus.is_listed(t));
+        let listed = all.map(|(i, t)| (i, corpus.all_notes(t))).collect();
+        Snapshot { corpus, topics, listed, titles, read, subs }
     }
 
     /// The topics on the `Topic` page, and the `pages` of topics that are no longer on it.
@@ -138,6 +142,21 @@ impl Snapshot {
             subs: self.sub_rows(&t.name),
         };
         listed.iter().map(row).chain(gone).collect()
+    }
+
+    /// The topics of notes that a search found, the likeliest first. Each note votes for its
+    /// topics, the better it was found the more. `found` has their paths, best first.
+    pub fn topics_of(&self, found: &[String]) -> Vec<String> {
+        let mut votes: HashMap<usize, f32> = HashMap::new();
+        for (rank, path) in found.iter().map(|p| p.replace('\\', "/")).enumerate() {
+            let Some(n) = (0..self.corpus.len()).find(|&n| self.corpus.rel_path(n) == path) else { continue };
+            for (t, _) in self.listed.iter().filter(|(_, notes)| notes.contains(&n)) {
+                *votes.entry(*t).or_default() += 1.0 / (1.0 + rank as f32);
+            }
+        }
+        let mut best: Vec<(usize, f32)> = votes.into_iter().collect();
+        best.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        best.into_iter().map(|(t, _)| self.topics[t].name.clone()).collect()
     }
 
     /// `None` if there is neither a topic nor a page of this name.
@@ -384,6 +403,14 @@ mod tests {
         let pages = ["Pet".to_string(), "Old".to_string()];
         assert_eq!(s.topics(&pages), [row("Pet", Some(Kind::Record), Some(18), true), row("Old", None, None, true)]);
         assert!(serde_json::to_string(&s.topics(&[])).unwrap().contains(r#""kind":"Record""#));
+    }
+
+    #[test]
+    fn found_notes_vote_for_their_topics() {
+        let paths = |p: &[&str]| p.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        let s = snapshot();
+        assert_eq!(s.topics_of(&paths(&["pages/Shoes.md", "journals/2026_02_01.md"])), ["Pet"]);
+        assert!(s.topics_of(&paths(&["pages/Shoes.md", "pages/Gone.md"])).is_empty());
     }
 
     #[test]

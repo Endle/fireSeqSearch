@@ -32,6 +32,9 @@ as an entry point to them. Search itself needs no chat model.
   `GET /kb/topics/:name` — the notes of a topic with what they say about it, and its page
   as sections and entries. With `?sub=Cruise`, only the notes of that sub-topic. Both are
   worked out from the notes as they are now (`view.rs`), without asking the model.
+  `POST /kb/ask` — body `{question, topic?}`: the entries of a topic's page that fit the question,
+  `{topic, page, entries, maybe, list, others}`. `page` is `null` if the topic has none. Takes as long
+  as the model reads, 3 to 10 s, and a request goes in between two of a page being written.
   Both Logseq and Obsidian advertise the `kb` capability.
 - `POST /highlight` — dormant; kept as scaffolding for a future "explain this
   card" action.
@@ -266,6 +269,12 @@ as an entry point to them. Search itself needs no chat model.
   remembered; sections are named anew once there are half as many entries again.
   `plain()` takes out what Logseq would act on: a copied `TODO` would turn up in the
   user's task queries.
+- **A question goes against a page** (`questions.rs`), the author's idea. The model sees all entries
+  with numbers and answers with numbers, so it can't make anything up, and a list with links is
+  what `/ask` lacked: that missed notes and explained things out of the model's own knowledge.
+  The topic comes from the notes that the search finds (right in 85 of 100 searches, 18 of 18 broad
+  questions within two). Asked for the topic by name, the model was right in 64.
+  Two lines, YES and MAYBE: with one line it always filled up the 40 that it may name.
 - **Tried and dropped** (2026-12-31, author's notebook): PageRank instead of counting
   notes (diary days link out and nothing links back, so it lifts one-off labels); only
   sorting notes that contain a label's name (loses 42% of them); frequent words as
@@ -300,6 +309,7 @@ as an entry point to them. Search itself needs no chat model.
 ## Where things live
 
 - Indexer + chunker + store: `fire_seq_search_server/src/indexer/`
+- Questions to the topic pages: `fire_seq_search_server/src/knowledge_base/questions.rs`
 - Query path: `fire_seq_search_server/src/semantic_query.rs`, `word_search.rs`
 - /ask: `fire_seq_search_server/src/http_client/ask.rs`
 - URI generation: `fire_seq_search_server/src/post_query/`

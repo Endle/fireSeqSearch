@@ -42,6 +42,9 @@ pub const CONFIDENT_SIMILARITY: f32 = 0.55;
 #[derive(serde::Serialize)]
 pub struct PageHit {
     pub title: String,
+    /// Inside the notebook.
+    #[serde(skip)]
+    pub rel_path: String,
     pub logseq_uri: String,
     pub score: f32,
     pub top_snippet: String,
@@ -199,6 +202,7 @@ pub async fn semantic_query(
             if word_rank.get(chunk_id).is_some_and(|(_, m)| m.verbatim || m.is_title) { 1.0 } else { similarity.get(chunk_id).copied().unwrap_or(0.0) };
         result.push(PageHit {
             title: note.page_title.clone(),
+            rel_path: note.rel_path.clone(),
             logseq_uri,
             score: *score,
             top_snippet: truncate_chars(&snippet, SNIPPET_MAX_CHARS),

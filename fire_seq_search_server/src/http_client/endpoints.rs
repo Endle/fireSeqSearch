@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use log::{debug, error, info};
 
+use crate::knowledge_base::questions::Answer;
 use crate::knowledge_base::view::{TopicRow, TopicView};
 use crate::knowledge_base::{self, Claim, KbJob, KbStatus};
 use crate::llm_backend::Message;
@@ -129,14 +130,34 @@ async fn look<T: Send + 'static>(
     })
 }
 
+#[derive(serde::Deserialize)]
+pub struct KbAskRequest {
+    pub question: String,
+    /// Left out, the server finds the topic.
+    pub topic: Option<String>,
+}
+
+/// The entries of a topic's page that say something about a question. Takes as long as the
+/// model needs to read the page: 3 to 10 seconds, and more while a page is being written.
+pub async fn kb_ask(State(app): State<Arc<AppState>>, Json(req): Json<KbAskRequest>) -> Result<Json<Answer>, StatusCode> {
+    let job = app.kb.clone().ok_or(StatusCode::NOT_IMPLEMENTED)?;
+    if req.question.trim().is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    knowledge_base::ask(app, job, req.question, req.topic).await.map(Json).map_err(|e| {
+        error!("knowledge base: no answer: {e}");
+        StatusCode::SERVICE_UNAVAILABLE
+    })
+}
+
 #[derive(serde::Serialize)]
 pub struct KbPrompts {
     page: &'static str,
     prompts: &'static [knowledge_base::topics::Prompt],
 }
 
-/// What the model is asked for `Topic`, and for the page of a single topic.
-pub async fn kb_prompts(State(app): State<Arc<AppState>>) -> Json<[KbPrompts; 2]> {
+/// What the model is asked for `Topic`, for the page of a single topic, and for a question.
+pub async fn kb_prompts(State(app): State<Arc<AppState>>) -> Json<[KbPrompts; 3]> {
     let prompts = match app.server_info.software {
         crate::note_intake::NotebookSoftware::Obsidian => &knowledge_base::entries::VAULT_PROMPTS,
         _ => &knowledge_base::entries::PROMPTS,
@@ -144,6 +165,7 @@ pub async fn kb_prompts(State(app): State<Arc<AppState>>) -> Json<[KbPrompts; 2]
     Json([
         KbPrompts { page: "Topic", prompts: &knowledge_base::topics::PROMPTS },
         KbPrompts { page: "Page of a topic", prompts },
+        KbPrompts { page: "Question", prompts: &knowledge_base::questions::PROMPTS },
     ])
 }
 

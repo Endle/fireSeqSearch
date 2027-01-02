@@ -610,6 +610,10 @@ impl Corpus {
         &self.notes[n].title
     }
 
+    pub(super) fn rel_path(&self, n: usize) -> &str {
+        &self.notes[n].rel_path
+    }
+
     /// Sorts the newest diary day first, and pages last.
     pub(super) fn age(&self, notes: &BTreeSet<usize>) -> std::cmp::Reverse<Option<usize>> {
         std::cmp::Reverse(notes.iter().copied().filter(|&n| self.notes[n].year.is_some()).max())

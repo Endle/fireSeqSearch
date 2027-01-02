@@ -4,6 +4,7 @@ const TOPIC = 'Topic' // the page with the topic list; the others are called lik
 const DEFAULT_SERVER = 'http://127.0.0.1:3030'
 const POLL_MS = 2000
 const ANSWER_MS = 6000 // the server itself waits up to 2 s for a model
+const ASK_MS = 120000 // 5 to 10 s, and more while the model is writing a page
 const SEARCH_MS = 20000 // a search can take 7 s while the computer is busy, and so can reading all notes
 
 const wait = (ms) => new Promise((done) => setTimeout(done, ms))
@@ -210,6 +211,12 @@ function connectPanel(element, { host, graph: getGraph, settings, serverUrl, cal
       // The server also sends an empty list if the search itself failed.
       if (!hits.length && (await call('/status')).models.embed.state === 'down') throw new Error('no search model')
       return hits.map(toNote)
+    },
+    async ask(question, topic) {
+      if (!connected) throw new Error('not connected')
+      const answer = await call('/kb/ask', { body: { question, topic }, limit: ASK_MS })
+      if (!Array.isArray(answer?.entries)) throw new Error('no answer')
+      return answer
     },
     scan: () => ask('notesError', 'scan the notes', '/reindex', {}, 'text'),
     async prompts() {

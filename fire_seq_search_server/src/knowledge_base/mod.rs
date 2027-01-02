@@ -12,6 +12,7 @@ mod edits;
 pub mod entries;
 pub mod memory;
 mod obsidian;
+pub mod questions;
 mod repeats;
 pub mod topics;
 pub mod view;
@@ -27,11 +28,16 @@ use regex::Regex;
 
 use self::edits::Edits;
 use self::memory::Memory;
+use self::questions::Answer;
 use self::view::{PageText, Snapshot, TopicRow, TopicView};
 use crate::app_state::AppState;
 use crate::indexer::pipeline::{walk_notebook_at, KB_NAMESPACE};
 use crate::llm_backend::{ChatOptions, LlmBackend, Message};
 use crate::note_intake::NotebookSoftware;
+use crate::semantic_query::semantic_query;
+
+/// Named with an answer, so that they can be asked next.
+const OTHER_TOPICS: usize = 3;
 
 /// The pages the server can write. `KbJob::find` makes one from a request, so that it
 /// can only name a topic the server found itself, never a path.
@@ -303,6 +309,36 @@ pub fn topic(app: &AppState, job: &KbJob, name: &str, sub: Option<&str>) -> Resu
         })
     });
     Ok(seen.topic(name, page))
+}
+
+/// What the pages say about a question. `topic` is asked, or else the likeliest one of the
+/// notes that the search finds.
+pub async fn ask(app: Arc<AppState>, job: Arc<KbJob>, question: String, topic: Option<String>) -> Result<Answer, String> {
+    let mut found = Vec::new();
+    if topic.is_none() {
+        let indexer = app.indexer.as_ref().ok_or("the index isn't ready")?;
+        let hits = semantic_query(&question, &app.backend, indexer, &app.store, app.min_score, &app.server_info).await?;
+        found.extend(hits.into_iter().map(|h| h.rel_path));
+    }
+    let (state, asked) = (app.clone(), topic.is_some());
+    let look = move || {
+        let mut topics = match topic {
+            Some(t) => vec![t],
+            None => {
+                let notebook = Path::new(&state.server_info.notebook_path);
+                job.snapshot(notebook, &state.server_info.software, state.backend.chat_model_label())?.topics_of(&found)
+            }
+        }
+        .into_iter();
+        let view = topics.next().map(|t| self::topic(&state, &job, &t, None)).transpose()?.flatten();
+        Ok::<_, String>((view, topics.take(OTHER_TOPICS).collect()))
+    };
+    let (view, others) = tokio::task::spawn_blocking(look).await.map_err(|e| e.to_string())??;
+    match view {
+        Some(view) => Ok(Answer { others, ..questions::ask(&ChatModel(&app.backend), view, &question).await? }),
+        None if asked => Err("there is no such topic".to_string()),
+        None => Ok(Answer::default()),
+    }
 }
 
 /// Generates `page` in the background, after those that are running or waiting. With
