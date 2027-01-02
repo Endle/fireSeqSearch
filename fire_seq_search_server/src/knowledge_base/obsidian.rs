@@ -61,7 +61,8 @@ impl Vault {
 
     fn clean(raw: &str) -> String {
         lazy_static! {
-            static ref FENCE: Regex = Regex::new(r"(?ms)^ *```.*?^ *``` *$").unwrap();
+            // "```x = 1```" on one line doesn't start a block.
+            static ref FENCE: Regex = Regex::new(r"(?ms)^ *```+[^`\n]*$.*?^ *``` *$").unwrap();
             static ref HEADER: Regex = Regex::new(r"(?s)\A---\n(.*?)\n---(?:\n|$)").unwrap();
         }
         let raw = raw.replace("\r\n", "\n");
@@ -495,6 +496,15 @@ mod tests {
             frontmatter_tags("tags:\n  - tea\n  - 'Coffee/Beans'\nother: foo"),
             "#tea #Coffee/Beans \n"
         );
+    }
+
+    #[test]
+    fn code_on_one_line_does_not_hide_what_follows() {
+        let vault = Vault::new(Path::new("."), ["Coffee.md".into()].into_iter());
+        let raw = "```npm install```\nAbout [[Coffee]]\n```sh\nls [[Coffee]]\n```\nafter\n````md\nhidden\n```\nend";
+        let text = vault.normalize(raw);
+        assert!(text.contains("About [[Coffee]]") && text.contains("after") && text.contains("end"), "{text}");
+        assert!(!text.contains("ls ") && !text.contains("hidden"), "{text}");
     }
 
     #[test]

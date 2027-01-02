@@ -43,7 +43,8 @@ jobs:
 
       - name: Build the Obsidian plugin
         run: |
-          python3 fireSeqSearch_obsidian/build.py
+          # Without an encoding, Windows would read the files in another one.
+          python3 -X warn_default_encoding -W error::EncodingWarning fireSeqSearch_obsidian/build.py
           node --check fireSeqSearch_obsidian/dist/fireseqsearch/main.js
 
   test:
