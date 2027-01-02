@@ -1,7 +1,7 @@
 {
   "id": "fireseqsearch",
   "name": "fireSeqSearch",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "minAppVersion": "1.5.7",
   "description": "Search this vault and browse or generate topic pages with your local fireSeqSearch server.",
   "author": "Endle",

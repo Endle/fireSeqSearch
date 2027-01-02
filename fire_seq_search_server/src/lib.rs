@@ -32,6 +32,9 @@ pub fn decode_cjk_str(original: String) -> Vec<String> {
 }
 
 
+/// What people are shown, like `2.0`, without the third number that Cargo insists on.
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"));
+
 pub fn generate_server_info_for_test() -> ServerInformation {
     ServerInformation {
         notebook_path: "stub_path".to_string(),
@@ -42,7 +45,7 @@ pub fn generate_server_info_for_test() -> ServerInformation {
         software: Logseq,
         convert_underline_hierarchy: true,
         host: "127.0.0.1:22024".to_string(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: VERSION.to_string(),
         capabilities: vec!["query".to_string()],
     }
 }

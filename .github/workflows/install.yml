@@ -67,7 +67,7 @@ jobs:
           cargo install --locked --path "$RUNNER_TEMP/fire_seq_search_server-${version}"
 
       # Bare command, no ./target path: proves ~/.cargo/bin is on PATH and the
-      # binary starts. --version is clap-derived from CARGO_PKG_VERSION.
+      # binary starts. --version prints `VERSION` in lib.rs.
       - name: Verify the installed binary
         working-directory: .
         run: fire_seq_search_server --version

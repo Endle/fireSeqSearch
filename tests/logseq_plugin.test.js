@@ -14,7 +14,7 @@ const NOW = 1_800_000_000
 // What a healthy, idle server says; `change` edits a copy.
 function status(change = () => {}) {
   const s = {
-    version: '1.0.1', notebook_path: '/var/home/me/logseq', started_at: NOW - 750,
+    version: '2.0', notebook_path: '/var/home/me/logseq', started_at: NOW - 750,
     models: {
       chat: { name: 'qwen', address: 'localhost:18081', managed: false, state: 'up', error: null },
       embed: { name: 'bge-m3', address: 'localhost:8082', managed: true, state: 'up', error: null },
@@ -94,7 +94,7 @@ async function start(answers = {}, { graph = '/home/me/logseq', editing = null, 
 test('a healthy server: no problems, plain numbers', async () => {
   const v = (await start()).describe(status())
   assert.deepEqual(v.problems, [])
-  assert.equal(v.server, 'Version 1.0.1, up 12 min')
+  assert.equal(v.server, 'Version 2.0, up 12 min')
   assert.equal(v.notes, '2,640 notes indexed')
   assert.deepEqual([v.topic, v.topicMore], ['35 topics', 'Written 2026-12-31 10:07:21'])
   assert.deepEqual([v.canRegenerate, v.canOpen], [true, true])

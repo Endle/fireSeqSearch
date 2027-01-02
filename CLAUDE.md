@@ -16,9 +16,8 @@ as an entry point to them. Search itself needs no chat model.
 - `POST /pick` — body `{question}`: `{yes, maybe}`, both lists of `PageHit`, which the chat model
   picks from the best 60 notes of the search. Takes 4 to 10 s, needs no generated page.
 - `POST /reindex` — manual rescan trigger.
-- `/server_info` — config + indexer counts + crate version +
-  capabilities. Addon hard-floors on `MIN_BACKEND_VERSION` and soft-gates UI
-  on `capabilities`.
+- `/server_info` — config + indexer counts + version +
+  capabilities. The addon gates its UI on `capabilities`, never on the version.
 - `GET /status` — everything the Logseq control panel shows, in one call: both
   models (`up`/`down`/`unknown`), indexer, knowledge base. Advertised as the `status` capability. `/server_info`
   stays the small, stable answer for the addon.
@@ -363,6 +362,8 @@ as an entry point to them. Search itself needs no chat model.
   and bge-m3 on a Metal `llama-server`. Use a bge-m3 GGUF: on an M5
   the pinned llamafile ran on the CPU, which is far slower. It holds that GGUF, `unzip`
   gets it out.
+- **Version:** `2.0`, then `2.1`: no third number. `Cargo.toml` and the manifests of the two
+  plugins have to have one, which stays 0, and `VERSION` in `lib.rs` is what people are shown.
 - **Tests:** `cd fire_seq_search_server && cargo test --all-targets`
   Needs Rust 1.89. `tests/launch.rs` starts the real server with `stand_in_llama_server.py` in
   place of the models, and is the quickest way to see whether everything still starts.

@@ -14,9 +14,10 @@ use fire_seq_search_server::llm_backend::{
 use fire_seq_search_server::app_state::AppState;
 use fire_seq_search_server::config::ServerInformation;
 use fire_seq_search_server::note_intake::NotebookSoftware::*;
+use fire_seq_search_server::VERSION;
 
 #[derive(Parser)]
-#[command(author, version)]
+#[command(author, version = VERSION)]
 #[command(
     about = "Local search and topic pages for Logseq and Obsidian notebooks",
     long_about = None
@@ -456,7 +457,7 @@ fn build_server_info(args: &Cli) -> ServerInformation {
         // at startup), so "ask" is always advertised. If a `--no-llm` mode is
         // ever added, drop "ask" from `capabilities` accordingly — the addon
         // already gates on it.
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: VERSION.to_string(),
         capabilities,
     }
 }

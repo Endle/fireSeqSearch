@@ -1,6 +1,6 @@
 {
   "name": "logseq-fireseqsearch",
-  "version": "0.4.0",
+  "version": "2.0.0",
   "description": "Side panel for fireSeqSearch: the topics of your notes, their pages and notes, search, and what the server is doing.",
   "main": "index.html",
   "author": "Zhenbo Li",

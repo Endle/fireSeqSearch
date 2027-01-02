@@ -1,6 +1,7 @@
 [package]
 name = "fire_seq_search_server"
-version = "1.0.1"
+# We only count 2.0, 2.1, …: Cargo insists on the third number, and nobody is shown it.
+version = "2.0.0"
 edition = "2021"
 license = "MIT"
 description = "Local semantic search and RAG server over your Logseq or Obsidian notes, surfaced in your search engine via a browser extension."

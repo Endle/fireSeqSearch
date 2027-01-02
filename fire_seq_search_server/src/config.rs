@@ -15,7 +15,7 @@ pub struct ServerInformation {
     pub software: NotebookSoftware,
     pub convert_underline_hierarchy: bool,
     pub host: String,
-    /// Server crate version (`CARGO_PKG_VERSION`). Lets a freshly-upgraded
+    /// Server version (`crate::VERSION`). Lets a freshly-upgraded
     /// addon notice it's talking to an older backend.
     pub version: String,
     /// Feature list the addon can gate UI on, e.g. `["query", "ask"]`. Older
