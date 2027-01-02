@@ -28,13 +28,13 @@ use regex::Regex;
 
 use self::edits::Edits;
 use self::memory::Memory;
-use self::questions::Answer;
+use self::questions::{Answer, Picks};
 use self::view::{PageText, Snapshot, TopicRow, TopicView};
 use crate::app_state::AppState;
 use crate::indexer::pipeline::{walk_notebook_at, KB_NAMESPACE};
 use crate::llm_backend::{ChatOptions, LlmBackend, Message};
 use crate::note_intake::NotebookSoftware;
-use crate::semantic_query::semantic_query;
+use crate::semantic_query::{semantic_query, SEARCH_HITS};
 
 /// Named with an answer, so that they can be asked next.
 const OTHER_TOPICS: usize = 3;
@@ -317,7 +317,7 @@ pub async fn ask(app: Arc<AppState>, job: Arc<KbJob>, question: String, topic: O
     let mut found = Vec::new();
     if topic.is_none() {
         let indexer = app.indexer.as_ref().ok_or("the index isn't ready")?;
-        let hits = semantic_query(&question, &app.backend, indexer, &app.store, app.min_score, &app.server_info).await?;
+        let hits = semantic_query(&question, SEARCH_HITS, &app.backend, indexer, &app.store, app.min_score, &app.server_info).await?;
         found.extend(hits.into_iter().map(|h| h.rel_path));
     }
     let (state, asked) = (app.clone(), topic.is_some());
@@ -339,6 +339,14 @@ pub async fn ask(app: Arc<AppState>, job: Arc<KbJob>, question: String, topic: O
         None if asked => Err("there is no such topic".to_string()),
         None => Ok(Answer::default()),
     }
+}
+
+/// The notes that say something about a question, from a search for more than anyone would read.
+pub async fn pick(app: Arc<AppState>, question: String) -> Result<Picks, String> {
+    let indexer = app.indexer.as_ref().ok_or("the index isn't ready")?;
+    let hits =
+        semantic_query(&question, questions::PICK_FROM, &app.backend, indexer, &app.store, app.min_score, &app.server_info).await?;
+    questions::pick(&ChatModel(&app.backend), hits, &question).await
 }
 
 /// Generates `page` in the background, after those that are running or waiting. With

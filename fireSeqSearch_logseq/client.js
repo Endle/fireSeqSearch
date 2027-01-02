@@ -218,6 +218,11 @@ function connectPanel(element, { host, graph: getGraph, settings, serverUrl, cal
       if (!Array.isArray(answer?.entries)) throw new Error('no answer')
       return answer
     },
+    async pick(question) {
+      if (!connected) throw new Error('not connected')
+      const picks = await call('/pick', { body: { question }, limit: ASK_MS })
+      return { yes: picks.yes.map(toNote), maybe: picks.maybe.map(toNote) }
+    },
     scan: () => ask('notesError', 'scan the notes', '/reindex', {}, 'text'),
     async prompts() {
       const pages = await call('/kb/prompts').catch(() => null)

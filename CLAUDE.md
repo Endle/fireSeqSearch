@@ -13,6 +13,8 @@ as an entry point to them. Search itself needs no chat model.
   `confidence`) → `delta*` → `done` (`{cited, invalid, chars, answered,
   confidence}`) or `error`. Cited `[N]` markers validated against the retrieved
   set; anything invented lands in `done.invalid`.
+- `POST /pick` — body `{question}`: `{yes, maybe}`, both lists of `PageHit`, which the chat model
+  picks from the best 60 notes of the search. Takes 4 to 10 s, needs no generated page.
 - `POST /reindex` — manual rescan trigger.
 - `/server_info` — config + indexer counts + crate version +
   capabilities. Addon hard-floors on `MIN_BACKEND_VERSION` and soft-gates UI
@@ -279,7 +281,8 @@ as an entry point to them. Search itself needs no chat model.
   notes): the search 43/58%, a page 52/74%, the model picking from the texts of 60 search results, without
   any page, 52/71%. The two find different notes: asked separately and put together 73/68% with 28 notes,
   against 58/52% for 30 of the search. Both in one prompt is worse than either (39%). For one certain note, the
-  picks bring it to the top 5 in 84% of 96 searches instead of 69%. The picks aren't built yet.
+  picks bring it to the top 5 in 84% of 96 searches instead of 69%. So Enter in the panel does both, the page first
+  (`/kb/ask`, then `/pick`). What wasn't picked stays below: the right note was in YES in 86%.
   Most notes that a page misses do have an entry, which doesn't say what was asked. Adding the
   sub-topic or the name of its page to each entry didn't help.
 - **Tried and dropped** (2026-12-31, author's notebook): PageRank instead of counting
@@ -316,7 +319,7 @@ as an entry point to them. Search itself needs no chat model.
 ## Where things live
 
 - Indexer + chunker + store: `fire_seq_search_server/src/indexer/`
-- Questions to the topic pages: `fire_seq_search_server/src/knowledge_base/questions.rs`
+- Questions to the topic pages, and picking from the search: `fire_seq_search_server/src/knowledge_base/questions.rs`
 - Query path: `fire_seq_search_server/src/semantic_query.rs`, `word_search.rs`
 - /ask: `fire_seq_search_server/src/http_client/ask.rs`
 - URI generation: `fire_seq_search_server/src/post_query/`

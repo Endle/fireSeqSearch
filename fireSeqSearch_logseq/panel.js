@@ -22,6 +22,8 @@
      ask(text, topic)  -> what the page of a topic has about a question. Takes 5 to 10 s. Without a topic, the server finds it
                           {topic: name or null, page: null if it has none, entries, maybe:[{text, notes:[title]}], list:[note], others:[name]}
                           entries: best first. others: more topics that it may be about. Leave it out if the server can't do that
+     pick(text)        -> {yes:[note], maybe:[note]}, what the chat model picks from a long list of search results, best first.
+                          Asked after ask(), as there is one chat model. Takes 5 to 10 s too
      prompts()         -> [{step, when, text}]
      openTopicPage()   -> {title} of the page with the topic list
      makeTopics()      makes the topic list, or makes it again
@@ -55,7 +57,7 @@ const fsqPanel = (function () {
 const SEARCH_PAUSE = 450;
 const KINDS = ['Experiences and opinions', 'Records', 'Study and reference', 'No longer in the list'];
 const SUBS_FOUND = 10;     // sub-topics shown by a search
-const MAYBE = 'ask|maybe';  // the less certain part of an answer, folded
+const MAYBE = 'ask|maybe', MAYBE_NOTES = 'pick|maybe';  // the less certain parts of an answer, folded
 const LONG_PAGE = 60;      // entries. A longer page opens with its sections folded
 const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 
@@ -81,11 +83,11 @@ const byName = (a, b) => han(a.name) - han(b.name) || a.name.localeCompare(b.nam
 return function (root, { source, host = {}, onview = () => {} }) {
   const S = {
     view: 'home', trail: [], opened: null, seen: new Set(), met: new Set(),
-    via: null, q: '', hits: null, hitsFor: '', finding: false, asked: null,
+    via: null, q: '', hits: null, hitsFor: '', finding: false, asked: null, picks: null,
     topics: undefined, topic: null, parent: null, walking: false, groups: new Set(), folded: new Set(host.folded || []), sure: false, hot: null,
     server: null, sv: null, prompts: null, open: new Set(),
   };
-  let findNo = 0, askNo = 0, topicNo = 0, findTimer, scrolls = {}, lastJob = '';
+  let findNo = 0, topicNo = 0, findTimer, scrolls = {}, lastJob = '';
 
   root.classList.add('fsq'); root.tabIndex = -1;
   root.innerHTML = `
@@ -151,7 +153,7 @@ return function (root, { source, host = {}, onview = () => {} }) {
   let shaded = false;
   const isNow = (t, k) => t === S.opened && (S.spot ? k === S.spot : !shaded) && (shaded = true);
   const cls = (t, k) => `${isNow(t, k) ? ' now' : ''}${S.seen.has(t) ? ' seen' : ''}`;
-  const opens = (n, k) => `data-act="open" data-t="${esc(n.title)}" data-k="${k}" data-step tabindex="-1"${n.title === S.opened && (!S.spot || k === S.spot) ? ' aria-current="true"' : ''}`;
+  const opens = (n, k) => `data-act="open" data-t="${esc(n.title)}" data-k="${esc(k)}" data-step tabindex="-1"${n.title === S.opened && (!S.spot || k === S.spot) ? ' aria-current="true"' : ''}`;
   const noteRow = (n, k, hot) => `<button class="fsq-note${cls(n.title, k)}" ${opens(n, k)}><span class="ti">${esc(n.title)}</span><span class="sn">${snippet(n.snippet, hot)}</span></button>`;
   const bar = ([n, of]) => `<div class="fsq-bar"><i style="width:${of ? 100 * n / of : 0}%"></i></div>`;
   const count = (title, n) => `<h3 class="fsq-h"><span>${esc(title)}</span>${n == null ? '' : `<small>${esc(n)}</small>`}</h3>`;
@@ -197,11 +199,12 @@ return function (root, { source, host = {}, onview = () => {} }) {
       const more = subs.length - SUBS_FOUND, under = subs.slice(0, SUBS_FOUND).map(x => subRow(x.t, x.s, true)).join('') + (more > 0 ? `<p class="fsq-end">${plural(more, 'more sub-topic')}</p>` : '');
       let notes;
       if (searchDown()) notes = `<div class="fsq-say box"><p><b>Notes can’t be searched now.</b> The search model isn’t connected. Topics still open.</p><button class="link" data-act="server" data-k="fix">How to fix it</button></div>`;
+      else if (picksFor(q).r) notes = picked(picksFor(q).r, S.hitsFor === q && S.hits || []);
       else {
-        const old = S.finding && S.hits && S.hitsFor !== q;
-        const hd = `<h3 class="fsq-h"><span class="${old ? 'stale' : ''}">${old ? `Still for “${esc(S.hitsFor)}”` : 'Notes'}</span><small aria-live="polite">${S.finding ? '<span class="fsq-look">Looking…</span>' : ''}</small></h3>`;
+        const old = S.finding && S.hits && S.hitsFor !== q, P = picksFor(q), busy = S.finding ? 'Looking…' : P.busy ? 'Picking those that fit…' : '';
+        const hd = `<h3 class="fsq-h"><span class="${old ? 'stale' : ''}">${old ? `Still for “${esc(S.hitsFor)}”` : 'Notes'}</span><small aria-live="polite">${busy ? `<span class="fsq-look">${busy}</span>` : P.lost ? 'The chat model didn’t answer' : ''}</small></h3>`;
         const near = (S.hits || []).filter(n => n.near !== false), far = (S.hits || []).filter(n => n.near === false);
-        notes = S.finding || !S.hits || S.hits.length ? hd + near.map((n, i) => noteRow(n, 'n' + i, true)).join('') + (far.length ? `<div class="fsq-far"><h3 class="fsq-h"><span class="stale">${near.length ? 'Further off' : 'Only loosely related'}</span></h3>${far.map((n, i) => noteRow(n, 'f' + i, true)).join('')}</div>` : '')
+        notes = S.finding || !S.hits || S.hits.length ? hd + found(near) + (far.length ? further(near.length ? 'Further off' : 'Only loosely related', far) : '')
           : S.lost ? `<div class="fsq-say"><p><b>The search didn’t answer.</b></p><p class="soft">The server may be busy or still starting. Press Enter to try again.</p></div>`
           : `<div class="fsq-say"><p><b>No note found for “${esc(q)}”.</b></p><p class="soft">The search goes by meaning, in Chinese and English. A few plain words about what happened work best.</p></div>`;
       }
@@ -258,11 +261,21 @@ return function (root, { source, host = {}, onview = () => {} }) {
     return `<div class="fsq-pb row made"><p>${ICON.page}<span>Written ${when}<br><b>${P.fresh ? plural(P.fresh, 'new note') + ' since' : 'Up to date'}</b>${P.edited ? `<br><small>You edited ${plural(P.edited, 'line')}${P.keeps_edits ? ', kept when it is written again' : ''}</small>` : ''}${P.fixed ? `<br><small>${esc(P.fixed)}</small>` : ''}${left ? `<br><button class="link" data-act="rest" data-k="rest">${plural(left, 'note')} not on the page</button>` : ''}</span></p>${write('Regenerate')}${chatDown() && source.makePage && !P.fixed ? `<p class="in">The chat model isn’t connected. ${fix}</p>` : ''}</div>`;
   }
 
+  /* The notes of a search. Their keys are titles, so that a note keeps the focus when the chat model changes the order. */
+  const found = L => L.map(n => noteRow(n, 'n-' + n.title, true)).join('');
+  const further = (title, L) => `<div class="fsq-far"><h3 class="fsq-h"><span class="stale">${title}</span></h3>${found(L)}</div>`;
+  const picksFor = q => S.picks && S.picks.q === q ? S.picks : {};
+  function picked(r, hits) {
+    const taken = new Set([...r.yes, ...r.maybe].map(n => n.title)), left = hits.filter(n => !taken.has(n.title));
+    return `<h3 class="fsq-h"><span>Notes that fit</span><small aria-live="polite">${r.yes.length || ''}</small></h3>${r.yes.length ? found(r.yes) : '<p class="fsq-end in">The chat model found none that surely fits.</p>'}`
+      + (r.maybe.length ? section('Maybe', MAYBE_NOTES, 'pm', r.maybe.length, () => found(r.maybe)) : '') + (left.length ? further('Other results', left) : '');
+  }
+
   /* What the topic pages have about the question. The search results stay below it. */
-  const canAsk = () => source.ask && !chatDown() && (S.topics || []).some(t => t.page);
+  const canAsk = () => source.ask && !chatDown() && !searchDown();
   function answer(q) {
     const A = S.asked && S.asked.q === q ? S.asked : null, name = t => `<button class="link" data-act="topic" data-name="${esc(t)}" data-k="at-${esc(t)}">${esc(t)}</button>`;
-    if (!A) return canAsk() ? '<div class="fsq-ask"><button class="btn" data-act="ask" data-k="ask">Ask your topic pages</button><span>or press Enter</span></div>' : '';
+    if (!A) return canAsk() && !picksFor(q).q ? '<div class="fsq-ask"><button class="btn" data-act="ask" data-k="ask">Ask your notes</button><span>or press Enter</span></div>' : '';
     const head = (title, n) => `<h3 class="fsq-h"><span>${title}</span><small aria-live="polite">${n}</small></h3>`;
     if (A.busy) return head(A.topic ? `From the page ${name(A.topic)}` : 'From your topic pages', '<span class="fsq-look">Reading…</span>') + `<p class="fsq-end in">${job() ? 'The chat model is also writing a page, so this can take a minute.' : 'This takes 5 to 10 seconds.'}</p>`;
     const r = A.r, by = new Map((r && r.list || []).map(n => [n.title, n])), rows = (L, k) => L.map((e, i) => entryRow(e, k + i, by, MAYBE)).join('');
@@ -334,7 +347,7 @@ return function (root, { source, host = {}, onview = () => {} }) {
     }
     if (k) {                 // the focused button may be gone or off now: stay close by, and never leave the panel
       const by = x => [...main.querySelectorAll('[data-k]')].find(e => e.dataset.k === x && !e.disabled), name = k.slice(2);
-      const e = by(k) || (k === 'keep' || k === 'replace' ? S.topic && by('w-' + S.topic.name) : k.startsWith('w-') && by('t-' + name)) || root;
+      const e = by(k) || (k === 'keep' || k === 'replace' ? S.topic && by('w-' + S.topic.name) : k.startsWith('w-') && by('t-' + name) || k.startsWith('n-') && by('pm')) || root;
       if (e !== root.getRootNode().activeElement) e === root ? root.focus({ preventScroll: true }) : focus(e);
     }
     upBtn.hidden = S.view === 'home'; closeBtn.hidden = S.view !== 'home';
@@ -461,15 +474,24 @@ return function (root, { source, host = {}, onview = () => {} }) {
     if (!S.finding) { S.hits = null; S.hitsFor = ''; if (S.view === 'find') S.view = S.trail.pop() || 'home'; }
     render(); if (S.finding) findTimer = setTimeout(find, SEARCH_PAUSE);
   });
-  /* Reading a page takes the chat model seconds, so it is only asked on Enter or a click. */
+  const redraw = () => { if (pressed) later = true; else render(); };
+  /* Reading takes the chat model seconds, so it is only asked on Enter or a click. It reads the
+     page of a topic first, and then picks from the search results. */
   async function ask(topic) {
-    const no = ++askNo, q = S.q.trim(); if (!q || !canAsk()) return;
-    const old = S.asked && S.asked.q === q && S.asked.others || [];
-    S.asked = { q, topic, busy: true, others: old }; S.folded.add(MAYBE); render({ top: true });
-    let r = null; try { r = await source.ask(q, topic); } catch (e) { /* said on the screen */ }
-    if (no !== askNo) return;
-    const others = topic ? old : r && r.topic ? [r.topic, ...r.others] : [];      // all pages to choose from, for this question
-    S.asked = { q, topic, r, others }; S.spot = null; if (pressed) later = true; else render();
+    const q = S.q.trim(); if (!q || !canAsk()) return;
+    if (!(S.topics || []).length) return pick(q);
+    const old = S.asked && S.asked.q === q && S.asked.others || [], A = S.asked = { q, topic, busy: true, others: old };
+    S.folded.add(MAYBE); render({ top: true });
+    try { A.r = await source.ask(q, topic); } catch (e) { /* said on the screen */ }
+    if (S.asked !== A) return;
+    A.busy = false; if (!topic) A.others = A.r && A.r.topic ? [A.r.topic, ...A.r.others] : [];      // all pages to choose from, for this question
+    S.spot = null; redraw(); if (S.q.trim() === q) pick(q);
+  }
+  async function pick(q) {
+    const P = picksFor(q); if (!source.pick || P.busy || P.r || !canAsk()) return;
+    const N = S.picks = { q, busy: true }; S.folded.add(MAYBE_NOTES); redraw();
+    try { N.r = await source.pick(q); } catch (e) { N.lost = !S.asked || S.asked.q !== q; }      // with a page's answer, it isn't missed
+    N.busy = false; if (S.picks === N) redraw();
   }
   async function find() {
     clearTimeout(findTimer); const no = ++findNo, q = S.q.trim(); if (!q || searchDown()) { S.finding = false; return render(); }
@@ -486,7 +508,7 @@ return function (root, { source, host = {}, onview = () => {} }) {
     if (typing) {
       if (k === 'Enter' && S.q.trim()) {
         stop(); const q = S.q.trim(), A = S.asked; if (S.hitsFor !== q || S.lost) find();
-        if (!A || A.q !== q || !A.busy && !A.r) ask();
+        if (!A || A.q !== q || !A.busy && !A.r) ask(); else if (!A.busy) pick(q);
       }
       if (k === 'ArrowDown') { stop(); const f = main.querySelector('.fsq-scroll [data-step]'); if (f) { focus(f); inSight(f); } }
       return;

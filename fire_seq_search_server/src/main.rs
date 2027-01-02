@@ -290,6 +290,7 @@ async fn main() {
 
     let app = axum::Router::new()
         .route("/query/:term", axum::routing::get(endpoints::query))
+        .route("/pick", axum::routing::post(endpoints::pick))
         .route("/highlight", axum::routing::post(endpoints::highlight))
         .route("/server_info", axum::routing::get(endpoints::get_server_info))
         .route("/status", axum::routing::get(status::status))

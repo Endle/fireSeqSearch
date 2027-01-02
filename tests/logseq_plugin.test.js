@@ -224,6 +224,15 @@ test('a question goes to the topic pages, and no answer is an error', async () =
   await assert.rejects(q.seen.source.ask('which tea?'))
 })
 
+test('the notes that the chat model picks look like those of a search', async () => {
+  const hit = (title) => ({ title, logseq_uri: `logseq://graph/x?page=${title}`, top_snippet: 'green [[Tea|tea]]', near: true })
+  const p = await start({ '/status': [status()], '/pick': [{ yes: [hit('Tea')], maybe: [hit('2026_01_02')] }, null], '/query/tea': [[hit('Tea'), hit('2026_01_02')]] })
+  const picks = await p.seen.source.pick('which tea?')
+  assert.deepEqual([...picks.yes, ...picks.maybe], await p.seen.source.search('tea'))
+  await assert.rejects(p.seen.source.pick('which tea?'), 'an older server has no such page')
+  assert.deepEqual(p.posts()[0], ['/pick', '{"question":"which tea?"}'])
+})
+
 test('the panel looks again when a page or the notes have changed, and only then', async () => {
   const edited = status((s) => { s.kb.pages[0].changed_at = 5 })
   const p = await start({ '/status': [status(), status(), status(), edited, edited] })

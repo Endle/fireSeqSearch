@@ -31,6 +31,9 @@ const RANK_DEPTH: usize = 200;
 /// title is always first.
 const TITLE_BONUS: f32 = 2.0 / RRF_K;
 
+/// The notes of an ordinary search.
+pub const SEARCH_HITS: usize = 10;
+
 /// From this similarity on, the best match is probably about the question; below it
 /// we treat the source set as "loosely related" and switch to the low-confidence
 /// answer mode of `/ask`. Measured with bge-m3 on the author's notebook:
@@ -39,7 +42,7 @@ const TITLE_BONUS: f32 = 2.0 / RRF_K;
 /// these apart: some note always ranks first.
 pub const CONFIDENT_SIMILARITY: f32 = 0.55;
 
-#[derive(serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct PageHit {
     pub title: String,
     /// Inside the notebook.
@@ -57,8 +60,10 @@ pub struct PageHit {
     pub near: bool,
 }
 
+/// The best `limit` notes for a question, best first.
 pub async fn semantic_query(
     term: &str,
+    limit: usize,
     backend: &LlmBackend,
     indexer: &IndexerHandle,
     store: &Store,
@@ -157,7 +162,7 @@ pub async fn semantic_query(
     note_hits.sort_by(|a, b| {
         b.0.total_cmp(&a.0).then_with(|| closeness(&b.2).total_cmp(&closeness(&a.2))).then(a.1.cmp(&b.1))
     });
-    note_hits.truncate(10);
+    note_hits.truncate(limit);
 
     let note_ids: Vec<i64> = note_hits.iter().map(|(_, note_id, _)| *note_id).collect();
     let note_details = store.get_notes_by_ids(&note_ids).map_err(|e| e.to_string())?;

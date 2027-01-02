@@ -1,13 +1,13 @@
 use std::sync::Arc;
 use log::{debug, error, info};
 
-use crate::knowledge_base::questions::Answer;
+use crate::knowledge_base::questions::{Answer, Picks};
 use crate::knowledge_base::view::{TopicRow, TopicView};
 use crate::knowledge_base::{self, Claim, KbJob, KbStatus};
 use crate::llm_backend::Message;
 use crate::app_state::AppState;
 use crate::config::ServerInformation;
-use crate::semantic_query::{semantic_query, PageHit};
+use crate::semantic_query::{semantic_query, PageHit, SEARCH_HITS};
 use axum::http::StatusCode;
 use axum::Json;
 use axum::extract::State;
@@ -150,6 +150,23 @@ pub async fn kb_ask(State(app): State<Arc<AppState>>, Json(req): Json<KbAskReque
     })
 }
 
+#[derive(serde::Deserialize)]
+pub struct PickRequest {
+    pub question: String,
+}
+
+/// The notes that say something about a question, picked by the chat model from a long list of
+/// search results. Takes about as long as `kb_ask`, and needs no generated page.
+pub async fn pick(State(app): State<Arc<AppState>>, Json(req): Json<PickRequest>) -> Result<Json<Picks>, StatusCode> {
+    if req.question.trim().is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    knowledge_base::pick(app, req.question).await.map(Json).map_err(|e| {
+        error!("no notes picked: {e}");
+        StatusCode::SERVICE_UNAVAILABLE
+    })
+}
+
 #[derive(serde::Serialize)]
 pub struct KbPrompts {
     page: &'static str,
@@ -197,6 +214,7 @@ pub async fn query(
 
     match semantic_query(
         &term,
+        SEARCH_HITS,
         &engine_arc.backend,
         indexer,
         &engine_arc.store,

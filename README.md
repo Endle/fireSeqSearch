@@ -144,11 +144,12 @@ it has at least 5 notes. Click it to see only those. The search field finds it b
 written one after the other. Once there is a page, the app opens it and the panel becomes its
 index. The panel says how many newer notes aren't on it yet, and **Regenerate** adds them.
 
-**Ask your topic pages:** type a question into the search field and press Enter. The chat
-model reads the page of the topic it is about, and the panel lists the entries that fit,
-each with its notes. It can only point at entries, so it may miss something, but it doesn't
-make anything up. This is for questions about many notes, like "which restaurants do I want to
-go back to?". To find one certain note, use the search results below. A topic needs a page first.
+**Ask your notes:** type a question into the search field and press Enter. The chat model
+reads the page of the topic it is about, and the panel lists the entries that fit, each with
+its notes. Then it picks those that fit from the 60 best search results, and they move to the
+top. Each takes 5 to 10 seconds. It can only point at your notes, so it may miss something, but it
+doesn't make anything up. Questions about many notes, like "which restaurants do I want to go
+back to?", work best if the topic has a page. Without one you still get the picked notes.
 
 **Correct a topic's page as you like, your changes stay** when it is written again:
 entries you deleted don't come back, and what you reworded, moved, renamed or added is kept,

@@ -67,7 +67,7 @@ async fn a_search_only_embeds_the_question_once_the_snippets_are_ready() {
     let server = generate_server_info_for_test();
     let taken = || std::mem::take(&mut *asked.lock().unwrap());
     let search = async |word: &str| {
-        let hits = semantic_query(word, &backend, &handle, &store, 0.0, &server).await.unwrap();
+        let hits = semantic_query(word, 10, &backend, &handle, &store, 0.0, &server).await.unwrap();
         let shown = |title: &str| hits.iter().find(|h| h.title == title).unwrap().top_snippet.clone();
         (shown("Morning"), shown("Trip"))
     };

@@ -4,24 +4,47 @@
 //!
 //! Which topic a question is about is decided by the notes that the search finds: their
 //! topics were right in 85 of 100 searches, those that the model chose itself in 64.
+//!
+//! The model also picks from the notes that a search finds, in the same way. That finds other
+//! notes than the page does. It is a question of its own: with both lists in one prompt, the
+//! model took fewer than from either.
 
 use std::collections::HashSet;
 
 use super::topics::{Ask, Prompt};
 use super::view::{Entry, NoteRow, Section, TopicView};
+use crate::semantic_query::PageHit;
 
-const PICK: &str = "You see the index of a person's private notes about one subject. Each numbered entry \
+const ASK: &str = "You see the index of a person's private notes about one subject. Each numbered entry \
 stands for a passage in their notes. They ask a question. Which entries lead to something about it? \
 Answer with two lines, each with the numbers of entries separated by commas, best first:
 YES: entries that are about what they ask
 MAYBE: entries where the passage may have something about it, at most 10
 Leave out entries that are only about the same subject. If a line has none, write: none";
 
-pub const PROMPTS: [Prompt; 1] = [Prompt {
-    step: "Ask a page",
-    when: "For each question, with all entries of the page. The answer has only their numbers.",
-    text: PICK,
-}];
+const PICK: &str = "You see passages from a person's private notes that a search found. They ask a question. \
+Which passages say something about it? Answer with two lines, each with the numbers of passages separated by \
+commas, best first:
+YES: passages that are about what they ask
+MAYBE: passages that may have something about it, at most 10
+Leave out passages that are only about the same subject. If a line has none, write: none";
+
+pub const PROMPTS: [Prompt; 2] = [
+    Prompt {
+        step: "Ask a page",
+        when: "For each question, with all entries of the page. The answer has only their numbers.",
+        text: ASK,
+    },
+    Prompt {
+        step: "Pick from the search results",
+        when: "After that, with the best passage of each of the 60 notes that the search puts first.",
+        text: PICK,
+    },
+];
+
+/// Notes of a search that the model picks from. Of the notes that were looked for, 90% are among them.
+pub const PICK_FROM: usize = 60;
+const MAX_PASSAGE_CHARS: usize = 300;
 
 const MAX_PICKED: usize = 40;
 const MAX_MAYBE: usize = 10;
@@ -85,13 +108,42 @@ pub async fn ask<A: Ask>(llm: &A, view: TopicView, question: &str) -> Result<Ans
     let entries = entries(page.sections);
     let picked = match entries.len() {
         0 => Default::default(),
-        n => picked(&llm.ask(PICK, &prompt(&view.name, &entries, question), MAX_TOKENS).await?, n),
+        n => picked(&llm.ask(ASK, &prompt(&view.name, &entries, question), MAX_TOKENS).await?, n),
     };
     let mut entries: Vec<Option<Entry>> = entries.into_iter().map(|(_, e)| Some(e)).collect();
     let [entries, maybe]: [Vec<Entry>; 2] = picked.map(|p| p.into_iter().filter_map(|i| entries[i].take()).collect());
     let named: HashSet<&str> = entries.iter().chain(&maybe).flat_map(|e| &e.notes).map(String::as_str).collect();
     let list = view.list.into_iter().filter(|n| named.contains(n.title.as_str())).collect();
     Ok(Answer { topic, page: Some(page.title), entries, maybe, list, others: Vec::new() })
+}
+
+/// What the model picked from the results of a search, best first.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct Picks {
+    pub yes: Vec<PageHit>,
+    /// Those that it wasn't sure about.
+    pub maybe: Vec<PageHit>,
+}
+
+/// On one line. An address says little for its length.
+fn passage(hit: &PageHit) -> String {
+    let words = hit.top_snippet.split_whitespace().map(|w| match w.find("http://").or_else(|| w.find("https://")) {
+        Some(at) => format!("{}(link)", &w[..at]),
+        None => w.to_string(),
+    });
+    let text: String = words.collect::<Vec<_>>().join(" ").chars().take(MAX_PASSAGE_CHARS).collect();
+    format!("{}: {text}", hit.title.replace("___", "/"))
+}
+
+pub async fn pick<A: Ask>(llm: &A, hits: Vec<PageHit>, question: &str) -> Result<Picks, String> {
+    if hits.is_empty() {
+        return Ok(Picks::default());
+    }
+    let passages: Vec<_> =
+        hits.iter().map(|h| ("Found by search".to_string(), Entry { text: passage(h), notes: Vec::new() })).collect();
+    let reply = llm.ask(PICK, &prompt("Search results", &passages, question), MAX_TOKENS).await?;
+    let [yes, maybe] = picked(&reply, hits.len()).map(|p| p.into_iter().map(|i| hits[i].clone()).collect());
+    Ok(Picks { yes, maybe })
 }
 
 #[cfg(test)]
@@ -165,6 +217,32 @@ mod tests {
         let a = ask(&llm, view(false), "what scares it?").await.unwrap();
         assert_eq!((a.topic.as_deref(), a.page, a.entries.len()), (Some("Pet"), None, 0));
         assert!(llm.1.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_model_picks_from_what_the_search_found() {
+        let hit = |title: &str, text: &str| PageHit {
+            title: title.into(),
+            rel_path: String::new(),
+            logseq_uri: String::new(),
+            score: 0.0,
+            top_snippet: text.into(),
+            chunk_id: 0,
+            similarity: 0.0,
+            near: true,
+        };
+        let hits = vec![hit("Pet___food", "- dry food\n  [shop](https://example.com/a?b=c) again"), hit("2026_01_02", "ate a sock"), hit("Tea", &"茶".repeat(400))];
+        let llm = Script("YES: 2\nMAYBE: 1, 2, 9", Mutex::default());
+        let p = pick(&llm, hits, "what did it eat?").await.unwrap();
+        let titles = |hits: &[PageHit]| hits.iter().map(|h| h.title.clone()).collect::<Vec<_>>();
+        assert_eq!((titles(&p.yes), titles(&p.maybe)), (vec!["2026_01_02".to_string()], vec!["Pet___food".to_string()]));
+        let asked = llm.1.lock().unwrap();
+        assert!(asked[0].starts_with("# Search results\n## Found by search\n1. Pet/food: - dry food [shop]((link) again\n2. 2026_01_02: ate a sock\n3. Tea: 茶"));
+        assert_eq!(asked[0].matches('茶').count(), MAX_PASSAGE_CHARS);
+        assert!(asked[0].ends_with("\n\nQuestion: what did it eat?"));
+        drop(asked);
+        assert!(pick(&llm, vec![], "what?").await.unwrap().yes.is_empty());
+        assert_eq!(llm.1.lock().unwrap().len(), 1, "without results there is nothing to ask");
     }
 
     #[test]

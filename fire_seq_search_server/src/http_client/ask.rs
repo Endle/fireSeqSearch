@@ -34,7 +34,7 @@ use serde_json::{json, Value};
 
 use crate::app_state::AppState;
 use crate::llm_backend::Message;
-use crate::semantic_query::{CONFIDENT_SIMILARITY, semantic_query};
+use crate::semantic_query::{CONFIDENT_SIMILARITY, SEARCH_HITS, semantic_query};
 
 #[derive(Deserialize)]
 pub struct AskRequest {
@@ -94,6 +94,7 @@ async fn run_ask(engine: &AppState, req: &AskRequest, tx: &mut EventTx) -> Resul
 
     let hits = semantic_query(
         &question,
+        SEARCH_HITS,
         &engine.backend,
         indexer,
         &engine.store,
