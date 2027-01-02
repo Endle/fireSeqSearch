@@ -48,8 +48,19 @@ as an entry point to them. Search itself needs no chat model.
   search index — all rows hydrate into the in-memory vec on startup.
 - **Change detection:** mtime as fast filter, Blake3 `content_hash` as truth.
 - **Ranking:** a note ranks by its best chunk: reciprocal rank fusion of the dense
-  and the lexical (query words) ranking. The fused `score` only knows ranks; how good
-  a match is (`/ask`'s `confidence`) comes from the cosine `similarity`.
+  ranking and the word search (`word_search.rs`, BM25 over pairs of characters for Chinese).
+  The word search reads all text each time, so there is no second index. The fused
+  `score` only knows ranks; how good a match is (`/ask`'s `confidence`) comes from the
+  cosine `similarity`.
+- **A word match counts by its `share`**, the part of the question that the chunk has. Measured
+  2027-01-01 on the author's notebook (278 searches, 71 pages; right page in the top 5 for
+  details / gist / vague / the other language): only the whole question word for word, as it
+  was: 85/76/54/70. BM25 with full weight: 92/77/52/63, as a question in English finds Chinese
+  notes by a few common words. By share: 90/77/59/75. BM25 alone: 93/70/41/43, and with
+  search words that Qwen4 thought of, 90/79/58/61.
+- **A note whose title is the question comes first.** In AstroWiki, without this rule, longer notes
+  that repeat the words went past it. There, a part of a title or its words in another order
+  find the page in 86% of searches, 59% before.
 - **No page summaries.** They used to be a third ranking signal and the text in the
   results. Measured 2026-12-31 on the author's notebook (211 searches, 71 pages):
   without them the right page is in the top 5 in 72% of searches instead of 64%.
@@ -279,9 +290,7 @@ as an entry point to them. Search itself needs no chat model.
 - **Filesystem-watching** (notify, inotify). 10-min periodic + `/reindex`
   covers the use case.
 - **Server-side HTML rendering** of results. The browser extension renders.
-- **BM25 hybrid / reranker.** Bringing tantivy back doubles complexity for
-  unproven gain. Revisit only if `tests/eval_retrieval.py` shows dense failing
-  on a class of queries.
+- **tantivy, or a stored word index.** The word search reads 2 MB of text in well under 0.1 s.
 - **Per-chunk LLM context blurbs** (Anthropic-style contextual retrieval).
   Most notes are a single chunk already, and page summaries made ranking worse.
 - **Late chunking** (Jina). Requires per-token hidden states that
@@ -291,7 +300,7 @@ as an entry point to them. Search itself needs no chat model.
 ## Where things live
 
 - Indexer + chunker + store: `fire_seq_search_server/src/indexer/`
-- Query path: `fire_seq_search_server/src/semantic_query.rs`
+- Query path: `fire_seq_search_server/src/semantic_query.rs`, `word_search.rs`
 - /ask: `fire_seq_search_server/src/http_client/ask.rs`
 - URI generation: `fire_seq_search_server/src/post_query/`
 - Browser extension: `fireSeqSearch_addon/main.js`

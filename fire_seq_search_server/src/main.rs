@@ -134,11 +134,11 @@ struct Cli {
 
     /// Minimum cosine similarity for the dense pass to contribute a chunk
     /// to the fused ranking. Acts as a noise gate on the dense side only; the
-    /// lexical (substring) pass has its own implicit floor (tf > 0) and is
-    /// unaffected. Final results are top-K by RRF over the surviving dense
-    /// ranks and the lexical ranks — so a chunk below this threshold can still
-    /// surface if the lexical pass ranks it highly. Calibrated for bge-m3 with
-    /// packed multi-bullet chunks; raise if you see dense-side noise.
+    /// word search is unaffected. Final results are top-K by RRF over the
+    /// surviving dense ranks and the word ranks — so a chunk below this
+    /// threshold can still surface if it has the words of the question.
+    /// Calibrated for bge-m3 with packed multi-bullet chunks; raise if you see
+    /// dense-side noise.
     ///
     /// KNOWN: this is provisional. Obsidian smoke runs show top hits in the
     /// 0.03–0.05 band (vs ≥0.50 typical on Logseq) — the floor is too low

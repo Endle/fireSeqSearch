@@ -7,6 +7,7 @@ pub mod llm_backend;
 pub mod note_intake;
 pub mod post_query;
 pub mod semantic_query;
+pub mod word_search;
 
 use log::debug;
 use crate::config::ServerInformation;

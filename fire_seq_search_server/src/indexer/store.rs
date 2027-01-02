@@ -166,7 +166,7 @@ impl Store {
     }
 
     /// Full table scan returning every chunk's (id, note_id, text). Used by
-    /// the lexical retrieval pass; at the project's scale (~2.5k chunks /
+    /// the word search; at the project's scale (~2.5k chunks /
     /// ~5MB text) this is cheaper than maintaining a parallel in-memory
     /// mirror. Revisit if the corpus grows an order of magnitude.
     pub fn get_all_chunks(&self) -> Result<Vec<ChunkDetail>, IndexerError> {
@@ -293,7 +293,7 @@ impl Store {
                 // Skip corrupted rows rather than failing all retrieval. The
                 // next indexer scan will re-embed the parent note on a
                 // hash/version mismatch; until then the page is missing from
-                // dense retrieval but still findable via lexical.
+                // dense retrieval but still findable by its words.
                 warn!(
                     "chunk {} has {} embedding bytes, expected {} — skipping",
                     id,

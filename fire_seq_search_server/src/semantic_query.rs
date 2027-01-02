@@ -9,6 +9,7 @@ use crate::indexer::{IndexerHandle, Store};
 use crate::llm_backend::LlmBackend;
 use crate::note_intake::NotebookSoftware;
 use crate::post_query::app_uri::generate_uri_v2;
+use crate::word_search::{word_search, WordMatch};
 
 /// Hard cap on displayed snippet length. Long enough for a parent bullet plus
 /// several descendants; short enough that result cards don't explode.
@@ -26,6 +27,10 @@ const RRF_K: f32 = 60.0;
 /// is dominated by any chunk that ranks well in the other list.
 const RANK_DEPTH: usize = 200;
 
+/// More than the best place in both rankings gives, so a note that has the question as its
+/// title is always first.
+const TITLE_BONUS: f32 = 2.0 / RRF_K;
+
 /// From this similarity on, the best match is probably about the question; below it
 /// we treat the source set as "loosely related" and switch to the low-confidence
 /// answer mode of `/ask`. Measured with bge-m3 on the author's notebook:
@@ -42,7 +47,7 @@ pub struct PageHit {
     pub top_snippet: String,
     pub chunk_id: i64,
     /// Cosine similarity of the shown chunk, or 1 if it contains the query word
-    /// for word. Unlike `score`, which only knows ranks, this says how good a match is.
+    /// for word or has it as its title. Unlike `score`, which only knows ranks, this says how good a match is.
     #[serde(skip)]
     pub similarity: f32,
     /// Whether it is probably about the question, see `CONFIDENT_SIMILARITY`.
@@ -80,8 +85,7 @@ pub async fn semantic_query(
     let top_chunk_score = dense_scored.first().map(|(s, _)| *s).unwrap_or(0.0);
     // Gate dense's contribution by min_score: anything below threshold is
     // semantically too weak to be worth ranking even at the bottom of the
-    // top-200. The lexical pass still gets a chance to surface these chunks
-    // if they're a strong literal/page-level match.
+    // top-200. The word search can still bring up these chunks.
     dense_scored.retain(|(s, _)| *s >= min_score);
     dense_scored.truncate(RANK_DEPTH);
     let similarity: HashMap<i64, f32> = dense_scored.iter().map(|(s, id)| (*id, *s)).collect();
@@ -91,74 +95,33 @@ pub async fn semantic_query(
         .map(|(i, (_, id))| (*id, i))
         .collect();
 
-    // ---- Lexical pass -------------------------------------------------
-    // Substring scan: cheap at this scale and dodges every CJK-tokenizer
-    // gotcha in SQLite FTS5. Solves the bare-keyword failure mode (e.g.
-    // 2-char queries like `日本`) that dense retrieval can't because a
-    // bare-token query embedding doesn't sit near any specific chunk's
-    // topic-mixture vector. See PROGRESS.md / hybrid-retrieval notes.
-    let all_chunks: Vec<ChunkDetail> =
-        if should_run_lexical(term) {
-            store.get_all_chunks().map_err(|e| e.to_string())?
-        } else {
-            Vec::new()
-        };
-    let mut lex_scored: Vec<(f32, i64)> = Vec::new();
-    let mut top_lex_score = 0.0f32;
-    if !all_chunks.is_empty() {
-        let q_lower = term.to_lowercase();
-        for c in &all_chunks {
-            let s = lexical_score(&q_lower, &c.text);
-            if s > 0.0 {
-                if s > top_lex_score {
-                    top_lex_score = s;
-                }
-                lex_scored.push((s, c.id));
-            }
-        }
-        lex_scored
-            .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        lex_scored.truncate(RANK_DEPTH);
-    }
-    let lex_rank: HashMap<i64, usize> = lex_scored
-        .iter()
-        .enumerate()
-        .map(|(i, (_, id))| (*id, i))
-        .collect();
-
-    // ---- Build chunk-detail lookup for every candidate ----------------
-    // Dense candidates that aren't in `all_chunks` (because lexical was
-    // skipped) need their detail fetched. When lexical ran, `all_chunks`
-    // already covers everything.
-    let id_to_detail: HashMap<i64, ChunkDetail> = if !all_chunks.is_empty() {
-        all_chunks.into_iter().map(|c| (c.id, c)).collect()
-    } else {
-        let ids: Vec<i64> = dense_rank.keys().copied().collect();
-        store
-            .get_chunks_by_ids(&ids)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .map(|c| (c.id, c))
-            .collect()
-    };
+    // ---- Word pass ----------------------------------------------------
+    // Finds names and exact terms, which an embedding blurs.
+    let all_chunks = store.get_all_chunks().map_err(|e| e.to_string())?;
+    let mut word_matches = word_search(term, &all_chunks);
+    word_matches.truncate(RANK_DEPTH);
+    let word_rank: HashMap<i64, (usize, &WordMatch)> =
+        word_matches.iter().enumerate().map(|(rank, m)| (m.chunk_id, (rank, m))).collect();
+    let id_to_detail: HashMap<i64, ChunkDetail> = all_chunks.into_iter().map(|c| (c.id, c)).collect();
 
     // ---- Per-chunk RRF, projected to per-note --------------------------
-    // For each candidate chunk: RRF score = 1/(k + dense_rank) + 1/(k + lex_rank),
-    // with absent ranks contributing 0. Then per note, take the chunk with
-    // the highest RRF as the display anchor.
+    // For each candidate chunk: RRF score = 1/(k + dense_rank) + share/(k + word_rank),
+    // with absent ranks contributing 0. `share` is how much of the question the chunk has:
+    // without it, a question in the other language ranks by a few common words. Then per
+    // note, take the chunk with the highest RRF as the display anchor.
     let candidate_chunks: std::collections::BTreeSet<i64> =
-        dense_rank.keys().chain(lex_rank.keys()).copied().collect();
+        dense_rank.keys().chain(word_rank.keys()).copied().collect();
     let mut note_best_chunk: HashMap<i64, (f32, i64)> = HashMap::new();
     for cid in &candidate_chunks {
         let d = dense_rank
             .get(cid)
             .map(|r| 1.0 / (RRF_K + *r as f32))
             .unwrap_or(0.0);
-        let l = lex_rank
+        let w = word_rank
             .get(cid)
-            .map(|r| 1.0 / (RRF_K + *r as f32))
+            .map(|(r, m)| m.share / (RRF_K + *r as f32) + if m.is_title { TITLE_BONUS } else { 0.0 })
             .unwrap_or(0.0);
-        let rrf = d + l;
+        let rrf = d + w;
         if let Some(detail) = id_to_detail.get(cid) {
             let entry = note_best_chunk
                 .entry(detail.note_id)
@@ -173,13 +136,13 @@ pub async fn semantic_query(
         note_best_chunk.iter().map(|(note_id, (rrf, chunk_id))| (*rrf, *note_id, *chunk_id)).collect();
 
     info!(
-        "hybrid retrieval: chunks={} dense_kept={} (top={:.3}, ≥{:.3}) lex_kept={} (top={:.3}) → fused notes={}",
+        "hybrid retrieval: chunks={} dense_kept={} (top={:.3}, ≥{:.3}) word_kept={} (top share={:.2}) → fused notes={}",
         chunk_total,
         dense_rank.len(),
         top_chunk_score,
         min_score,
-        lex_rank.len(),
-        top_lex_score,
+        word_matches.len(),
+        word_matches.first().map_or(0.0, |m| m.share),
         note_hits.len(),
     );
 
@@ -233,7 +196,7 @@ pub async fn semantic_query(
         );
 
         let similarity =
-            if lex_rank.contains_key(chunk_id) { 1.0 } else { similarity.get(chunk_id).copied().unwrap_or(0.0) };
+            if word_rank.get(chunk_id).is_some_and(|(_, m)| m.verbatim || m.is_title) { 1.0 } else { similarity.get(chunk_id).copied().unwrap_or(0.0) };
         result.push(PageHit {
             title: note.page_title.clone(),
             logseq_uri,
@@ -250,57 +213,6 @@ pub async fn semantic_query(
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
-}
-
-/// Lexical match score: log-normalized term frequency, length-normalized.
-/// Mimics BM25's saturation without needing IDF / inverted index. `query`
-/// is already lowercased by the caller; `chunk_text` is lowercased here.
-/// Returns 0.0 if the query doesn't appear in the chunk.
-fn lexical_score(query_lower: &str, chunk_text: &str) -> f32 {
-    if query_lower.is_empty() {
-        return 0.0;
-    }
-    let lowered = chunk_text.to_lowercase();
-    let tf = lowered.matches(query_lower).count();
-    if tf == 0 {
-        return 0.0;
-    }
-    (1.0 + tf as f32).ln() / (1.0 + chunk_text.chars().count() as f32).ln()
-}
-
-/// Decide whether to run the lexical pass. 1-char ASCII queries (`"a"`,
-/// `"C"`) match thousands of chunks and contribute noise via RRF; we skip
-/// them. 1-char CJK queries are kept because a single Han character is a
-/// meaningful concept word.
-fn should_run_lexical(query: &str) -> bool {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let mut chars = trimmed.chars();
-    let first = match chars.next() {
-        Some(c) => c,
-        None => return false,
-    };
-    if chars.next().is_some() {
-        // 2+ chars: always run
-        return true;
-    }
-    // Exactly 1 char: only run if it's a CJK/Hangul/Kana ideograph or syllable.
-    is_cjk_meaningful_char(first)
-}
-
-fn is_cjk_meaningful_char(c: char) -> bool {
-    let cp = c as u32;
-    matches!(
-        cp,
-        0x4E00..=0x9FFF       // CJK Unified Ideographs
-        | 0x3400..=0x4DBF     // CJK Extension A
-        | 0x20000..=0x2A6DF   // CJK Extension B
-        | 0x3040..=0x309F     // Hiragana
-        | 0x30A0..=0x30FF     // Katakana
-        | 0xAC00..=0xD7AF     // Hangul Syllables
-    )
 }
 
 fn preview(s: &str, max_chars: usize) -> String {
@@ -384,53 +296,4 @@ async fn select_snippets(
         best.extend(top.map(|(_, s)| (chunk_id, s.shown)));
     }
     Ok(best)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn lexical_score_counts_occurrences_and_normalizes() {
-        let s1 = lexical_score("日本", "去日本旅游，日本的拉面好吃");
-        let s0 = lexical_score("日本", "completely unrelated content");
-        let s_long = lexical_score(
-            "日本",
-            &("日本 ".to_string() + &"x".repeat(500)),
-        );
-        let s_short = lexical_score("日本", "去日本");
-        assert!(s1 > 0.0);
-        assert_eq!(s0, 0.0);
-        // Same TF=1 but shorter chunk should score higher (length normalization).
-        assert!(s_short > s_long);
-    }
-
-    #[test]
-    fn lexical_score_is_case_insensitive_for_ascii() {
-        // Caller is expected to pre-lowercase the query.
-        let s = lexical_score("japan", "I went to JAPAN last spring");
-        assert!(s > 0.0);
-    }
-
-    #[test]
-    fn should_run_lexical_skips_one_char_ascii() {
-        assert!(!should_run_lexical("a"));
-        assert!(!should_run_lexical("C"));
-        assert!(!should_run_lexical(" a "));
-        assert!(!should_run_lexical(""));
-    }
-
-    #[test]
-    fn should_run_lexical_keeps_one_char_cjk() {
-        assert!(should_run_lexical("日"));
-        assert!(should_run_lexical("猫"));
-        assert!(should_run_lexical("あ"));
-    }
-
-    #[test]
-    fn should_run_lexical_runs_for_multi_char() {
-        assert!(should_run_lexical("日本"));
-        assert!(should_run_lexical("japan"));
-        assert!(should_run_lexical("ab"));
-    }
 }
